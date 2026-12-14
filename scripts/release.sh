@@ -95,7 +95,7 @@ class Yolomac < Formula
 
   def install
     bin.install "yolomac"
-    generate_completions_from_executable(bin/"yolomac", "completions")
+    generate_completions_from_executable(bin/"yolomac", "completions", shells: [:bash, :zsh, :fish])
   end
 
   test do
