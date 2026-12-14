@@ -37,7 +37,7 @@ public struct TimeMachineExclusionsRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "\(missing.count) of \(all.count) build/cache directories are still included in Time Machine local snapshots.",
-            remediation: "Run `yolomac apply` to run `tmutil addexclusion` on each cache/build directory.",
+            remediation: "Run `devmac apply` to run `tmutil addexclusion` on each cache/build directory.",
             suggestedItems: missing
         )
     }

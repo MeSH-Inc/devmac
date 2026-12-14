@@ -2,28 +2,28 @@
 import PackageDescription
 
 let package = Package(
-    name: "yolomac",
+    name: "devmac",
     platforms: [
         .macOS(.v14),
     ],
     products: [
-        .library(name: "YoloMacCore", targets: ["YoloMacCore"]),
-        .executable(name: "yolomac", targets: ["yolomac"]),
+        .library(name: "DevMacCore", targets: ["DevMacCore"]),
+        .executable(name: "devmac", targets: ["devmac"]),
     ],
     targets: [
         .target(
-            name: "YoloMacCore",
-            path: "Sources/YoloMacCore"
+            name: "DevMacCore",
+            path: "Sources/DevMacCore"
         ),
         .executableTarget(
-            name: "yolomac",
-            dependencies: ["YoloMacCore"],
-            path: "Sources/yolomac"
+            name: "devmac",
+            dependencies: ["DevMacCore"],
+            path: "Sources/devmac"
         ),
         .testTarget(
-            name: "YoloMacTests",
-            dependencies: ["YoloMacCore"],
-            path: "Tests/YoloMacTests"
+            name: "DevMacTests",
+            dependencies: ["DevMacCore"],
+            path: "Tests/DevMacTests"
         ),
     ]
 )

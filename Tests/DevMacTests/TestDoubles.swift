@@ -1,5 +1,5 @@
 import Foundation
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class MockCommandRunner: CommandRunner, @unchecked Sendable {
     struct Call: Equatable {
@@ -67,7 +67,7 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     private let fm = FileManager.default
 
     init() throws {
-        let base = NSTemporaryDirectory() + "yolomac-tests-\(UUID().uuidString)"
+        let base = NSTemporaryDirectory() + "devmac-tests-\(UUID().uuidString)"
         self.rootDir = base
         self.homeDirectory = base + "/home"
         try fm.createDirectory(atPath: homeDirectory, withIntermediateDirectories: true)

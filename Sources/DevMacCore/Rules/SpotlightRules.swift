@@ -22,7 +22,7 @@ public struct SpotlightNoIndexRootRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "\(dir) does not exist yet.",
-            remediation: "Run `yolomac apply` to create a Spotlight-exempt local build/cache root."
+            remediation: "Run `devmac apply` to create a Spotlight-exempt local build/cache root."
         )
     }
 
@@ -85,7 +85,7 @@ public struct SpotlightPrivacyGuideRule: SettingRule {
             metadata: metadata,
             status: .guidedRequired,
             detail: detail,
-            remediation: "Run `yolomac open-panes spotlight --copy` (in the folder picker press Cmd+Shift+. to show dotfiles or Cmd+Shift+G to paste hidden paths like ~/.cargo).",
+            remediation: "Run `devmac open-panes spotlight --copy` (in the folder picker press Cmd+Shift+. to show dotfiles or Cmd+Shift+G to paste hidden paths like ~/.cargo).",
             guidedURLs: [Self.settingsURL],
             suggestedItems: detected
         )
@@ -98,7 +98,7 @@ public struct SpotlightPrivacyGuideRule: SettingRule {
             ruleID: metadata.id,
             title: metadata.title,
             status: .guided,
-            detail: "Add these \(detected.count) detected dev/cache directories under System Settings > Spotlight > Search Privacy (tip: press Cmd+Shift+. or Cmd+Shift+G in the file dialog for hidden paths like ~/.cargo; or run `yolomac open-panes spotlight --copy`).",
+            detail: "Add these \(detected.count) detected dev/cache directories under System Settings > Spotlight > Search Privacy (tip: press Cmd+Shift+. or Cmd+Shift+G in the file dialog for hidden paths like ~/.cargo; or run `devmac open-panes spotlight --copy`).",
             commands: ["open \"\(Self.settingsURL)\""],
             guidedURLs: [Self.settingsURL],
             suggestedItems: detected

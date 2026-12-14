@@ -56,7 +56,7 @@ public struct GitMacOSPerfRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "Missing global git settings: \(missing.joined(separator: ", "))",
-            remediation: "Run `yolomac apply` to set global git performance flags."
+            remediation: "Run `devmac apply` to set global git performance flags."
         )
     }
 
@@ -115,7 +115,7 @@ public struct HomebrewAgentEnvRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "HOMEBREW_NO_AUTO_UPDATE=1 is not configured.",
-            remediation: "Run `yolomac apply --profile agentic`."
+            remediation: "Run `devmac apply --profile agentic`."
         )
     }
 

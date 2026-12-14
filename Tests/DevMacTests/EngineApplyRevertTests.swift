@@ -1,5 +1,5 @@
 import XCTest
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class EngineApplyRevertTests: XCTestCase {
     private let sampleHardware = HardwareProfile(
@@ -44,13 +44,13 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
-        let summary = try YoloMacEngine.apply(context: ctx, dryRun: true)
+        let summary = try DevMacEngine.apply(context: ctx, dryRun: true)
 
         XCTAssertTrue(summary.dryRun)
         XCTAssertNil(summary.receiptPath)
         XCTAssertFalse(fs.isDirectory(atPath: fs.expandTilde("~/DevBuild.noindex")))
         XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
-        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/latest-receipt.json")))
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/latest-receipt.json")))
         // Verify no mutating defaults/git/sudo commands were executed
         XCTAssertFalse(runner.calls.contains(where: { $0.executable == "/usr/bin/sudo" }))
         XCTAssertFalse(runner.calls.contains(where: { $0.executable == "/usr/bin/defaults" && $0.arguments.first == "write" }))
@@ -136,13 +136,13 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
-        let applied = try YoloMacEngine.apply(context: ctx, dryRun: false)
+        let applied = try DevMacEngine.apply(context: ctx, dryRun: false)
 
         let receiptPath = try XCTUnwrap(applied.receiptPath)
         XCTAssertTrue(fs.fileExists(atPath: receiptPath))
         XCTAssertTrue(fs.isDirectory(atPath: fs.expandTilde("~/DevBuild.noindex")))
-        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.zshrc")).contains("yolomac:shell"))
-        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")).contains("HOMEBREW_NO_AUTO_UPDATE=1"))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.zshrc")).contains("devmac:shell"))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.config/devmac/env.zsh")).contains("HOMEBREW_NO_AUTO_UPDATE=1"))
         XCTAssertEqual(defaultsStore["com.apple.CrashReporter::DialogType"], "none")
         XCTAssertEqual(gitStore["core.fsmonitor"], "true")
         XCTAssertTrue(devToolsEnabled)
@@ -151,11 +151,11 @@ final class EngineApplyRevertTests: XCTestCase {
         // Now revert via saved receipt!
         let store = ReceiptStore(fs: fs)
         let loaded = try store.loadLatest()
-        let reverted = YoloMacEngine.revert(receipt: loaded, fs: fs, runner: runner, allowSudo: true, dryRun: false)
+        let reverted = DevMacEngine.revert(receipt: loaded, fs: fs, runner: runner, allowSudo: true, dryRun: false)
 
         XCTAssertFalse(reverted.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
-        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")))
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/env.zsh")))
         XCTAssertFalse(fs.isDirectory(atPath: fs.expandTilde("~/DevBuild.noindex")))
         XCTAssertNil(defaultsStore["com.apple.CrashReporter::DialogType"])
         XCTAssertNil(gitStore["core.fsmonitor"])
@@ -201,18 +201,18 @@ final class EngineApplyRevertTests: XCTestCase {
         )
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard, rustOptions: rustOpts)
-        let result = try YoloMacEngine.apply(
+        let result = try DevMacEngine.apply(
             context: ctx,
             dryRun: false,
             onlyIDs: ["rust.ext-volume-prep", "rust.cargo-config", "rust.cache-env", "rust.tooling-audit"]
         )
 
         XCTAssertFalse(result.outcomes.contains(where: { $0.status == .failed }))
-        XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/yolomac-build.noindex"))
-        XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/yolomac-cache.noindex"))
+        XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/devmac-build.noindex"))
+        XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/devmac-cache.noindex"))
 
         let cargoToml = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
-        XCTAssertTrue(cargoToml.contains("build-dir = \"/Volumes/DevSSD/yolomac-build.noindex/{workspace-path-hash}\""))
+        XCTAssertTrue(cargoToml.contains("build-dir = \"/Volumes/DevSSD/devmac-build.noindex/{workspace-path-hash}\""))
         XCTAssertTrue(cargoToml.contains("rustc-wrapper = \"/opt/homebrew/bin/sccache\""))
         XCTAssertTrue(cargoToml.contains("auto-clean-frequency = \"1 day\""))
         XCTAssertTrue(cargoToml.contains("split-debuginfo = \"unpacked\""))
@@ -222,11 +222,11 @@ final class EngineApplyRevertTests: XCTestCase {
         let agentPath = fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)
         let agentPlist = try fs.readString(atPath: agentPath)
         XCTAssertTrue(agentPlist.contains("<key>TMPDIR</key>"))
-        XCTAssertTrue(agentPlist.contains("/Volumes/DevSSD/yolomac-cache.noindex/sccache"))
+        XCTAssertTrue(agentPlist.contains("/Volumes/DevSSD/devmac-cache.noindex/sccache"))
 
         // Verify revert removes everything cleanly
         let receipt = try ReceiptStore(fs: fs).loadLatest()
-        let rev = YoloMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: true, dryRun: false)
+        let rev = DevMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: true, dryRun: false)
         XCTAssertFalse(rev.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.cargo/config.toml")))
         XCTAssertFalse(fs.fileExists(atPath: agentPath))
@@ -234,10 +234,10 @@ final class EngineApplyRevertTests: XCTestCase {
         // Now verify TOML duplicate-table protection preserves user's existing ~/.cargo/config.toml!
         let userCargo = "[build]\njobs = 3\n"
         try fs.writeString(userCargo, toPath: fs.expandTilde("~/.cargo/config.toml"))
-        let protected = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config"])
+        let protected = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config"])
         XCTAssertEqual(protected.outcomes.first?.status, .warning)
         XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")), userCargo)
-        XCTAssertTrue(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/cargo-recommended.toml")))
+        XCTAssertTrue(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/cargo-recommended.toml")))
     }
 
     func testOrthogonalModulesAreOptInAndSpotlightGlobalRequiresExplicitFlag() throws {
@@ -307,13 +307,13 @@ final class EngineApplyRevertTests: XCTestCase {
             profile: .standard,
             enabledModules: [.desktopQoL]
         )
-        let applied = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["desktop.finder", "desktop.key-repeat"])
+        let applied = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["desktop.finder", "desktop.key-repeat"])
         XCTAssertFalse(applied.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertEqual(defaultsStore["com.apple.finder::AppleShowAllFiles"], "true")
         XCTAssertEqual(defaultsStore["NSGlobalDomain::ApplePressAndHoldEnabled"], "false")
 
         let receipt = try ReceiptStore(fs: fs).loadLatest()
-        let reverted = YoloMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        let reverted = DevMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertFalse(reverted.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertNil(defaultsStore["com.apple.finder::AppleShowAllFiles"])
         XCTAssertNil(defaultsStore["NSGlobalDomain::ApplePressAndHoldEnabled"])
@@ -348,7 +348,7 @@ final class EngineApplyRevertTests: XCTestCase {
         )
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard, rustOptions: rustOpts)
-        let result = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config", "rust.cache-env"])
+        let result = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config", "rust.cache-env"])
 
         XCTAssertFalse(result.outcomes.contains(where: { $0.status == .failed }))
         let cargoToml = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
@@ -356,13 +356,13 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertFalse(cargoToml.contains("rustc-wrapper"))
         // Older Cargo < 1.91 installs per-workspace wrapper instead of build-dir
         XCTAssertFalse(cargoToml.contains("build-dir"))
-        let wrapperPath = fs.expandTilde("~/.local/bin/yolomac-cargo")
+        let wrapperPath = fs.expandTilde("~/.local/bin/devmac-cargo")
         XCTAssertTrue(fs.fileExists(atPath: wrapperPath))
         let wrapperScript = try fs.readString(atPath: wrapperPath)
         XCTAssertTrue(wrapperScript.contains("/Volumes/DevSSD"))
         // KACHE_DIR set in shell env without sccache LaunchAgent
-        let envZsh = try fs.readString(atPath: fs.expandTilde("~/.config/yolomac/env.zsh"))
-        XCTAssertTrue(envZsh.contains("export KACHE_DIR=\"/Volumes/DevSSD/yolomac-cache.noindex/kache\""))
+        let envZsh = try fs.readString(atPath: fs.expandTilde("~/.config/devmac/env.zsh"))
+        XCTAssertTrue(envZsh.contains("export KACHE_DIR=\"/Volumes/DevSSD/devmac-cache.noindex/kache\""))
         XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)))
     }
 
@@ -422,12 +422,12 @@ final class EngineApplyRevertTests: XCTestCase {
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
 
         // Dry-run must never prompt for sudo.
-        _ = try YoloMacEngine.apply(context: ctx, dryRun: true, onlyIDs: ["security.devtools-security"])
+        _ = try DevMacEngine.apply(context: ctx, dryRun: true, onlyIDs: ["security.devtools-security"])
         XCTAssertEqual(runner.sudoAuthCalls, 0)
 
         // Failed sudo auth aborts cleanly before mutating anything.
         runner.sudoAuthSucceeds = false
-        let failed = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.devtools-security"])
+        let failed = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.devtools-security"])
         XCTAssertEqual(runner.sudoAuthCalls, 1)
         XCTAssertEqual(failed.outcomes.first?.ruleID, "sudo.auth")
         XCTAssertEqual(failed.outcomes.first?.status, .failed)
@@ -449,15 +449,15 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
-        let res = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.maxfiles"])
+        let res = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.maxfiles"])
         XCTAssertEqual(res.outcomes.first?.status, .applied)
         // ~/.zshrc stayed completely untouched!
         XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
-        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")))
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/env.zsh")))
     }
 
     func testForegroundSpawnPreservesParentProcessGroupForTTYAuth() throws {
-        let tmpOut = NSTemporaryDirectory() + "yolomac-pgid-\(UUID().uuidString).txt"
+        let tmpOut = NSTemporaryDirectory() + "devmac-pgid-\(UUID().uuidString).txt"
         defer { try? FileManager.default.removeItem(atPath: tmpOut) }
         let script = "import os; open(\(String(reflecting: tmpOut)), 'w').write(str(os.getpgrp()))"
         let exitCode = LiveCommandRunner.runForeground("/usr/bin/python3", arguments: ["-c", script])
@@ -507,9 +507,9 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
-        let run1 = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.crash-reporter"])
+        let run1 = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.crash-reporter"])
         usleep(1_100_000) // Ensure distinct timestamped receipt IDs
-        let run2 = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["storage.dsstore-off"])
+        let run2 = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["storage.dsstore-off"])
 
         XCTAssertNotNil(run1.receiptPath)
         XCTAssertNotNil(run2.receiptPath)
@@ -520,14 +520,14 @@ final class EngineApplyRevertTests: XCTestCase {
         // First revert unwinds run2 and advances active pointer to run1
         let top1 = try store.loadLatestUnreverted()
         XCTAssertEqual(top1.path, run2.receiptPath)
-        _ = YoloMacEngine.revert(receipt: top1.receipt, receiptPath: top1.path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        _ = DevMacEngine.revert(receipt: top1.receipt, receiptPath: top1.path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertNil(defaultsStore["com.apple.desktopservices::DSDontWriteUSBStores"])
         XCTAssertEqual(defaultsStore["com.apple.CrashReporter::DialogType"], "none")
 
         // Second revert unwinds run1
         let top2 = try store.loadLatestUnreverted()
         XCTAssertEqual(top2.path, run1.receiptPath)
-        _ = YoloMacEngine.revert(receipt: top2.receipt, receiptPath: top2.path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        _ = DevMacEngine.revert(receipt: top2.receipt, receiptPath: top2.path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertNil(defaultsStore["com.apple.CrashReporter::DialogType"])
 
         // Third load reports all receipts reverted
@@ -541,13 +541,13 @@ final class EngineApplyRevertTests: XCTestCase {
         let runner = MockCommandRunner()
 
         let fishCtx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
-        let res = try YoloMacEngine.apply(context: fishCtx, dryRun: false, onlyIDs: ["dev.homebrew-agent-env"])
+        let res = try DevMacEngine.apply(context: fishCtx, dryRun: false, onlyIDs: ["dev.homebrew-agent-env"])
         XCTAssertEqual(res.outcomes.first?.status, .applied)
-        let fishFile = try fs.readString(atPath: fs.expandTilde("~/.config/fish/conf.d/yolomac.fish"))
+        let fishFile = try fs.readString(atPath: fs.expandTilde("~/.config/fish/conf.d/devmac.fish"))
         XCTAssertTrue(fishFile.contains("set -gx HOMEBREW_NO_AUTO_UPDATE 1"))
         XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.zshrc")))
 
-        // Live env var should satisfy audit even without yolomac shell file
+        // Live env var should satisfy audit even without devmac shell file
         let fs2 = try SandboxFileSystem()
         defer { fs2.cleanup() }
         fs2.envVars["HOMEBREW_NO_AUTO_UPDATE"] = "1"
@@ -578,9 +578,9 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
-        let res = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.touchid-sudo"])
+        let res = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.touchid-sudo"])
         XCTAssertEqual(res.outcomes.first?.status, .applied)
-        XCTAssertTrue(stagedSource?.contains("/.config/yolomac/tmp/") == true, "Must stage in user-private 0700 dir, never /tmp")
+        XCTAssertTrue(stagedSource?.contains("/.config/devmac/tmp/") == true, "Must stage in user-private 0700 dir, never /tmp")
         XCTAssertTrue(capturedContent?.contains("pam_reattach.so") == true)
         XCTAssertTrue(capturedContent?.contains("pam_tid.so") == true)
     }
@@ -592,22 +592,22 @@ final class EngineApplyRevertTests: XCTestCase {
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
 
         // Before ack, security.dev-tools is guidedRequired
-        let before = YoloMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
+        let before = DevMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
         XCTAssertEqual(before.items.first?.status, .guidedRequired)
 
         _ = try AckStore(fs: fs).acknowledge(["security.dev-tools"])
-        let after = YoloMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
+        let after = DevMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
         XCTAssertEqual(after.items.first?.status, .configured)
 
         // Rust external pause & resume
         try fs.createDirectory(atPath: "/Volumes/DevSSD")
-        try fs.writeString("[build]\nbuild-dir = \"/Volumes/DevSSD/yolomac-build.noindex/{workspace-path-hash}\"\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
+        try fs.writeString("[build]\nbuild-dir = \"/Volumes/DevSSD/devmac-build.noindex/{workspace-path-hash}\"\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
         let pausedMsg = try RustExternalManager.pauseExternalBuildDir(fs: fs, dryRun: false)
         XCTAssertTrue(pausedMsg.contains("Paused external build-dir"))
         XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("DevBuild.noindex/cargo/{workspace-path-hash}"))
 
         let resumedMsg = try RustExternalManager.resumeExternalBuildDir(fs: fs, dryRun: false)
         XCTAssertTrue(resumedMsg.contains("Resumed external build-dir"))
-        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("/Volumes/DevSSD/yolomac-build.noindex/{workspace-path-hash}"))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("/Volumes/DevSSD/devmac-build.noindex/{workspace-path-hash}"))
     }
 }

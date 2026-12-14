@@ -105,22 +105,22 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .unknownSubcommand(let cmd):
-            return "Unknown subcommand '\(cmd)'. Run `yolomac --help` to see available commands."
+            return "Unknown subcommand '\(cmd)'. Run `devmac --help` to see available commands."
         case .unknownFlag(let flag):
-            return "Unknown option '\(flag)'. Run `yolomac --help` for usage."
+            return "Unknown option '\(flag)'. Run `devmac --help` for usage."
         case .missingValue(let flag):
             return "Option '\(flag)' requires a value."
         case .invalidValue(let flag, let value, let allowed):
             return "Invalid value '\(value)' for '\(flag)'. Allowed: \(allowed)."
         case .unknownRuleID(let flag, let id, let suggestion):
             let hint = suggestion.map { " Did you mean '\($0)'?" } ?? ""
-            return "Unknown rule ID '\(id)' passed to \(flag).\(hint) Run `yolomac list --all` to view all rule IDs."
+            return "Unknown rule ID '\(id)' passed to \(flag).\(hint) Run `devmac list --all` to view all rule IDs."
         }
     }
 }
 
 public enum CLIParser {
-    public static let versionString = "0.2.0"
+    public static let versionString = "0.3.0"
 
     /// Splits `--flag=value` tokens into `["--flag", "value"]` (stops splitting after `--`).
     private static func normalizeEqualsArgs(_ rawArgs: [String]) -> [String] {
@@ -322,10 +322,10 @@ public enum CLIParser {
 
     public static func usageText() -> String {
         """
-        yolomac \(versionString) — One-time macOS developer & agentic workflow setup CLI
+        devmac \(versionString) — One-time macOS developer & agentic workflow setup CLI
 
         USAGE:
-          yolomac [subcommand] [options]
+          devmac [subcommand] [options]
 
         SUBCOMMANDS:
           wizard                   Interactive one-time setup wizard (default when run with no args)
@@ -350,7 +350,7 @@ public enum CLIParser {
           -n, --dry-run                           Preview exact actions without modifying the system
           -y, --yes                               Skip confirmation prompt on apply
               --no-sudo                           Skip rules requiring sudo (apply user-level tweaks only)
-              --no-shell-rc                       Write ~/.config/yolomac/env.* without modifying ~/.zshrc or ~/.bash_profile
+              --no-shell-rc                       Write ~/.config/devmac/env.* without modifying ~/.zshrc or ~/.bash_profile
               --open-panes                        Automatically open System Settings deep-links for guided rules
               --only <id1,id2>                    Run only specific rule IDs (validated strictly)
               --skip <id1,id2>                    Exclude specific rule IDs (validated strictly)
@@ -358,7 +358,7 @@ public enum CLIParser {
               --all                               For `list`: show all profiles & opt-in modules; for `revert`: revert all active receipts
               --json                              Emit machine-readable JSON output
               --receipt <path>                    Specific receipt JSON file for `revert`
-              --allow-root                        Override safety check against running `sudo yolomac`
+              --allow-root                        Override safety check against running `sudo devmac`
 
         ORTHOGONAL OPT-IN MODULES (pick only what fits your Mac's role & taste):
               --always-on                         Keep AC-powered Mac awake (pmset -c sleep 0 displaysleep 30; battery untouched)
@@ -378,16 +378,16 @@ public enum CLIParser {
               --force-cargo-merge                 Back up and replace conflicting ~/.cargo/config.toml tables
 
         EXAMPLES:
-          yolomac list --all
-          yolomac audit --profile agentic --rust
-          yolomac apply --profile=agentic --dry-run
-          yolomac apply --profile agentic --desktop-qol --dry-run
-          yolomac apply --profile agentic --always-on --dry-run
-          yolomac apply --profile agentic --always-on --disable-boot-spotlight --dry-run
-          yolomac apply --profile agentic --rust --ext-volume /Volumes/DevSSD --rust-cache sccache --dry-run
-          yolomac rust pause && yolomac rust resume
-          yolomac receipts && yolomac revert --dry-run
-          yolomac open-panes spotlight --copy
+          devmac list --all
+          devmac audit --profile agentic --rust
+          devmac apply --profile=agentic --dry-run
+          devmac apply --profile agentic --desktop-qol --dry-run
+          devmac apply --profile agentic --always-on --dry-run
+          devmac apply --profile agentic --always-on --disable-boot-spotlight --dry-run
+          devmac apply --profile agentic --rust --ext-volume /Volumes/DevSSD --rust-cache sccache --dry-run
+          devmac rust pause && devmac rust resume
+          devmac receipts && devmac revert --dry-run
+          devmac open-panes spotlight --copy
         """
     }
 }
@@ -403,10 +403,10 @@ public enum ShellCompletions {
         switch shell {
         case .zsh:
             return """
-            #compdef yolomac
-            # Generated by `yolomac completions zsh`
+            #compdef devmac
+            # Generated by `devmac completions zsh`
 
-            _yolomac() {
+            _devmac() {
               local -a subcommands rules profiles rust_cmds
               subcommands=(\(subcommands))
               rules=(\(ruleIDs))
@@ -455,13 +455,13 @@ public enum ShellCompletions {
               esac
             }
 
-            compdef _yolomac yolomac
+            compdef _devmac devmac
             """
 
         case .bash:
             return """
-            # Generated by `yolomac completions bash`
-            _yolomac_completions() {
+            # Generated by `devmac completions bash`
+            _devmac_completions() {
               local cur prev
               cur="${COMP_WORDS[COMP_CWORD]}"
               prev="${COMP_WORDS[COMP_CWORD-1]}"
@@ -496,31 +496,31 @@ public enum ShellCompletions {
                   ;;
               esac
             }
-            complete -F _yolomac_completions yolomac
+            complete -F _devmac_completions devmac
             """
 
         case .fish:
-            var lines = ["# Generated by `yolomac completions fish`"]
+            var lines = ["# Generated by `devmac completions fish`"]
             for sub in CLISubcommand.allCases where sub != .help && sub != .version {
-                lines.append("complete -c yolomac -n '__fish_use_subcommand' -a '\(sub.rawValue)'")
+                lines.append("complete -c devmac -n '__fish_use_subcommand' -a '\(sub.rawValue)'")
             }
-            lines.append("complete -c yolomac -l profile -s p -xa 'standard agentic'")
-            lines.append("complete -c yolomac -l dry-run -s n")
-            lines.append("complete -c yolomac -l yes -s y")
-            lines.append("complete -c yolomac -l no-sudo")
-            lines.append("complete -c yolomac -l no-shell-rc")
-            lines.append("complete -c yolomac -l strict")
-            lines.append("complete -c yolomac -l all")
-            lines.append("complete -c yolomac -l always-on")
-            lines.append("complete -c yolomac -l desktop-qol")
-            lines.append("complete -c yolomac -l disable-boot-spotlight")
-            lines.append("complete -c yolomac -l rust")
-            lines.append("complete -c yolomac -l rust-cache -xa 'sccache kache zccache none'")
-            lines.append("complete -c yolomac -l rust-routing -xa 'auto build-dir wrapper global-target none'")
-            lines.append("complete -c yolomac -l json")
-            lines.append("complete -c yolomac -n '__fish_seen_subcommand_from rust' -xa 'status pause resume'")
-            lines.append("complete -c yolomac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")
-            lines.append("complete -c yolomac -n '__fish_seen_subcommand_from completions' -xa 'zsh bash fish'")
+            lines.append("complete -c devmac -l profile -s p -xa 'standard agentic'")
+            lines.append("complete -c devmac -l dry-run -s n")
+            lines.append("complete -c devmac -l yes -s y")
+            lines.append("complete -c devmac -l no-sudo")
+            lines.append("complete -c devmac -l no-shell-rc")
+            lines.append("complete -c devmac -l strict")
+            lines.append("complete -c devmac -l all")
+            lines.append("complete -c devmac -l always-on")
+            lines.append("complete -c devmac -l desktop-qol")
+            lines.append("complete -c devmac -l disable-boot-spotlight")
+            lines.append("complete -c devmac -l rust")
+            lines.append("complete -c devmac -l rust-cache -xa 'sccache kache zccache none'")
+            lines.append("complete -c devmac -l rust-routing -xa 'auto build-dir wrapper global-target none'")
+            lines.append("complete -c devmac -l json")
+            lines.append("complete -c devmac -n '__fish_seen_subcommand_from rust' -xa 'status pause resume'")
+            lines.append("complete -c devmac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")
+            lines.append("complete -c devmac -n '__fish_seen_subcommand_from completions' -xa 'zsh bash fish'")
             return lines.joined(separator: "\n")
         }
     }

@@ -1,5 +1,5 @@
 import XCTest
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class HardwareSizingTests: XCTestCase {
     func testAgenticConcurrencyCapsScaleSafelyAcrossMacTiers() {

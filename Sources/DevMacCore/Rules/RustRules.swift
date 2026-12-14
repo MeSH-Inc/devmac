@@ -22,8 +22,8 @@ public struct RustExternalVolumePrepRule: SettingRule {
         case .rejected(let reason, _):
             return AuditReportItem(metadata: metadata, status: .error, detail: reason, remediation: "Format external build SSD as APFS (not ExFAT) and ensure it is mounted and writable.")
         case .valid(let info):
-            let buildDir = "\(info.mountPoint)/yolomac-build.noindex"
-            let cacheDir = "\(info.mountPoint)/yolomac-cache.noindex"
+            let buildDir = "\(info.mountPoint)/devmac-build.noindex"
+            let cacheDir = "\(info.mountPoint)/devmac-cache.noindex"
             let mdRes = context.runner.run("/usr/bin/mdutil", ["-s", info.mountPoint])
             let spotlightOff = mdRes.stdout.lowercased().contains("indexing disabled")
             let tmRes = context.runner.run("/usr/bin/tmutil", ["isexcluded", info.mountPoint])
@@ -44,7 +44,7 @@ public struct RustExternalVolumePrepRule: SettingRule {
                 metadata: metadata,
                 status: .needsAction,
                 detail: "APFS volume '\(info.volumeName)' (\(info.freeGiB) GiB free) needs: \(gaps.joined(separator: ", ")).",
-                remediation: "Run `yolomac apply --rust --ext-volume \"\(info.mountPoint)\"`."
+                remediation: "Run `devmac apply --rust --ext-volume \"\(info.mountPoint)\"`."
             )
         }
     }
@@ -57,8 +57,8 @@ public struct RustExternalVolumePrepRule: SettingRule {
         case .rejected(let reason, _):
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
         case .valid(let info):
-            let buildDir = "\(info.mountPoint)/yolomac-build.noindex"
-            let cacheDir = "\(info.mountPoint)/yolomac-cache.noindex"
+            let buildDir = "\(info.mountPoint)/devmac-build.noindex"
+            let cacheDir = "\(info.mountPoint)/devmac-cache.noindex"
             let mdRes = context.runner.run("/usr/bin/mdutil", ["-s", info.mountPoint])
             let spotlightOff = mdRes.stdout.lowercased().contains("indexing disabled")
             let tmRes = context.runner.run("/usr/bin/tmutil", ["isexcluded", info.mountPoint])
@@ -199,7 +199,7 @@ public struct RustCargoConfigRule: SettingRule {
         let plan = context.hardware.rustConcurrencyPlan(agentic: context.rustOptions.agenticConcurrency)
         let buildRoot: String
         if let ext = context.rustOptions.externalVolumePath {
-            buildRoot = "\(ext)/yolomac-build.noindex"
+            buildRoot = "\(ext)/devmac-build.noindex"
         } else {
             buildRoot = context.fs.expandTilde("~/DevBuild.noindex/cargo")
         }
@@ -263,18 +263,18 @@ public struct RustCargoConfigRule: SettingRule {
     public static func renderWorkspaceWrapperScript(externalVolumePath: String) -> String {
         """
         #!/usr/bin/env bash
-        # Managed by yolomac — per-workspace external target routing for Cargo < 1.91
+        # Managed by devmac — per-workspace external target routing for Cargo < 1.91
         set -euo pipefail
         EXT_VOL="\(externalVolumePath)"
-        REAL_CARGO="${YOLOMAC_REAL_CARGO:-$(PATH="${PATH#"$HOME/.local/bin:"}" command -v cargo)}"
+        REAL_CARGO="${DEVMAC_REAL_CARGO:-$(PATH="${PATH#"$HOME/.local/bin:"}" command -v cargo)}"
         if [[ -z "${CARGO_TARGET_DIR:-}" && -d "$EXT_VOL" ]]; then
           ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
           SLUG="$(basename "$ROOT" | tr -cd 'A-Za-z0-9._-')"
           HASH="$(printf '%s' "$ROOT" | /usr/bin/shasum -a 256 | cut -c1-12)"
-          export CARGO_TARGET_DIR="$EXT_VOL/yolomac-build.noindex/${SLUG}-${HASH}/target"
+          export CARGO_TARGET_DIR="$EXT_VOL/devmac-build.noindex/${SLUG}-${HASH}/target"
           mkdir -p "$CARGO_TARGET_DIR"
         elif [[ ! -d "$EXT_VOL" ]]; then
-          echo "[yolomac-cargo] Warning: external volume $EXT_VOL not mounted; using local target/" >&2
+          echo "[devmac-cargo] Warning: external volume $EXT_VOL not mounted; using local target/" >&2
         fi
         exec "$REAL_CARGO" "$@"
         """
@@ -286,7 +286,7 @@ public struct RustCargoConfigRule: SettingRule {
         }
         let existing = (try? context.fs.readString(atPath: context.cargoConfigFile)) ?? ""
         if ManagedBlock.contains(section: "rust", in: existing) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed yolomac Rust block is active in \(context.cargoConfigFile).")
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed devmac Rust block is active in \(context.cargoConfigFile).")
         }
         let cargoVer = Self.detectCargoVersion(runner: context.runner)
         let resolved = Self.resolveRoutingMode(
@@ -301,14 +301,14 @@ public struct RustCargoConfigRule: SettingRule {
                 metadata: metadata,
                 status: .warning,
                 detail: "Existing \(context.cargoConfigFile) defines custom TOML tables (\(externalTables.sorted().joined(separator: ", "))). Plan: routing=\(resolved.rawValue), jobs=\(plan.cargoJobs), cache=\(context.rustOptions.cacheBackend.rawValue).",
-                remediation: "Run `yolomac apply --rust` to emit a non-destructive snippet at ~/.config/yolomac/cargo-recommended.toml, or pass `--force-cargo-merge` to back up and replace cleanly."
+                remediation: "Run `devmac apply --rust` to emit a non-destructive snippet at ~/.config/devmac/cargo-recommended.toml, or pass `--force-cargo-merge` to back up and replace cleanly."
             )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
             detail: "Not configured yet. Plan: routing=\(resolved.rawValue), jobs=\(plan.cargoJobs), test_threads=\(plan.testThreads), cache=\(context.rustOptions.cacheBackend.rawValue).",
-            remediation: "Run `yolomac apply --rust`."
+            remediation: "Run `devmac apply --rust`."
         )
     }
 
@@ -335,7 +335,7 @@ public struct RustCargoConfigRule: SettingRule {
             if let found = context.runner.which(binName) {
                 cacheWrapperPath = found
             } else {
-                cacheMissingNote = "\(binName) is not installed yet — omitted rustc-wrapper so Cargo won't fail (install via: \(context.rustOptions.cacheBackend.installHint), then re-run `yolomac apply --rust`)."
+                cacheMissingNote = "\(binName) is not installed yet — omitted rustc-wrapper so Cargo won't fail (install via: \(context.rustOptions.cacheBackend.installHint), then re-run `devmac apply --rust`)."
             }
         }
 
@@ -353,7 +353,7 @@ public struct RustCargoConfigRule: SettingRule {
         var cmds: [String] = []
 
         if !conflicts.isEmpty && !context.rustOptions.forceCargoConfigMerge {
-            let recommendedPath = "\(context.yolomacConfigDir)/cargo-recommended.toml"
+            let recommendedPath = "\(context.devmacConfigDir)/cargo-recommended.toml"
             cmds.append("Write recommended Cargo snippet to \(recommendedPath)")
             if dryRun {
                 return ActionOutcome(
@@ -395,7 +395,7 @@ public struct RustCargoConfigRule: SettingRule {
         }
 
         cmds.append("Update managed block in \(context.cargoConfigFile) (routing=\(resolvedRouting.rawValue))")
-        let wrapperPath = context.fs.expandTilde("~/.local/bin/yolomac-cargo")
+        let wrapperPath = context.fs.expandTilde("~/.local/bin/devmac-cargo")
         if resolvedRouting == .workspaceWrapper, context.rustOptions.externalVolumePath != nil {
             cmds.append("Install per-workspace wrapper at \(wrapperPath)")
         }
@@ -427,7 +427,7 @@ public struct RustCargoConfigRule: SettingRule {
                     path: wrapperPath,
                     context: context,
                     records: &records,
-                    summary: "Restore ~/.local/bin/yolomac-cargo"
+                    summary: "Restore ~/.local/bin/devmac-cargo"
                 )
                 try context.fs.writeString(Self.renderWorkspaceWrapperScript(externalVolumePath: ext) + "\n", toPath: wrapperPath, posixPermissions: 0o755)
             }
@@ -447,8 +447,8 @@ public struct RustCargoConfigRule: SettingRule {
 }
 
 public struct RustCacheEnvAndDaemonRule: SettingRule {
-    public static let sccacheAgentLabel = "dev.yolomac.sccache-server"
-    public static let sccacheAgentRelPath = "~/Library/LaunchAgents/dev.yolomac.sccache-server.plist"
+    public static let sccacheAgentLabel = "dev.devmac.sccache-server"
+    public static let sccacheAgentRelPath = "~/Library/LaunchAgents/dev.devmac.sccache-server.plist"
 
     public let metadata = SettingMetadata(
         id: "rust.cache-env",
@@ -527,7 +527,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         if let ext = context.rustOptions.externalVolumePath {
             let vol = VolumeInspector.inspectVolume(atPath: ext, runner: context.runner, fs: context.fs)
             let size = context.rustOptions.cacheSizeGiB ?? vol?.recommendedCacheGiB ?? 32
-            return ("\(ext)/yolomac-cache.noindex/\(backendName)", size)
+            return ("\(ext)/devmac-cache.noindex/\(backendName)", size)
         }
         let localDir = context.fs.expandTilde("~/DevBuild.noindex/cache/\(backendName)")
         return (localDir, context.rustOptions.cacheSizeGiB ?? 20)
@@ -561,7 +561,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "Rust cache env not yet configured (planned: \(context.rustOptions.cacheBackend.rawValue) at \(cacheDir), \(sizeGiB)G).",
-            remediation: "Run `yolomac apply --rust`."
+            remediation: "Run `devmac apply --rust`."
         )
     }
 
@@ -572,7 +572,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         let (cacheDir, sizeGiB) = computeCacheRootAndSize(context: context)
         let workspaceRoots = AppDetector.detectWorkspaceRoots(fs: context.fs)
         let baseDirs = workspaceRoots.isEmpty ? nil : workspaceRoots.joined(separator: ",")
-        let privateTmpDir = context.fs.expandTilde("~/Library/Caches/yolomac-tmp")
+        let privateTmpDir = context.fs.expandTilde("~/Library/Caches/devmac-tmp")
         let envBody: String
         switch context.rustOptions.cacheBackend {
         case .sccache:
@@ -777,7 +777,7 @@ public struct RustExternalStatus: Codable, Sendable, Equatable {
 
 public enum RustExternalManager {
     private static func pausedStatePath(fs: FileSystemProviding) -> String {
-        fs.expandTilde("~/.config/yolomac/rust-paused-build-dir.txt")
+        fs.expandTilde("~/.config/devmac/rust-paused-build-dir.txt")
     }
 
     public static func extractBuildDirLine(from cargoToml: String) -> String? {
@@ -847,7 +847,7 @@ public enum RustExternalManager {
         try fs.writeString(active + "\n", toPath: pausedStatePath(fs: fs))
         let updated = toml.replacingOccurrences(of: "build-dir = \"\(active)\"", with: "build-dir = \"\(localFallback)\"")
         try fs.writeString(updated, toPath: cargoPath)
-        return "Paused external build-dir '\(active)' -> local '\(localFallback)'. Run `yolomac rust resume` when reconnected."
+        return "Paused external build-dir '\(active)' -> local '\(localFallback)'. Run `devmac rust resume` when reconnected."
     }
 
     /// Restores a previously paused external `/Volumes/...` `build-dir`.
@@ -861,7 +861,7 @@ public enum RustExternalManager {
         if comps.count >= 2 {
             let volPath = "/Volumes/\(comps[1])"
             if !fs.isDirectory(atPath: volPath) {
-                return "External volume \(volPath) is not mounted yet; mount it first before running `yolomac rust resume`."
+                return "External volume \(volPath) is not mounted yet; mount it first before running `devmac rust resume`."
             }
         }
         let cargoPath = fs.expandTilde("~/.cargo/config.toml")

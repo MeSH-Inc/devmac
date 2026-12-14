@@ -4,9 +4,9 @@ public enum RustRoutingMode: String, CaseIterable, Codable, Sendable {
     /// Uses native Cargo `build.build-dir` with `{workspace-path-hash}` on Rust >= 1.91,
     /// falling back to per-workspace external target wrapper on older Cargo.
     case auto
-    /// Explicitly writes Cargo 1.91+ `build.build-dir = "<ext>/yolomac-build.noindex/{workspace-path-hash}"`.
+    /// Explicitly writes Cargo 1.91+ `build.build-dir = "<ext>/devmac-build.noindex/{workspace-path-hash}"`.
     case nativeBuildDir = "build-dir"
-    /// Installs `~/.local/bin/yolomac-cargo` per-workspace target routing wrapper.
+    /// Installs `~/.local/bin/devmac-cargo` per-workspace target routing wrapper.
     case workspaceWrapper = "wrapper"
     /// Single shared `build.target-dir` (simple, single-agent friendly, serializes parallel builds).
     case globalTargetDir = "global-target"

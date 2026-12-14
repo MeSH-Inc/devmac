@@ -1,17 +1,17 @@
 import XCTest
 import Foundation
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class CLIIntegrationTests: XCTestCase {
     private func binaryURL() -> URL {
         let productsDir = Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
-        return productsDir.appendingPathComponent("yolomac")
+        return productsDir.appendingPathComponent("devmac")
     }
 
     private func runCLI(_ args: [String], stdinNull: Bool = true) throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let bin = binaryURL()
         guard FileManager.default.isExecutableFile(atPath: bin.path) else {
-            throw XCTSkip("Compiled yolomac executable not found at \(bin.path)")
+            throw XCTSkip("Compiled devmac executable not found at \(bin.path)")
         }
         let process = Process()
         process.executableURL = bin
@@ -39,7 +39,7 @@ final class CLIIntegrationTests: XCTestCase {
     func testVersionHelpListJSONAndCompletions() throws {
         let ver = try runCLI(["--version"])
         XCTAssertEqual(ver.exitCode, 0)
-        XCTAssertTrue(ver.stdout.contains("yolomac \(CLIParser.versionString)"))
+        XCTAssertTrue(ver.stdout.contains("devmac \(CLIParser.versionString)"))
 
         let help = try runCLI(["--help"])
         XCTAssertEqual(help.exitCode, 0)
@@ -53,7 +53,7 @@ final class CLIIntegrationTests: XCTestCase {
 
         let comp = try runCLI(["completions", "zsh"])
         XCTAssertEqual(comp.exitCode, 0)
-        XCTAssertTrue(comp.stdout.contains("#compdef yolomac"))
+        XCTAssertTrue(comp.stdout.contains("#compdef devmac"))
         XCTAssertTrue(comp.stdout.contains("--always-on"))
         XCTAssertTrue(comp.stdout.contains("--desktop-qol"))
     }
@@ -63,9 +63,9 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(badFlag.exitCode, 2)
         XCTAssertTrue(badFlag.stderr.contains("Unknown option"))
 
-        let badProfile = try runCLI(["apply", "--profile=yolo"])
+        let badProfile = try runCLI(["apply", "--profile=extreme"])
         XCTAssertEqual(badProfile.exitCode, 2)
-        XCTAssertTrue(badProfile.stderr.contains("Invalid value 'yolo'"))
+        XCTAssertTrue(badProfile.stderr.contains("Invalid value 'extreme'"))
 
         let badRule = try runCLI(["apply", "--only=limits.maxfilez"])
         XCTAssertEqual(badRule.exitCode, 2)

@@ -9,13 +9,13 @@ public enum ReceiptStoreError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .noReceiptFound(let path):
-            return "No yolomac state receipt found at \(path). Nothing to revert."
+            return "No devmac state receipt found at \(path). Nothing to revert."
         case .allReceiptsReverted:
-            return "All recorded yolomac receipts have already been reverted. Run `yolomac receipts` to inspect history."
+            return "All recorded devmac receipts have already been reverted. Run `devmac receipts` to inspect history."
         case .alreadyReverted(let id):
-            return "Receipt '\(id)' was already reverted. Run `yolomac receipts` to see remaining active receipts."
+            return "Receipt '\(id)' was already reverted. Run `devmac receipts` to see remaining active receipts."
         case .corruptReceipt(let msg):
-            return "Could not decode yolomac state receipt: \(msg)"
+            return "Could not decode devmac state receipt: \(msg)"
         }
     }
 }
@@ -38,15 +38,15 @@ public struct ReceiptStore: Sendable {
     }
 
     public var receiptsDirectory: String {
-        fs.expandTilde("~/.config/yolomac/receipts")
+        fs.expandTilde("~/.config/devmac/receipts")
     }
 
     public var latestReceiptPath: String {
-        fs.expandTilde("~/.config/yolomac/latest-receipt.json")
+        fs.expandTilde("~/.config/devmac/latest-receipt.json")
     }
 
     public func backupDirectory(forReceiptID id: String) -> String {
-        fs.expandTilde("~/.config/yolomac/backups/\(id)")
+        fs.expandTilde("~/.config/devmac/backups/\(id)")
     }
 
     public func save(_ receipt: StateReceipt) throws -> String {
@@ -131,7 +131,7 @@ public struct ReceiptStore: Sendable {
     }
 }
 
-/// Tracks user-acknowledged manual GUI checks (`yolomac ack <rule-id>`).
+/// Tracks user-acknowledged manual GUI checks (`devmac ack <rule-id>`).
 public struct AckStore: Sendable {
     public let fs: FileSystemProviding
 
@@ -140,7 +140,7 @@ public struct AckStore: Sendable {
     }
 
     public var ackFilePath: String {
-        fs.expandTilde("~/.config/yolomac/acked.json")
+        fs.expandTilde("~/.config/devmac/acked.json")
     }
 
     public func loadAcknowledgedIDs() -> Set<String> {

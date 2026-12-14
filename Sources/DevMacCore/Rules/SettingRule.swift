@@ -57,19 +57,19 @@ public struct SettingContext: Sendable {
         DetectedShell.from(loginShellPath: fs.loginShellPath)
     }
 
-    public var yolomacConfigDir: String {
-        fs.expandTilde("~/.config/yolomac")
+    public var devmacConfigDir: String {
+        fs.expandTilde("~/.config/devmac")
     }
 
     public var privateTempDir: String {
-        "\(yolomacConfigDir)/tmp"
+        "\(devmacConfigDir)/tmp"
     }
 
     public var shellEnvFile: String {
         switch detectedShell {
-        case .zsh: return "\(yolomacConfigDir)/env.zsh"
-        case .bash: return "\(yolomacConfigDir)/env.sh"
-        case .fish: return fs.expandTilde("~/.config/fish/conf.d/yolomac.fish")
+        case .zsh: return "\(devmacConfigDir)/env.zsh"
+        case .bash: return "\(devmacConfigDir)/env.sh"
+        case .fish: return fs.expandTilde("~/.config/fish/conf.d/devmac.fish")
         }
     }
 
@@ -99,7 +99,7 @@ public protocol SettingRule: Sendable {
 // MARK: - Shared Helpers for Rules
 
 public enum RuleHelpers {
-    /// Creates a temporary file inside a user-private `0700` directory (`~/.config/yolomac/tmp`)
+    /// Creates a temporary file inside a user-private `0700` directory (`~/.config/devmac/tmp`)
     /// rather than world-writable `/tmp`, preventing symlink/TOCTOU risks before `sudo install`.
     public static func writePrivateTempFile(
         prefix: String,
@@ -164,7 +164,7 @@ public enum RuleHelpers {
         }.joined(separator: "\n")
     }
 
-    /// Updates a named section in `~/.config/yolomac/env.{zsh,sh}` (or fish conf.d)
+    /// Updates a named section in `~/.config/devmac/env.{zsh,sh}` (or fish conf.d)
     /// and hooks `~/.zshrc` / `~/.bash_profile` unless `context.noShellRC` is set.
     public static func upsertShellEnvSection(
         ruleID: String,
@@ -179,7 +179,7 @@ public enum RuleHelpers {
         let envFile = context.shellEnvFile
 
         let existingEnv = (try? context.fs.readString(atPath: envFile)) ?? """
-        # Managed by yolomac — safe to inspect, reverted via `yolomac revert`
+        # Managed by devmac — safe to inspect, reverted via `devmac revert`
         """
         let updatedEnv = ManagedBlock.upsert(section: section, body: formattedBody, in: existingEnv)
         let envChanged = updatedEnv != existingEnv || !context.fs.fileExists(atPath: envFile)
@@ -188,9 +188,9 @@ public enum RuleHelpers {
         var updatedRC = ""
         if !context.noShellRC, let rcFile = context.shellRCFile {
             let existingRC = (try? context.fs.readString(atPath: rcFile)) ?? ""
-            let envRel = shell == .bash ? "$HOME/.config/yolomac/env.sh" : "$HOME/.config/yolomac/env.zsh"
+            let envRel = shell == .bash ? "$HOME/.config/devmac/env.sh" : "$HOME/.config/devmac/env.zsh"
             let hookBody = """
-            # Load yolomac developer environment settings
+            # Load devmac developer environment settings
             [ -f "\(envRel)" ] && . "\(envRel)"
             """
             updatedRC = ManagedBlock.upsert(section: "shell", body: hookBody, in: existingRC)
@@ -246,7 +246,7 @@ public enum RuleHelpers {
     }
 
     /// Checks whether an environment setting is already active either in the live process environment,
-    /// modular `~/.config/zsh/conf.d/*.zsh`, `~/.config/fish/conf.d/*.fish`, or yolomac's managed shell env.
+    /// modular `~/.config/zsh/conf.d/*.zsh`, `~/.config/fish/conf.d/*.fish`, or devmac's managed shell env.
     public static func isEnvConfigured(
         varName: String,
         expectedSubstring: String,

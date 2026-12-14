@@ -1,16 +1,16 @@
 # macOS Developer & Agentic Workflow Settings Matrix
 
 > Verified against modern macOS (**Sonoma 14**, **Sequoia 15** & **Tahoe 26**, Apple Silicon, APFS).
-> Every rule implemented by `yolomac` distinguishes **automatic CLI application**, **guided System Settings handoff** (where SIP/TCC intentionally blocks silent CLI edits), and **read-only hazard audits**.
+> Every rule implemented by `devmac` distinguishes **automatic CLI application**, **guided System Settings handoff** (where SIP/TCC intentionally blocks silent CLI edits), and **read-only hazard audits**.
 > Base profiles (`standard`, `agentic`) make **zero security weakenings**; settings with hardware, host-role, or personal-UX tradeoffs are isolated behind orthogonal opt-in module flags (`--always-on`, `--desktop-qol`, `--rust`, `--disable-boot-spotlight`).
 
 ## Automation Legend
 
 | Mode | Meaning |
 |---|---|
-| **Auto (User)** | Applied cleanly via CLI with no `sudo`, idempotent, and fully reversible via `yolomac revert`. |
-| **Auto (sudo)** | Applied cleanly via CLI with `sudo`, idempotent, and fully reversible via `yolomac revert`. |
-| **Guided GUI** | macOS SIP/TCC blocks silent CLI mutation; `yolomac` opens the exact `x-apple.systempreferences:` deep-link pane, lists detected apps/paths, and verifies where possible. |
+| **Auto (User)** | Applied cleanly via CLI with no `sudo`, idempotent, and fully reversible via `devmac revert`. |
+| **Auto (sudo)** | Applied cleanly via CLI with `sudo`, idempotent, and fully reversible via `devmac revert`. |
+| **Guided GUI** | macOS SIP/TCC blocks silent CLI mutation; `devmac` opens the exact `x-apple.systempreferences:` deep-link pane, lists detected apps/paths, and verifies where possible. |
 | **Audit / Warn** | Read-only hazard detection with actionable remediation. |
 
 ---
@@ -36,7 +36,7 @@
 | `security.tcc-preflight` | Optional TCC permission review (FDA, Accessibility, Automation) | Surfaces optional panes upfront so unattended runs don't hang mid-flight *(grant FDA only for protected dirs; Accessibility/Automation only for GUI-driving agents)* | Detect host apps → deep-links `?Privacy_AllFiles`, `?Privacy_Accessibility`, `?Privacy_Automation` | Guided GUI | Yes | `agentic` |
 | `security.firewall-audit` | Audit macOS Application Firewall posture | Surfaces unexpected local server blocks without blindly disabling firewall | `/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate` | Audit / Warn | N/A | `standard` |
 
-*(For specific downloaded CLI tools or browser drivers that hit `com.apple.quarantine`, use the explicit per-path helper `yolomac unquarantine <path>...` rather than global quarantine workarounds.)*
+*(For specific downloaded CLI tools or browser drivers that hit `com.apple.quarantine`, use the explicit per-path helper `devmac unquarantine <path>...` rather than global quarantine workarounds.)*
 
 ---
 
@@ -54,10 +54,10 @@
 
 | Rule ID | Setting / Action | Footgun It Solves | Mechanism | Automation | Reversible | Scope |
 |---|---|---|---|---|---|---|
-| `limits.maxfiles` | Raise `maxfiles` limit (`65536 / 524288` + `ulimit -n 65536`) | macOS `launchd` still defaults soft `maxfiles` to **256**, triggering `EMFILE` under Vite, Cargo, Playwright, and parallel agents | `/Library/LaunchDaemons/dev.yolomac.limit.maxfiles.plist` + managed shell `ulimit -n 65536` | Auto (sudo + User) | Yes | `standard` |
+| `limits.maxfiles` | Raise `maxfiles` limit (`65536 / 524288` + `ulimit -n 65536`) | macOS `launchd` still defaults soft `maxfiles` to **256**, triggering `EMFILE` under Vite, Cargo, Playwright, and parallel agents | `/Library/LaunchDaemons/dev.devmac.limit.maxfiles.plist` + managed shell `ulimit -n 65536` | Auto (sudo + User) | Yes | `standard` |
 | `limits.crash-reporter` | Suppress Crash Reporter modal dialogs | Crashing test binaries/fuzzers pop modal dialogs during headless agent runs | `defaults write com.apple.CrashReporter DialogType -string none` | Auto (User) | Yes | `standard` |
 | `limits.app-nap-off` | Disable App Nap on detected terminals & IDEs | Stops macOS throttling backgrounded terminals/IDEs running long agent loops | `defaults write <bundle-id> NSAppSleepDisabled -bool true` | Auto (User) | Yes | `agentic` |
-| `power.ac-awake` | Prevent idle sleep on AC power (`sleep 0`, `displaysleep 30`) | Stops overnight/long agentic runs disconnecting on docked workstations or Mac mini/Studio nodes *(battery sleep untouched; laptop travelers can use `yolomac awake -- <cmd>` instead)* | `sudo pmset -c sleep 0 displaysleep 30` | Auto (sudo) | Yes | `--always-on` |
+| `power.ac-awake` | Prevent idle sleep on AC power (`sleep 0`, `displaysleep 30`) | Stops overnight/long agentic runs disconnecting on docked workstations or Mac mini/Studio nodes *(battery sleep untouched; laptop travelers can use `devmac awake -- <cmd>` instead)* | `sudo pmset -c sleep 0 displaysleep 30` | Auto (sudo) | Yes | `--always-on` |
 
 ---
 
@@ -66,7 +66,7 @@
 | Rule ID | Setting / Action | Footgun It Solves | Mechanism | Automation | Reversible | Scope |
 |---|---|---|---|---|---|---|
 | `dev.git-macos-perf` | Enable Git macOS performance & Unicode defaults | Slow `git status` on large repos/worktrees; NFD/NFC filename bugs | `git config --global` `core.fsmonitor=true`, `core.untrackedCache=true`, `core.precomposeUnicode=true`, `feature.manyFiles=true` | Auto (User) | Yes | `standard` |
-| `dev.homebrew-agent-env` | Agent-friendly Homebrew env defaults | Surprise 2-minute `brew` auto-updates mid-agent-command | `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_ENV_HINTS=1` in `~/.config/yolomac/env.zsh` | Auto (User) | Yes | `agentic` |
+| `dev.homebrew-agent-env` | Agent-friendly Homebrew env defaults | Surprise 2-minute `brew` auto-updates mid-agent-command | `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_ENV_HINTS=1` in `~/.config/devmac/env.zsh` | Auto (User) | Yes | `agentic` |
 
 ---
 
@@ -86,15 +86,15 @@ See [RUST-CACHING-RESEARCH.md](RUST-CACHING-RESEARCH.md) for the full 2026 compa
 | Rule ID | Setting / Action | Mechanism | Automation | Reversible | Scope |
 |---|---|---|---|---|---|
 | `rust.ext-volume-prep` | Qualify external APFS volume (refuse ExFAT/FAT32), create `.noindex` build/cache dirs, disable Spotlight & Time Machine on volume | `diskutil info -plist`, `mkdir`, `mdutil -i off`, `tmutil addexclusion -v` | Auto (sudo) | Yes | `--rust` |
-| `rust.cargo-config` | Configure managed `~/.cargo/config.toml` block: native `build.build-dir = "<ext>/yolomac-build.noindex/{workspace-path-hash}"` (Rust ≥ 1.91) or wrapper/global fallback, pluggable `rustc-wrapper` (`sccache`/`kache`/`zccache`), hardware-sized `[build] jobs` & `[env]` thread caps (`force = false`), Cargo 1.88+ `[cache] auto-clean-frequency = "1 day"`, optional SSD-friendly `[profile.dev]` | Managed TOML block with byte-for-byte backup in state receipt | Auto (User) | Yes | `--rust` |
-| `rust.cache-env` | Export `SCCACHE_DIR` / `SCCACHE_CACHE_SIZE` (or `KACHE_DIR` / `ZCCACHE_DIR`) + stable-`TMPDIR` `sccache` LaunchAgent (`~/Library/LaunchAgents/dev.yolomac.sccache-server.plist`) | Managed shell snippet + LaunchAgent | Auto (User) | Yes | `--rust` |
+| `rust.cargo-config` | Configure managed `~/.cargo/config.toml` block: native `build.build-dir = "<ext>/devmac-build.noindex/{workspace-path-hash}"` (Rust ≥ 1.91) or wrapper/global fallback, pluggable `rustc-wrapper` (`sccache`/`kache`/`zccache`), hardware-sized `[build] jobs` & `[env]` thread caps (`force = false`), Cargo 1.88+ `[cache] auto-clean-frequency = "1 day"`, optional SSD-friendly `[profile.dev]` | Managed TOML block with byte-for-byte backup in state receipt | Auto (User) | Yes | `--rust` |
+| `rust.cache-env` | Export `SCCACHE_DIR` / `SCCACHE_CACHE_SIZE` (or `KACHE_DIR` / `ZCCACHE_DIR`) + stable-`TMPDIR` `sccache` LaunchAgent (`~/Library/LaunchAgents/dev.devmac.sccache-server.plist`) | Managed shell snippet + LaunchAgent | Auto (User) | Yes | `--rust` |
 | `rust.tooling-audit` | Check for Cargo 1.91+, cache binary (`sccache`/`kache`/`zccache`), `cargo-nextest`, `cargo-binstall`, `cargo-hakari`, and `cargo-sweep` | Read-only check with exact install command | Audit / Warn | N/A | `--rust` |
 
 ---
 
 ## 8. Deprecated Myths Explicitly Avoided
 
-- **`HOMEBREW_CASK_OPTS="--no-quarantine"`**: Removed in Homebrew 5.0+ (`--no-quarantine` errors on CLI and is silently ignored in `HOMEBREW_CASK_OPTS`; Homebrew always quarantines casks). Use `yolomac unquarantine <path>` for specific trusted tools instead.
+- **`HOMEBREW_CASK_OPTS="--no-quarantine"`**: Removed in Homebrew 5.0+ (`--no-quarantine` errors on CLI and is silently ignored in `HOMEBREW_CASK_OPTS`; Homebrew always quarantines casks). Use `devmac unquarantine <path>` for specific trusted tools instead.
 - **`defaults write com.apple.LaunchServices LSQuarantine -bool false`**: Ignored on modern macOS (Big Sur through Sonoma/Sequoia/Tahoe); macOS still attaches `com.apple.quarantine` and enforces Gatekeeper/notarization regardless.
 - **`.metadata_never_index` inside subfolders**: Ignored by modern APFS Spotlight (`mds`).
 - **`sudo spctl --global-disable` / `--master-disable`**: Blocked/removed from CLI in macOS Sequoia 15+.

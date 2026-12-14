@@ -19,8 +19,8 @@ release-unsigned:
 
 install-local: build
 	install -d "$(PREFIX)/bin"
-	install -m 0755 .build/release/yolomac "$(PREFIX)/bin/yolomac"
-	@echo "Installed yolomac to $(PREFIX)/bin/yolomac"
+	install -m 0755 .build/release/devmac "$(PREFIX)/bin/devmac"
+	@echo "Installed devmac to $(PREFIX)/bin/devmac"
 
 clean:
 	rm -rf .build dist

@@ -1,8 +1,8 @@
 import Foundation
 
 public struct MaxFilesLimitRule: SettingRule {
-    public static let launchDaemonLabel = "dev.yolomac.limit.maxfiles"
-    public static let launchDaemonPath = "/Library/LaunchDaemons/dev.yolomac.limit.maxfiles.plist"
+    public static let launchDaemonLabel = "dev.devmac.limit.maxfiles"
+    public static let launchDaemonPath = "/Library/LaunchDaemons/dev.devmac.limit.maxfiles.plist"
     public static let softLimit = 65536
     public static let hardLimit = 524288
 
@@ -92,7 +92,7 @@ public struct MaxFilesLimitRule: SettingRule {
         let needsShellEdit = !shellAlreadyRaisesUlimit(context: context)
         var cmds: [String] = []
         if needsShellEdit {
-            cmds.append("Write ulimit -n \(Self.softLimit) to ~/.config/yolomac/env.zsh")
+            cmds.append("Write ulimit -n \(Self.softLimit) to ~/.config/devmac/env.zsh")
         }
         cmds.append("sudo install -m 0644 \(Self.launchDaemonPath)")
         cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
@@ -127,7 +127,7 @@ public struct MaxFilesLimitRule: SettingRule {
                     title: metadata.title,
                     status: .applied,
                     detail: "Configured shell `ulimit -n \(Self.softLimit)` (skipped system LaunchDaemon because --no-sudo was specified).",
-                    commands: ["Write ulimit -n \(Self.softLimit) to ~/.config/yolomac/env.zsh"]
+                    commands: ["Write ulimit -n \(Self.softLimit) to ~/.config/devmac/env.zsh"]
                 )
             }
             return ActionOutcome(
@@ -302,7 +302,7 @@ public struct PowerACAwakeRule: SettingRule {
         id: "power.ac-awake",
         category: .limits,
         title: "Prevent idle system sleep on AC power (sleep=0, displaysleep=30)",
-        summary: "Always-on opt-in for docked workstations, Mac mini/Studio nodes, and overnight agent runners (battery sleep untouched; laptop travelers can use `yolomac awake -- <cmd>` instead).",
+        summary: "Always-on opt-in for docked workstations, Mac mini/Studio nodes, and overnight agent runners (battery sleep untouched; laptop travelers can use `devmac awake -- <cmd>` instead).",
         module: .alwaysOn,
         automation: .autoSudo,
         reversible: true

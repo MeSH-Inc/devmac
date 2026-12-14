@@ -35,7 +35,7 @@ public struct DesktopFinderRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "Not yet set: \(missing.joined(separator: ", "))",
-            remediation: "Run `yolomac apply --desktop-qol` (or `--only desktop.finder`)."
+            remediation: "Run `devmac apply --desktop-qol` (or `--only desktop.finder`)."
         )
     }
 
@@ -83,7 +83,7 @@ public struct DesktopKeyRepeatRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "NSGlobalDomain.ApplePressAndHoldEnabled is not set to false (macOS press-and-hold accent popup active).",
-            remediation: "Run `yolomac apply --desktop-qol` (or `--only desktop.key-repeat`)."
+            remediation: "Run `devmac apply --desktop-qol` (or `--only desktop.key-repeat`)."
         )
     }
 

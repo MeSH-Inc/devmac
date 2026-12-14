@@ -4,11 +4,11 @@ import Foundation
 /// Preserves every byte outside the managed block untouched.
 public enum ManagedBlock {
     public static func startMarker(section: String) -> String {
-        "# >>> yolomac:\(section) >>>"
+        "# >>> devmac:\(section) >>>"
     }
 
     public static func endMarker(section: String) -> String {
-        "# <<< yolomac:\(section) <<<"
+        "# <<< devmac:\(section) <<<"
     }
 
     public static func contains(section: String, in content: String) -> Bool {

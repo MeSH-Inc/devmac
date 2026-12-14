@@ -1,5 +1,5 @@
 import XCTest
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class CLIParserTests: XCTestCase {
     func testNoArgsDefaultsToWizard() throws {
@@ -46,7 +46,6 @@ final class CLIParserTests: XCTestCase {
     func testInvalidFlagsThrowErrors() {
         XCTAssertThrowsError(try CLIParser.parse(["bogus"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--profile", "extreme"]))
-        XCTAssertThrowsError(try CLIParser.parse(["apply", "--profile", "yolo"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--rust-cache", "unknown"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--ext-volume"]))
     }
@@ -107,8 +106,8 @@ final class CLIParserTests: XCTestCase {
         XCTAssertEqual(try CLIParser.parse(["ack", "--clear"]).clearState, true)
         XCTAssertEqual(try CLIParser.parse(["open-panes", "spotlight", "--copy", "--reveal"]).copyToClipboard, true)
 
-        XCTAssertTrue(ShellCompletions.generate(for: .zsh).contains("#compdef yolomac"))
-        XCTAssertTrue(ShellCompletions.generate(for: .bash).contains("complete -F _yolomac_completions yolomac"))
-        XCTAssertTrue(ShellCompletions.generate(for: .fish).contains("complete -c yolomac"))
+        XCTAssertTrue(ShellCompletions.generate(for: .zsh).contains("#compdef devmac"))
+        XCTAssertTrue(ShellCompletions.generate(for: .bash).contains("complete -F _devmac_completions devmac"))
+        XCTAssertTrue(ShellCompletions.generate(for: .fish).contains("complete -c devmac"))
     }
 }

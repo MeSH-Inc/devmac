@@ -1,6 +1,6 @@
 import Foundation
 import Darwin
-import YoloMacCore
+import DevMacCore
 
 enum InteractiveWizard {
     private static func prompt(_ message: String, defaultValue: String = "") -> String {
@@ -22,7 +22,7 @@ enum InteractiveWizard {
 
     static func run(fs: FileSystemProviding, runner: CommandRunner, hardware: HardwareProfile, noShellRC: Bool = false) -> Int32 {
         guard isatty(STDIN_FILENO) != 0 else {
-            fputs("Error: `yolomac wizard` requires an interactive terminal (TTY). For non-interactive runs, use `yolomac apply --profile agentic --yes` (or `--dry-run`).\n", stderr)
+            fputs("Error: `devmac wizard` requires an interactive terminal (TTY). For non-interactive runs, use `devmac apply --profile agentic --yes` (or `--dry-run`).\n", stderr)
             return 2
         }
         TerminalUI.printBanner(hardware: hardware)
@@ -95,7 +95,7 @@ enum InteractiveWizard {
             default: rustOptions.cacheBackend = .sccache
             }
             if let bin = rustOptions.cacheBackend.binaryName, runner.which(bin) == nil {
-                print(TerminalUI.yellow("  Note: `\(bin)` is not on PATH yet — yolomac will configure env dirs cleanly and omit rustc-wrapper until you install it:"))
+                print(TerminalUI.yellow("  Note: `\(bin)` is not on PATH yet — devmac will configure env dirs cleanly and omit rustc-wrapper until you install it:"))
                 print(TerminalUI.dim("        \(rustOptions.cacheBackend.installHint)"))
             }
 
@@ -126,7 +126,7 @@ enum InteractiveWizard {
         )
 
         do {
-            let preview = try YoloMacEngine.apply(context: previewContext, dryRun: true)
+            let preview = try DevMacEngine.apply(context: previewContext, dryRun: true)
             TerminalUI.printApply(preview, hardware: hardware)
         } catch {
             fputs("Preview failed: \(error.localizedDescription)\n", stderr)
@@ -136,7 +136,7 @@ enum InteractiveWizard {
         // 4. Confirm & apply
         print("")
         print(TerminalUI.bold("Step 4/4: Confirm & Apply"))
-        guard promptYesNo("Apply these changes now (with full backup & `yolomac revert` receipt)?", defaultYes: false) else {
+        guard promptYesNo("Apply these changes now (with full backup & `devmac revert` receipt)?", defaultYes: false) else {
             print(TerminalUI.dim("Cancelled. No changes were made."))
             return 0
         }
@@ -155,7 +155,7 @@ enum InteractiveWizard {
         )
 
         do {
-            let result = try YoloMacEngine.apply(context: liveContext, dryRun: false)
+            let result = try DevMacEngine.apply(context: liveContext, dryRun: false)
             TerminalUI.printApply(result, hardware: hardware)
             let hasFailure = result.outcomes.contains(where: { $0.status == .failed })
             return hasFailure ? 1 : 0

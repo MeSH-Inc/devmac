@@ -1,5 +1,5 @@
 import XCTest
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class ManagedBlockTests: XCTestCase {
     func testInsertUpdateRemovePreservesSurroundingContent() {
@@ -8,13 +8,13 @@ final class ManagedBlockTests: XCTestCase {
         alias ll="ls -la"
         """
 
-        let inserted = ManagedBlock.upsert(section: "shell", body: "source ~/.config/yolomac/env.zsh", in: original)
+        let inserted = ManagedBlock.upsert(section: "shell", body: "source ~/.config/devmac/env.zsh", in: original)
         XCTAssertTrue(ManagedBlock.contains(section: "shell", in: inserted))
         XCTAssertTrue(inserted.contains("alias ll=\"ls -la\""))
 
         // Idempotent update replaces only inside the fenced block
-        let updated = ManagedBlock.upsert(section: "shell", body: "source ~/.config/yolomac/env.zsh # v2", in: inserted)
-        XCTAssertEqual(updated.components(separatedBy: "# >>> yolomac:shell >>>").count - 1, 1)
+        let updated = ManagedBlock.upsert(section: "shell", body: "source ~/.config/devmac/env.zsh # v2", in: inserted)
+        XCTAssertEqual(updated.components(separatedBy: "# >>> devmac:shell >>>").count - 1, 1)
         XCTAssertTrue(updated.contains("# v2"))
         XCTAssertTrue(updated.contains("export PATH=\"/opt/homebrew/bin:$PATH\""))
 
@@ -33,12 +33,12 @@ final class ManagedBlockTests: XCTestCase {
         [env]
         FOO = "bar"
 
-        # >>> yolomac:rust >>>
+        # >>> devmac:rust >>>
         [cache]
         auto-clean-frequency = "1 day"
         [profile.dev]
         split-debuginfo = "unpacked"
-        # <<< yolomac:rust <<<
+        # <<< devmac:rust <<<
         """
 
         let tables = ManagedBlock.externalTOMLTables(in: content, ignoringSection: "rust")

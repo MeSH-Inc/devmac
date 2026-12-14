@@ -1,6 +1,6 @@
 import Foundation
 import Darwin
-import YoloMacCore
+import DevMacCore
 
 enum TerminalUI {
     static var useColor: Bool {
@@ -46,7 +46,7 @@ enum TerminalUI {
     }
 
     static func printBanner(hardware: HardwareProfile) {
-        print(bold("yolomac \(CLIParser.versionString)") + dim(" — macOS developer & agentic workflow setup"))
+        print(bold("devmac \(CLIParser.versionString)") + dim(" — macOS developer & agentic workflow setup"))
         print(dim("Host: macOS \(hardware.macOSVersion) (\(hardware.architecture)) | \(hardware.performanceCores)P+\(hardware.efficiencyCores)E cores | \(hardware.memoryGiB) GiB RAM"))
         print("")
     }
@@ -91,15 +91,15 @@ enum TerminalUI {
         if summary.guidedCount > 0 {
             print(bold("Manual GUI: ")
                 + cyan("\(summary.guidedCount) one-time check(s)")
-                + dim(" (verify via `yolomac open-panes`, then silence with `yolomac ack <rule-id>`)"))
+                + dim(" (verify via `devmac open-panes`, then silence with `devmac ack <rule-id>`)"))
         }
         if showProfileHint {
-            print(dim("Tip: run `yolomac audit --profile agentic --rust` to also check agentic and Rust rules, or `yolomac list --all` to see all profiles and optional modules."))
+            print(dim("Tip: run `devmac audit --profile agentic --rust` to also check agentic and Rust rules, or `devmac list --all` to see all profiles and optional modules."))
         }
     }
 
     static func printReceipts(_ receipts: [StoredReceipt]) {
-        print(bold("yolomac Saved Receipts (\(receipts.count)):"))
+        print(bold("devmac Saved Receipts (\(receipts.count)):"))
         print("")
         if receipts.isEmpty {
             print("  No receipts saved yet.")
@@ -112,17 +112,17 @@ enum TerminalUI {
             print("          \(dim(item.path))")
         }
         print("")
-        print(dim("Revert latest active receipt: `yolomac revert`  |  Revert all active: `yolomac revert --all`"))
+        print(dim("Revert latest active receipt: `devmac revert`  |  Revert all active: `devmac revert --all`"))
     }
 
     static func printRustStatus(_ st: RustExternalStatus) {
-        print(bold("yolomac Rust Routing & Cache Status"))
+        print(bold("devmac Rust Routing & Cache Status"))
         print("")
         print("  Cargo version:       \(st.cargoVersion ?? "not found")")
         print("  Cargo config:        \(st.cargoConfigPath)")
         print("  Active build-dir:    \(st.activeBuildDir ?? dim("(default per-workspace target/ or symlink)"))")
         if let paused = st.pausedExternalBuildDir {
-            print("  Paused external dir: \(yellow(paused)) \(dim("(run `yolomac rust resume` when reconnected)"))")
+            print("  Paused external dir: \(yellow(paused)) \(dim("(run `devmac rust resume` when reconnected)"))")
         }
         if let mounted = st.externalVolumeMounted {
             print("  External volume:     \(mounted ? green("mounted") : red("NOT mounted"))")
@@ -169,7 +169,7 @@ enum TerminalUI {
             print(yellow("Dry-run complete. Re-run without --dry-run to apply."))
         } else if let receiptPath = summary.receiptPath {
             print(green("State receipt saved: ") + receiptPath)
-            print(dim("To undo all changes recorded in this run: `yolomac revert`"))
+            print(dim("To undo all changes recorded in this run: `devmac revert`"))
         } else {
             print(dim("No system mutations were needed; no new revert receipt created."))
         }
@@ -177,7 +177,7 @@ enum TerminalUI {
 
     static func printRevert(_ summary: RevertSummary) {
         let mode = summary.dryRun ? yellow("DRY-RUN REVERT PREVIEW") : green("REVERT COMPLETE")
-        print(bold("yolomac revert") + "  " + mode + dim(" (receipt: \(summary.receiptID))"))
+        print(bold("devmac revert") + "  " + mode + dim(" (receipt: \(summary.receiptID))"))
         print("")
         for outcome in summary.outcomes {
             print("\(badge(for: outcome.status)) \(bold(outcome.ruleID))  \(outcome.title)")
@@ -187,8 +187,8 @@ enum TerminalUI {
 
     static func printRuleList(_ rules: [SettingRule], showingAll: Bool = false) {
         let heading = showingAll
-            ? "yolomac Settings Matrix (\(rules.count) rules — all profiles & opt-in modules)"
-            : "yolomac Settings Matrix (\(rules.count) rules)"
+            ? "devmac Settings Matrix (\(rules.count) rules — all profiles & opt-in modules)"
+            : "devmac Settings Matrix (\(rules.count) rules)"
         print(bold(heading))
         print("")
         var lastCat: SettingCategory? = nil
@@ -211,7 +211,7 @@ enum TerminalUI {
         }
         if !showingAll {
             print("")
-            print(dim("Tip: run `yolomac list --all` to inspect all profiles and orthogonal opt-in modules (--always-on, --desktop-qol, --rust, --disable-boot-spotlight)."))
+            print(dim("Tip: run `devmac list --all` to inspect all profiles and orthogonal opt-in modules (--always-on, --desktop-qol, --rust, --disable-boot-spotlight)."))
         }
     }
 

@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to `yolomac` are documented here.
+All notable changes to `devmac` are documented here.
+
+## [0.3.0] - 2026-12-14
+
+### Changed
+- **Renamed project, CLI, Swift package, config directory, and LaunchDaemon/LaunchAgent labels from `yolomac` to `devmac`** (`~/.config/devmac/`, `dev.devmac.*`, `MeSH-Inc/devmac`, `brew install MeSH-Inc/tap/devmac`).
 
 ## [0.2.0] - 2026-12-14
 

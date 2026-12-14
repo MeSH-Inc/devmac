@@ -28,7 +28,7 @@ public struct RevertSummary: Codable, Sendable {
     public let outcomes: [ActionOutcome]
 }
 
-public enum YoloMacEngine {
+public enum DevMacEngine {
     public static func makeReceiptID(date: Date = Date()) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
@@ -55,7 +55,7 @@ public enum YoloMacEngine {
                 return AuditReportItem(
                     metadata: item.metadata,
                     status: .configured,
-                    detail: "Acknowledged manual GUI check via `yolomac ack` (\(item.detail)).",
+                    detail: "Acknowledged manual GUI check via `devmac ack` (\(item.detail)).",
                     remediation: nil,
                     guidedURLs: item.guidedURLs,
                     suggestedItems: []

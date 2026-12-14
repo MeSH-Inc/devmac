@@ -220,7 +220,7 @@ public struct TouchIDSudoRule: SettingRule {
         if existed {
             priorContent = (try? context.fs.readString(atPath: Self.sudoLocalPath)) ?? ""
         }
-        var pamLines = ["# sudo_local: managed by yolomac (survives macOS updates)"]
+        var pamLines = ["# sudo_local: managed by devmac (survives macOS updates)"]
         if let reattachPath = pamReattach {
             pamLines.append("auth       optional       \(reattachPath)")
         }
@@ -323,7 +323,7 @@ public struct TCCPreflightRule: SettingRule {
             metadata: metadata,
             status: .guidedRequired,
             detail: "Optional per-workflow review: grant Full Disk Access only if tools read protected dirs, and Accessibility/Automation only if agents drive GUI apps.",
-            remediation: "Review only needed panes via `yolomac open-panes fda|accessibility|automation`, then `yolomac ack security.tcc-preflight`.",
+            remediation: "Review only needed panes via `devmac open-panes fda|accessibility|automation`, then `devmac ack security.tcc-preflight`.",
             guidedURLs: [Self.fullDiskURL, Self.accessibilityURL, Self.automationURL],
             suggestedItems: apps
         )

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, sign, notarize, and package a universal macOS release of yolomac.
+# Build, sign, notarize, and package a universal macOS release of devmac.
 #
 # Signing & notarization read environment variables only (no hardcoded credentials):
 #   APPLE_SIGNING_IDENTITY   "Developer ID Application: <Org> (<TEAM_ID>)"
@@ -15,7 +15,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 unsigned_local=0
-github_repo="${YOLOMAC_GITHUB_REPO:-MeSH-Inc/yolomac}"
+github_repo="${DEVMAC_GITHUB_REPO:-MeSH-Inc/devmac}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --unsigned-local) unsigned_local=1; shift ;;
@@ -28,9 +28,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-version="$(sed -n 's/.*versionString = "\([^"]*\)".*/\1/p' Sources/YoloMacCore/CLI/CLIOptions.swift | head -n 1)"
+version="$(sed -n 's/.*versionString = "\([^"]*\)".*/\1/p' Sources/DevMacCore/CLI/CLIOptions.swift | head -n 1)"
 if [[ -z "$version" ]]; then
-  echo "Failed to extract versionString from Sources/YoloMacCore/CLI/CLIOptions.swift" >&2
+  echo "Failed to extract versionString from Sources/DevMacCore/CLI/CLIOptions.swift" >&2
   exit 1
 fi
 
@@ -48,10 +48,10 @@ fi
 echo "==> Running swift test"
 swift test
 
-echo "==> Building universal release binary (arm64 + x86_64) for yolomac v${version}"
+echo "==> Building universal release binary (arm64 + x86_64) for devmac v${version}"
 swift build -c release --arch arm64 --arch x86_64
 
-bin_path="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/yolomac"
+bin_path="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/devmac"
 if [[ ! -x "$bin_path" ]]; then
   echo "Expected universal binary not found at $bin_path" >&2
   exit 1
@@ -61,7 +61,7 @@ lipo -info "$bin_path"
 dist_dir="${repo_root}/dist/v${version}"
 rm -rf "$dist_dir"
 mkdir -p "$dist_dir"
-staged_bin="${dist_dir}/yolomac"
+staged_bin="${dist_dir}/devmac"
 cp "$bin_path" "$staged_bin"
 chmod 0755 "$staged_bin"
 
@@ -70,7 +70,7 @@ if (( unsigned_local == 0 )); then
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$staged_bin"
   codesign --verify --strict --verbose=2 "$staged_bin"
 
-  notary_zip="${dist_dir}/yolomac-v${version}-notary.zip"
+  notary_zip="${dist_dir}/devmac-v${version}-notary.zip"
   ditto -c -k --keepParent "$staged_bin" "$notary_zip"
   echo "==> Submitting to Apple notarization service (profile: ${APPLE_NOTARY_PROFILE})"
   xcrun notarytool submit "$notary_zip" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
@@ -79,13 +79,13 @@ else
   echo "==> Skipping Developer ID signing and notarization (--unsigned-local)"
 fi
 
-tarball="yolomac-v${version}-universal-apple-darwin.tar.gz"
-tar -C "$dist_dir" -czf "${dist_dir}/${tarball}" yolomac
+tarball="devmac-v${version}-universal-apple-darwin.tar.gz"
+tar -C "$dist_dir" -czf "${dist_dir}/${tarball}" devmac
 sha256="$(shasum -a 256 "${dist_dir}/${tarball}" | awk '{print $1}')"
 printf "%s  %s\n" "$sha256" "$tarball" > "${dist_dir}/SHA256SUMS"
 
-cat > "${dist_dir}/yolomac.rb" <<EOF
-class Yolomac < Formula
+cat > "${dist_dir}/devmac.rb" <<EOF
+class Devmac < Formula
   desc "One-time macOS developer and agentic workflow setup CLI"
   homepage "https://github.com/${github_repo}"
   url "https://github.com/${github_repo}/releases/download/v${version}/${tarball}"
@@ -94,13 +94,13 @@ class Yolomac < Formula
   depends_on :macos
 
   def install
-    bin.install "yolomac"
-    generate_completions_from_executable(bin/"yolomac", "completions", shells: [:bash, :zsh, :fish])
+    bin.install "devmac"
+    generate_completions_from_executable(bin/"devmac", "completions", shells: [:bash, :zsh, :fish])
   end
 
   test do
-    assert_match "yolomac ${version}", shell_output("#{bin}/yolomac --version")
-    output = shell_output("#{bin}/yolomac list --json")
+    assert_match "devmac ${version}", shell_output("#{bin}/devmac --version")
+    output = shell_output("#{bin}/devmac list --json")
     assert_match "limits.maxfiles", output
   end
 end

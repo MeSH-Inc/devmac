@@ -1,6 +1,6 @@
 import Foundation
 import Darwin
-import YoloMacCore
+import DevMacCore
 
 func runMain() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
@@ -17,7 +17,7 @@ func runMain() -> Int32 {
         print(CLIParser.usageText())
         return 0
     case .version:
-        print("yolomac \(CLIParser.versionString)")
+        print("devmac \(CLIParser.versionString)")
         return 0
     case .completions:
         let rawShell = invocation.positionalArgs.first ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh").lastPathComponent
@@ -31,11 +31,11 @@ func runMain() -> Int32 {
         break
     }
 
-    // P0.2 Guard: refuse accidental `sudo yolomac` so user dotfiles/preferences aren't written as root.
+    // P0.2 Guard: refuse accidental `sudo devmac` so user dotfiles/preferences aren't written as root.
     let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .rust, .ack]
     if geteuid() == 0 && ProcessInfo.processInfo.environment["SUDO_USER"] != nil && !invocation.allowRoot && mutatingSubcommands.contains(invocation.subcommand) {
-        fputs("Error: Do not run `yolomac` with `sudo` — running as root writes root-owned files into your home directory and targets /var/root defaults.\n", stderr)
-        fputs("Run `yolomac` as your normal user; it will prompt for `sudo` automatically when needed (or pass `--allow-root` in headless root CI).\n", stderr)
+        fputs("Error: Do not run `devmac` with `sudo` — running as root writes root-owned files into your home directory and targets /var/root defaults.\n", stderr)
+        fputs("Run `devmac` as your normal user; it will prompt for `sudo` automatically when needed (or pass `--allow-root` in headless root CI).\n", stderr)
         return 2
     }
 
@@ -97,7 +97,7 @@ func runMain() -> Int32 {
             if invocation.jsonOutput {
                 TerminalUI.printJSON(current)
             } else if current.isEmpty {
-                print("No manual GUI checks acknowledged yet. Usage: `yolomac ack security.dev-tools spotlight.privacy-guide`")
+                print("No manual GUI checks acknowledged yet. Usage: `devmac ack security.dev-tools spotlight.privacy-guide`")
             } else {
                 print("Acknowledged manual GUI checks:")
                 for id in current { print("  • \(id)") }
@@ -148,7 +148,7 @@ func runMain() -> Int32 {
                 return 1
             }
         default:
-            fputs("Unknown rust action '\(action)'. Usage: `yolomac rust <status|pause|resume>`\n", stderr)
+            fputs("Unknown rust action '\(action)'. Usage: `devmac rust <status|pause|resume>`\n", stderr)
             return 2
         }
 
@@ -164,7 +164,7 @@ func runMain() -> Int32 {
             noShellRC: invocation.noShellRC,
             enabledModules: invocation.enabledModules
         )
-        let summary = YoloMacEngine.audit(
+        let summary = DevMacEngine.audit(
             context: context,
             onlyIDs: invocation.onlyIDs,
             skipIDs: invocation.skipIDs
@@ -194,11 +194,11 @@ func runMain() -> Int32 {
 
         if !invocation.dryRun && !invocation.assumeYes && !invocation.jsonOutput {
             guard isatty(STDIN_FILENO) != 0 else {
-                fputs("Error: `yolomac apply` requires confirmation on an interactive terminal. Pass `--yes` to apply non-interactively or `--dry-run` to preview.\n", stderr)
+                fputs("Error: `devmac apply` requires confirmation on an interactive terminal. Pass `--yes` to apply non-interactively or `--dry-run` to preview.\n", stderr)
                 return 2
             }
             do {
-                let preview = try YoloMacEngine.apply(
+                let preview = try DevMacEngine.apply(
                     context: context,
                     dryRun: true,
                     onlyIDs: invocation.onlyIDs,
@@ -220,7 +220,7 @@ func runMain() -> Int32 {
         }
 
         do {
-            let summary = try YoloMacEngine.apply(
+            let summary = try DevMacEngine.apply(
                 context: context,
                 dryRun: invocation.dryRun,
                 onlyIDs: invocation.onlyIDs,
@@ -243,13 +243,13 @@ func runMain() -> Int32 {
         if invocation.revertAll {
             let active = store.listReceipts().filter { !$0.receipt.isReverted }
             guard !active.isEmpty else {
-                fputs("Error: No active unreverted receipts found. Run `yolomac receipts` to inspect history.\n", stderr)
+                fputs("Error: No active unreverted receipts found. Run `devmac receipts` to inspect history.\n", stderr)
                 return 1
             }
             var summaries: [RevertSummary] = []
             var anyFailed = false
             for stored in active {
-                let summary = YoloMacEngine.revert(
+                let summary = DevMacEngine.revert(
                     receipt: stored.receipt,
                     receiptPath: stored.path,
                     fs: fs,
@@ -289,7 +289,7 @@ func runMain() -> Int32 {
             return 1
         }
 
-        let summary = YoloMacEngine.revert(
+        let summary = DevMacEngine.revert(
             receipt: target.receipt,
             receiptPath: target.path,
             fs: fs,
@@ -359,7 +359,7 @@ func runMain() -> Int32 {
 
     case .unquarantine:
         guard !invocation.positionalArgs.isEmpty else {
-            fputs("Usage: yolomac unquarantine <path> [path...]\n", stderr)
+            fputs("Usage: devmac unquarantine <path> [path...]\n", stderr)
             return 2
         }
         var exitCode: Int32 = 0
@@ -382,7 +382,7 @@ func runMain() -> Int32 {
 
     case .awake:
         guard !invocation.positionalArgs.isEmpty else {
-            fputs("Usage: yolomac awake -- <command> [args...]\n", stderr)
+            fputs("Usage: devmac awake -- <command> [args...]\n", stderr)
             return 2
         }
         return LiveCommandRunner.runForeground("/usr/bin/caffeinate", arguments: ["-dims", "--"] + invocation.positionalArgs)

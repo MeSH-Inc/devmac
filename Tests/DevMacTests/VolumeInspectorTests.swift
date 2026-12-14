@@ -1,5 +1,5 @@
 import XCTest
-@testable import YoloMacCore
+@testable import DevMacCore
 
 final class VolumeInspectorTests: XCTestCase {
     private func makePlist(
