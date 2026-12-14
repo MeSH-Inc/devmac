@@ -208,9 +208,12 @@ public struct DisableDSStoreRule: SettingRule {
             "defaults write com.apple.desktopservices DSDontWriteUSBStores -bool true",
         ]
         let r1 = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "com.apple.desktopservices", key: "DSDontWriteNetworkStores", value: true, context: context, dryRun: dryRun, records: &records)
+        guard r1.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
+        }
         let r2 = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "com.apple.desktopservices", key: "DSDontWriteUSBStores", value: true, context: context, dryRun: dryRun, records: &records)
-        guard r1.succeeded && r2.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr + " " + r2.stderr)
+        guard r2.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
         }
         return ActionOutcome(
             ruleID: metadata.id,

@@ -565,9 +565,58 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         case unavailable(String)
     }
 
-    /// Parses effective `sshd -T -C ...` key/value pairs for the current user.
-    private static func queryEffectiveSSHDConfig(context: SettingContext, useSudo: Bool) -> SSHDQueryResult {
-        let args = ["-T", "-C", "user=\(context.fs.currentUser),host=localhost,addr=127.0.0.1"]
+    /// Sanitizes an IP address extracted from `SSH_CONNECTION` / `SSH_CLIENT`.
+    private static func activeSSHClientIP(fs: FileSystemProviding) -> String? {
+        for key in ["SSH_CONNECTION", "SSH_CLIENT"] {
+            if let raw = fs.environmentVariable(key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let first = raw.split(whereSeparator: { $0.isWhitespace }).first {
+                let ip = String(first)
+                let valid = !ip.isEmpty && ip.allSatisfy { ch in
+                    ch.isASCII && (ch.isHexDigit || ch == "." || ch == ":")
+                }
+                if valid { return ip }
+            }
+        }
+        return nil
+    }
+
+    /// Detects active (non-comment) `Match` blocks in `/etc/ssh/sshd_config` or `/etc/ssh/sshd_config.d/*`
+    /// that can make authentication policy depend on the remote client's address/host.
+    private static func hasActiveSSHDMatchBlocks(fs: FileSystemProviding) -> Bool {
+        var files = ["/etc/ssh/sshd_config"]
+        let dropInDir = "/etc/ssh/sshd_config.d"
+        for entry in fs.listDirectory(atPath: dropInDir).sorted() where entry.hasSuffix(".conf") {
+            let full = "\(dropInDir)/\(entry)"
+            if full != Self.dropInPath {
+                files.append(full)
+            }
+        }
+        for path in files {
+            guard let text = try? fs.readString(atPath: path) else { continue }
+            for raw in text.components(separatedBy: .newlines) {
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                let first = trimmed.split(whereSeparator: { $0.isWhitespace }).first?.lowercased()
+                if first == "match" { return true }
+            }
+        }
+        return false
+    }
+
+    /// Evaluates remote-appropriate `sshd -T -C` contexts (never relying solely on `localhost/127.0.0.1`!).
+    private static func sshdEvaluationContexts(context: SettingContext) -> [(label: String, spec: String)] {
+        let user = context.fs.currentUser
+        var list: [(String, String)] = []
+        if let clientIP = activeSSHClientIP(fs: context.fs) {
+            list.append(("active SSH client \(clientIP)", "user=\(user),host=\(clientIP),addr=\(clientIP)"))
+        }
+        list.append(("remote host (198.51.100.1)", "user=\(user),host=remote.invalid,addr=198.51.100.1"))
+        return list
+    }
+
+    /// Parses effective `sshd -T -C ...` key/value pairs for a specific connection spec.
+    private static func queryEffectiveSSHDConfig(spec: String, context: SettingContext, useSudo: Bool) -> SSHDQueryResult {
+        let args = ["-T", "-C", spec]
         let res = useSudo
             ? context.runner.runSudo("/usr/sbin/sshd", args)
             : context.runner.run("/usr/sbin/sshd", args)
@@ -589,25 +638,27 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         return .values(lower: lowerMap, raw: rawMap)
     }
 
-    /// Inspects effective `sshd -T -C ...` config to verify an earlier directive isn't overriding our drop-in
+    /// Inspects effective `sshd -T -C ...` config across remote contexts to verify no earlier directive overrides our drop-in
     /// AND that public-key authentication remains positively enabled (`pubkeyauthentication yes`).
     private static func verifyEffectiveSSHDHardening(context: SettingContext, useSudo: Bool) -> SSHVerification {
-        switch queryEffectiveSSHDConfig(context: context, useSudo: useSudo) {
-        case .unavailable(let reason):
-            return .unavailable(reason)
-        case .values(let map, _):
-            let pubkeyOn = map["pubkeyauthentication"] == "yes"
-            let pwOff = map["passwordauthentication"] == "no"
-            let kbdOff = map["kbdinteractiveauthentication"] == "no"
-            let rootOff = map["permitrootlogin"] == "no"
-            if pubkeyOn && pwOff && kbdOff && rootOff {
-                return .confirmed
+        for target in sshdEvaluationContexts(context: context) {
+            switch queryEffectiveSSHDConfig(spec: target.spec, context: context, useSudo: useSudo) {
+            case .unavailable(let reason):
+                return .unavailable(reason)
+            case .values(let map, _):
+                let pubkeyOn = map["pubkeyauthentication"] == "yes"
+                let pwOff = map["passwordauthentication"] == "no"
+                let kbdOff = map["kbdinteractiveauthentication"] == "no"
+                let rootOff = map["permitrootlogin"] == "no"
+                if !pubkeyOn {
+                    return .mismatched("Effective `sshd -T` for \(target.label) reports pubkeyauthentication=\(map["pubkeyauthentication"] ?? "?") (must be `yes` before disabling password authentication to prevent remote lockout).")
+                }
+                if !(pwOff && kbdOff && rootOff) {
+                    return .mismatched("Effective `sshd -T` for \(target.label) still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ or /etc/ssh/sshd_config may take precedence).")
+                }
             }
-            if !pubkeyOn {
-                return .mismatched("Effective `sshd -T` reports pubkeyauthentication=\(map["pubkeyauthentication"] ?? "?") (must be `yes` before disabling password authentication to prevent remote lockout).")
-            }
-            return .mismatched("Effective `sshd -T` still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ or /etc/ssh/sshd_config may take precedence).")
         }
+        return .confirmed
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
@@ -638,7 +689,7 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                     metadata: metadata,
                     status: .warning,
                     detail: "\(Self.dropInPath) exists, but effective SSH daemon config could not be verified without root (\(reason)).",
-                    remediation: "Run `sudo /usr/sbin/sshd -T -C user=\(context.fs.currentUser),host=localhost,addr=127.0.0.1 | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) '` to confirm no earlier config directive overrides it."
+                    remediation: "Run `sudo /usr/sbin/sshd -T -C user=\(context.fs.currentUser),host=remote.invalid,addr=198.51.100.1 | grep -Ei '^(pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|permitrootlogin) '` to confirm remote key-only policy."
                 )
             }
         }
@@ -703,31 +754,45 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         }
 
         do {
-            // Pre-flight check BEFORE writing drop-in: confirm PubkeyAuthentication=yes, effective AuthorizedKeysFile, and StrictModes perms!
-            switch Self.queryEffectiveSSHDConfig(context: context, useSudo: true) {
-            case .unavailable(let reason):
+            // If custom Match blocks exist in sshd_config* and we are NOT running from an active SSH session,
+            // refuse to guess remote admin policy (prevents locking out subnet-scoped Match policies!).
+            if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .failed,
-                    detail: "Pre-flight `sudo sshd -T` verification failed (\(reason)); refusing to disable password authentication without confirming PubkeyAuthentication is enabled."
+                    detail: "Detected conditional `Match` directives in /etc/ssh/sshd_config* without an active remote SSH session (`SSH_CONNECTION`); refusing to disable password authentication without verifying the remote admin connection context (run from your key-authenticated SSH session or install \(Self.dropInPath) manually)."
                 )
-            case .values(let preMap, let preRaw):
-                guard preMap["pubkeyauthentication"] == "yes" else {
+            }
+
+            // Pre-flight check BEFORE writing drop-in across every remote evaluation context:
+            // confirm PubkeyAuthentication=yes, effective AuthorizedKeysFile, and StrictModes perms!
+            for target in Self.sshdEvaluationContexts(context: context) {
+                switch Self.queryEffectiveSSHDConfig(spec: target.spec, context: context, useSudo: true) {
+                case .unavailable(let reason):
                     return ActionOutcome(
                         ruleID: metadata.id,
                         title: metadata.title,
                         status: .failed,
-                        detail: "Pre-flight `sudo sshd -T` reports pubkeyauthentication=\(preMap["pubkeyauthentication"] ?? "?"); refusing to install \(Self.dropInPath) because disabling passwords without PubkeyAuthentication=yes would lock out SSH logins."
+                        detail: "Pre-flight `sudo sshd -T` verification for \(target.label) failed (\(reason)); refusing to disable password authentication without confirming PubkeyAuthentication is enabled."
                     )
-                }
-                if let keyErr = Self.verifyUsableAuthorizedKeys(sshdMap: preMap, rawMap: preRaw, fs: context.fs, runner: context.runner) {
-                    return ActionOutcome(
-                        ruleID: metadata.id,
-                        title: metadata.title,
-                        status: .failed,
-                        detail: keyErr
-                    )
+                case .values(let preMap, let preRaw):
+                    guard preMap["pubkeyauthentication"] == "yes" else {
+                        return ActionOutcome(
+                            ruleID: metadata.id,
+                            title: metadata.title,
+                            status: .failed,
+                            detail: "Pre-flight `sudo sshd -T` for \(target.label) reports pubkeyauthentication=\(preMap["pubkeyauthentication"] ?? "?"); refusing to install \(Self.dropInPath) because disabling passwords without PubkeyAuthentication=yes would lock out SSH logins."
+                        )
+                    }
+                    if let keyErr = Self.verifyUsableAuthorizedKeys(sshdMap: preMap, rawMap: preRaw, fs: context.fs, runner: context.runner) {
+                        return ActionOutcome(
+                            ruleID: metadata.id,
+                            title: metadata.title,
+                            status: .failed,
+                            detail: "\(target.label): \(keyErr)"
+                        )
+                    }
                 }
             }
 
@@ -783,6 +848,7 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                     summary: "Restore or remove \(Self.dropInPath)",
                     payload: revertPayload
                 ))
+                try context.persistRecords(records)
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
@@ -798,6 +864,7 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                         summary: "Restore or remove \(Self.dropInPath)",
                         payload: revertPayload
                     ))
+                    try? context.persistRecords(records)
                     return ActionOutcome(
                         ruleID: metadata.id,
                         title: metadata.title,

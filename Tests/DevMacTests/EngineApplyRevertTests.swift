@@ -78,6 +78,11 @@ final class EngineApplyRevertTests: XCTestCase {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "")
             }
             if exe == "/usr/bin/defaults" {
+                if args.count >= 3, args[0] == "read-type" {
+                    let key = "\(args[1])::\(args[2])"
+                    if defaultsStore[key] != nil { return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "") }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "not found")
+                }
                 if args.count >= 3, args[0] == "read" {
                     let key = "\(args[1])::\(args[2])"
                     if let v = defaultsStore[key] { return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "") }
@@ -283,6 +288,12 @@ final class EngineApplyRevertTests: XCTestCase {
         defer { fs.cleanup() }
         var defaultsStore: [String: String] = [:]
         let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/defaults", args.first == "read-type", args.count >= 3 {
+                if defaultsStore["\(args[1])::\(args[2])"] != nil {
+                    return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "")
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
+            }
             if exe == "/usr/bin/defaults", args.first == "read", args.count >= 3 {
                 if let v = defaultsStore["\(args[1])::\(args[2])"] {
                     return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "")
@@ -490,6 +501,12 @@ final class EngineApplyRevertTests: XCTestCase {
         defer { fs.cleanup() }
         var defaultsStore: [String: String] = [:]
         let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/defaults", args.first == "read-type", args.count >= 3 {
+                if defaultsStore["\(args[1])::\(args[2])"] != nil {
+                    return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "")
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
+            }
             if exe == "/usr/bin/defaults", args.first == "read", args.count >= 3 {
                 if let v = defaultsStore["\(args[1])::\(args[2])"] {
                     return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "")

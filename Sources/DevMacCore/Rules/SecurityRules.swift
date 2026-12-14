@@ -10,7 +10,7 @@ public struct DeveloperToolsTCCRule: SettingRule {
         summary: "Single biggest speedup for cargo test / nextest / go test on macOS: registers Terminal and guides adding your terminals, IDEs, and tmux/zellij to Privacy & Security > Developer Tools.",
         profile: .standard,
         automation: .guidedGUI,
-        reversible: true
+        reversible: false
     )
 
     public init() {}
@@ -42,7 +42,7 @@ public struct DeveloperToolsTCCRule: SettingRule {
         if !dryRun && context.allowSudo {
             let res = context.runner.runSudo("/usr/sbin/spctl", ["developer-mode", "enable-terminal"])
             if res.succeeded {
-                detail = "Registered Terminal via `spctl developer-mode enable-terminal`. Also enable your other detected terminals/IDEs/multiplexers in Developer Tools."
+                detail = "Registered Terminal via `spctl developer-mode enable-terminal` (one-way TCC registration; remove in System Settings > Privacy & Security > Developer Tools if undesired). Also enable your other detected terminals/IDEs/multiplexers."
             } else {
                 detail = "Could not run `spctl developer-mode enable-terminal` (\(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))); toggle apps manually in Developer Tools."
                 commands = ["open \"\(Self.settingsURL)\""]

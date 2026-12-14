@@ -32,14 +32,36 @@ public struct NetSocketTuningRule: SettingRule {
         ])
     }
 
+    private static func daemonPlistMatches(atPath path: String, minSomaxconn: Int, maxPortrangeFirst: Int, fs: FileSystemProviding) -> Bool {
+        guard let data = try? fs.readData(atPath: path),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let args = dict["ProgramArguments"] as? [String] else {
+            return false
+        }
+        var plistSomax: Int? = nil
+        var plistPort: Int? = nil
+        for arg in args {
+            if arg.hasPrefix("kern.ipc.somaxconn="), let v = Int(arg.dropFirst("kern.ipc.somaxconn=".count)) {
+                plistSomax = v
+            } else if arg.hasPrefix("net.inet.ip.portrange.first="), let v = Int(arg.dropFirst("net.inet.ip.portrange.first=".count)) {
+                plistPort = v
+            }
+        }
+        guard let s = plistSomax, let p = plistPort else { return false }
+        return s >= minSomaxconn && p <= maxPortrangeFirst
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         let somax = RuleHelpers.readSysctl("kern.ipc.somaxconn", runner: context.runner).flatMap(Int.init)
         let firstPort = RuleHelpers.readSysctl("net.inet.ip.portrange.first", runner: context.runner).flatMap(Int.init)
         let effectiveSomax = max(Self.targetSomaxconn, somax ?? Self.targetSomaxconn)
         let effectivePort = min(Self.targetPortrangeFirst, firstPort ?? Self.targetPortrangeFirst)
-        let plistText = try? context.fs.readString(atPath: Self.launchDaemonPath)
-        let daemonMatches = plistText?.contains("kern.ipc.somaxconn=\(effectiveSomax)") == true
-            && plistText?.contains("net.inet.ip.portrange.first=\(effectivePort)") == true
+        let daemonMatches = Self.daemonPlistMatches(
+            atPath: Self.launchDaemonPath,
+            minSomaxconn: effectiveSomax,
+            maxPortrangeFirst: effectivePort,
+            fs: context.fs
+        )
 
         if let s = somax, s >= Self.targetSomaxconn,
            let p = firstPort, p <= Self.targetPortrangeFirst,

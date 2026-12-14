@@ -143,7 +143,10 @@ public struct StorageGCAgentRule: SettingRule {
             let needsBootstrap = plistChanged || !priorLoaded
 
             if plistChanged || needsBootstrap {
+                let wasSymlink = context.fs.isSymlink(atPath: plistPath)
                 let existed = context.fs.fileExists(atPath: plistPath)
+                let resolvedTarget = wasSymlink ? context.fs.resolveSymlinkTarget(atPath: plistPath) : plistPath
+                let priorMode = existed ? context.fs.posixPermissions(atPath: resolvedTarget) : nil
                 var agentPayload: [String: String] = [
                     "path": plistPath,
                     "label": Self.agentLabel,
@@ -153,6 +156,13 @@ public struct StorageGCAgentRule: SettingRule {
                     "bootstrapPerformed": needsBootstrap ? "true" : "false",
                     "manageFile": "true",
                 ]
+                if wasSymlink && !existed {
+                    agentPayload["wasDanglingSymlink"] = "true"
+                    agentPayload["resolvedTargetPath"] = resolvedTarget
+                }
+                if let priorMode {
+                    agentPayload["posixPermissions"] = String(format: "%04o", priorMode)
+                }
                 if plistChanged {
                     if existed {
                         try RuleHelpers.ensureBackupDirectory(context: context)
@@ -162,17 +172,38 @@ public struct StorageGCAgentRule: SettingRule {
                         agentPayload["backupPath"] = backupPath
                         agentPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: priorData)
                     }
-                    try context.fs.writeString(plistXML, toPath: plistPath)
+                    let agentRecIdx = records.count
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .launchAgentRemove,
+                        summary: "Unload and restore or remove \(plistPath)",
+                        payload: agentPayload
+                    ))
+                    do {
+                        try context.persistRecords(records)
+                    } catch {
+                        records.remove(at: agentRecIdx)
+                        throw error
+                    }
+                    do {
+                        try context.fs.writeString(plistXML, toPath: plistPath, posixPermissions: priorMode)
+                    } catch {
+                        records.remove(at: agentRecIdx)
+                        try? context.persistRecords(records)
+                        throw error
+                    }
                     let postData = (try? context.fs.readData(atPath: plistPath)) ?? Data(plistXML.utf8)
-                    agentPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
+                    records[agentRecIdx].payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
+                    try context.persistRecords(records)
+                } else {
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .launchAgentRemove,
+                        summary: "Unload LaunchAgent \(Self.agentLabel)",
+                        payload: agentPayload
+                    ))
+                    try context.persistRecords(records)
                 }
-                records.append(RevertRecord(
-                    ruleID: metadata.id,
-                    kind: .launchAgentRemove,
-                    summary: plistChanged ? "Unload and restore or remove \(plistPath)" : "Unload LaunchAgent \(Self.agentLabel)",
-                    payload: agentPayload
-                ))
-                try context.persistRecords(records)
 
                 _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.agentLabel)"])
                 let boot = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
@@ -225,8 +256,10 @@ public struct DiskAuditReport: Codable, Sendable, Equatable {
     public let bootVolumeTotalGiB: Int
     public let bootVolumeFreePercent: Double
     public let lowHeadroomWarning: Bool
-    public let localSnapshotCount: Int
+    /// `nil` when `tmutil listlocalsnapshots /` failed so callers distinguish unknown from 0 snapshots.
+    public let localSnapshotCount: Int?
     public let localSnapshots: [String]
+    public let snapshotProbeFailed: Bool
     public let categories: [DiskCategoryUsage]
     /// Sum of non-overlapping root directories (avoids double-counting nested subdirs like ~/.cache/huggingface inside ~/.cache).
     public let totalScannedKiB: Int64
@@ -287,6 +320,7 @@ public enum DiskAuditEngine {
         let lowHeadroom = totalGiB > 0 && freePct < 15.0
 
         let snapRes = runner.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"])
+        let snapshotProbeFailed = !snapRes.succeeded
         let snapshots = snapRes.succeeded
             ? snapRes.stdout.components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -330,8 +364,9 @@ public enum DiskAuditEngine {
             bootVolumeTotalGiB: totalGiB,
             bootVolumeFreePercent: freePct,
             lowHeadroomWarning: lowHeadroom,
-            localSnapshotCount: snapshots.count,
+            localSnapshotCount: snapshotProbeFailed ? nil : snapshots.count,
             localSnapshots: snapshots,
+            snapshotProbeFailed: snapshotProbeFailed,
             categories: categories,
             totalScannedKiB: totalKiB
         )

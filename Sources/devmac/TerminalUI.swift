@@ -315,14 +315,18 @@ enum TerminalUI {
             let statusStr = report.lowHeadroomWarning ? red("LOW HEADROOM (<15% free)") : green("OK")
             print("  Boot APFS (/):     \(bold("\(report.bootVolumeFreeGiB) GiB free")) / \(report.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(statusStr)]")
         }
-        print("  Local snapshots:   \(report.localSnapshotCount) Time Machine APFS snapshot(s) on /")
-        if report.localSnapshotCount > 0 {
-            for snap in report.localSnapshots.prefix(5) {
-                print("    • \(dim(snap))")
+        if let snapCount = report.localSnapshotCount {
+            print("  Local snapshots:   \(snapCount) Time Machine APFS snapshot(s) on /")
+            if snapCount > 0 {
+                for snap in report.localSnapshots.prefix(5) {
+                    print("    • \(dim(snap))")
+                }
+                if snapCount > 5 {
+                    print("    \(dim("… and \(snapCount - 5) more"))")
+                }
             }
-            if report.localSnapshotCount > 5 {
-                print("    \(dim("… and \(report.localSnapshotCount - 5) more"))")
-            }
+        } else {
+            print("  Local snapshots:   \(yellow("UNKNOWN")) (`tmutil listlocalsnapshots /` probe failed)")
         }
         print("")
         if report.categories.isEmpty {

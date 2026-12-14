@@ -161,11 +161,11 @@ public struct AgentWorktreesRootRule: SettingRule {
             for dir in Set([activeRoot, localDir]).sorted() {
                 if !context.fs.isDirectory(atPath: dir) {
                     try context.fs.createDirectory(atPath: dir)
-                    records.append(RevertRecord(
+                    records.append(RuleHelpers.makeDirectoryRevertRecord(
                         ruleID: metadata.id,
-                        kind: .removeDirectoryIfEmpty,
+                        path: dir,
                         summary: "Remove \(dir) if empty",
-                        payload: ["path": dir]
+                        context: context
                     ))
                 }
             }

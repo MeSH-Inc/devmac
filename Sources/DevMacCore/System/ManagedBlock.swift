@@ -749,29 +749,57 @@ public enum ManagedBlock {
 
     public static func decodeTOMLBasicString(_ raw: String) -> String {
         var out = ""
-        var iter = raw.makeIterator()
-        while let ch = iter.next() {
-            if ch == "\\", let next = iter.next() {
+        let scalars = Array(raw.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s == "\\", i + 1 < scalars.count {
+                let next = scalars[i + 1]
                 switch next {
-                case "\\": out.append("\\")
-                case "\"": out.append("\"")
-                case "n": out.append("\n")
-                case "r": out.append("\r")
-                case "t": out.append("\t")
+                case "\\": out.append("\\"); i += 2
+                case "\"": out.append("\""); i += 2
+                case "n": out.append("\n"); i += 2
+                case "r": out.append("\r"); i += 2
+                case "t": out.append("\t"); i += 2
+                case "b": out.append("\u{0008}"); i += 2
+                case "f": out.append("\u{000C}"); i += 2
+                case "u":
+                    if i + 6 <= scalars.count {
+                        let hex = String(String.UnicodeScalarView(scalars[(i + 2)..<(i + 6)]))
+                        if let code = UInt32(hex, radix: 16), let decoded = UnicodeScalar(code) {
+                            out.unicodeScalars.append(decoded)
+                            i += 6
+                            continue
+                        }
+                    }
+                    out.append("\\u"); i += 2
+                case "U":
+                    if i + 10 <= scalars.count {
+                        let hex = String(String.UnicodeScalarView(scalars[(i + 2)..<(i + 10)]))
+                        if let code = UInt32(hex, radix: 16), let decoded = UnicodeScalar(code) {
+                            out.unicodeScalars.append(decoded)
+                            i += 10
+                            continue
+                        }
+                    }
+                    out.append("\\U"); i += 2
                 default:
                     out.append("\\")
-                    out.append(next)
+                    out.unicodeScalars.append(next)
+                    i += 2
                 }
             } else {
-                out.append(ch)
+                out.unicodeScalars.append(s)
+                i += 1
             }
         }
         return out
     }
 
-    /// Finds the string literal span (inclusive of quotes) and decoded value on the RHS of a TOML line.
-    private static func parseTOMLStringRHS(in rawLine: String, afterEquals eqIdx: String.Index) -> (valueRange: Range<String.Index>, decoded: String)? {
-        var i = rawLine.index(after: eqIdx)
+    /// Parses a string literal starting at `startIdx` inside `rawLine`, returning its inclusive range, decoded value,
+    /// and the index immediately after the closing quote.
+    private static func parseTOMLStringLiteralAt(in rawLine: String, startIndex: String.Index) -> (valueRange: Range<String.Index>, decoded: String, nextIndex: String.Index)? {
+        var i = startIndex
         while i < rawLine.endIndex && (rawLine[i] == " " || rawLine[i] == "\t") {
             i = rawLine.index(after: i)
         }
@@ -788,17 +816,13 @@ public enum ManagedBlock {
                 else if ch == "\\" { escaped = true }
                 else if ch == "\"" {
                     let endInclusive = rawLine.index(after: j)
-                    let trailing = stripTOMLComment(String(rawLine[endInclusive...])).trimmingCharacters(in: .whitespaces)
-                    guard trailing.isEmpty else { return nil }
                     let rawInner = String(rawLine[contentStart..<j])
-                    return (i..<endInclusive, decodeTOMLBasicString(rawInner))
+                    return (i..<endInclusive, decodeTOMLBasicString(rawInner), endInclusive)
                 }
             } else {
                 if ch == "'" {
                     let endInclusive = rawLine.index(after: j)
-                    let trailing = stripTOMLComment(String(rawLine[endInclusive...])).trimmingCharacters(in: .whitespaces)
-                    guard trailing.isEmpty else { return nil }
-                    return (i..<endInclusive, String(rawLine[contentStart..<j]))
+                    return (i..<endInclusive, String(rawLine[contentStart..<j]), endInclusive)
                 }
             }
             j = rawLine.index(after: j)
@@ -806,8 +830,111 @@ public enum ManagedBlock {
         return nil
     }
 
-    /// Extracts a string value for `key` strictly inside the `[build]` TOML table OR root-level `build.<key> = "..."`
-    /// (never reads `[alias]` or `[env]`).
+    /// Finds the string literal span (inclusive of quotes) and decoded value on the RHS of a TOML line.
+    private static func parseTOMLStringRHS(in rawLine: String, afterEquals eqIdx: String.Index) -> (valueRange: Range<String.Index>, decoded: String)? {
+        guard let parsed = parseTOMLStringLiteralAt(in: rawLine, startIndex: rawLine.index(after: eqIdx)) else { return nil }
+        let trailing = stripTOMLComment(String(rawLine[parsed.nextIndex...])).trimmingCharacters(in: .whitespaces)
+        guard trailing.isEmpty else { return nil }
+        return (parsed.valueRange, parsed.decoded)
+    }
+
+    /// Finds a string value for `key` inside a single-line TOML inline table RHS (`build = { target-dir = "/Volumes/..." }`).
+    private static func findStringInInlineTable(
+        key: String,
+        in rawLine: String,
+        afterEquals eqIdx: String.Index
+    ) -> (valueRange: Range<String.Index>, decoded: String)? {
+        var i = rawLine.index(after: eqIdx)
+        while i < rawLine.endIndex && (rawLine[i] == " " || rawLine[i] == "\t") {
+            i = rawLine.index(after: i)
+        }
+        guard i < rawLine.endIndex, rawLine[i] == "{" else { return nil }
+        let innerStart = rawLine.index(after: i)
+        // Find matching closing '}' on this line
+        var j = innerStart
+        var depth = 1
+        var inDouble = false
+        var inSingle = false
+        var escaped = false
+        var closeIdx: String.Index? = nil
+        while j < rawLine.endIndex {
+            let ch = rawLine[j]
+            if inDouble {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+            } else if inSingle {
+                if ch == "'" { inSingle = false }
+            } else {
+                if ch == "\"" { inDouble = true }
+                else if ch == "'" { inSingle = true }
+                else if ch == "{" { depth += 1 }
+                else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        closeIdx = j
+                        break
+                    }
+                }
+            }
+            j = rawLine.index(after: j)
+        }
+        guard let endBrace = closeIdx else { return nil }
+
+        // Split top-level comma-separated entries inside `{ ... }`
+        var cursor = innerStart
+        var entryStart = innerStart
+        var braceDepth = 0
+        var bracketDepth = 0
+        inDouble = false
+        inSingle = false
+        escaped = false
+
+        var entryRanges: [Range<String.Index>] = []
+        while cursor < endBrace {
+            let ch = rawLine[cursor]
+            if inDouble {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+            } else if inSingle {
+                if ch == "'" { inSingle = false }
+            } else {
+                if ch == "\"" { inDouble = true }
+                else if ch == "'" { inSingle = true }
+                else if ch == "{" { braceDepth += 1 }
+                else if ch == "}" { braceDepth = max(0, braceDepth - 1) }
+                else if ch == "[" { bracketDepth += 1 }
+                else if ch == "]" { bracketDepth = max(0, bracketDepth - 1) }
+                else if ch == "," && braceDepth == 0 && bracketDepth == 0 {
+                    entryRanges.append(entryStart..<cursor)
+                    entryStart = rawLine.index(after: cursor)
+                }
+            }
+            cursor = rawLine.index(after: cursor)
+        }
+        entryRanges.append(entryStart..<endBrace)
+
+        for range in entryRanges {
+            let slice = String(rawLine[range])
+            guard let localEq = findTopLevelEquals(in: slice) else { continue }
+            let lhsRaw = String(slice[..<localEq]).trimmingCharacters(in: .whitespaces)
+            let segs = splitTOMLDottedKey(lhsRaw)
+            guard segs == [key] else { continue }
+            let dist = slice.distance(from: slice.startIndex, to: localEq)
+            let eqInLine = rawLine.index(range.lowerBound, offsetBy: dist)
+            if let parsed = parseTOMLStringLiteralAt(in: rawLine, startIndex: rawLine.index(after: eqInLine)) {
+                let trailing = String(rawLine[parsed.nextIndex..<range.upperBound]).trimmingCharacters(in: .whitespaces)
+                if trailing.isEmpty {
+                    return (parsed.valueRange, parsed.decoded)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Extracts a string value for `key` strictly inside the `[build]` TOML table, root-level `build.<key> = "..."`,
+    /// OR root-level inline table `build = { <key> = "..." }` (never reads `[alias]` or `[env]`).
     public static func extractCargoBuildString(key: String, from toml: String) -> String? {
         var currentTable: String? = nil
         var state = TOMLScannerState()
@@ -835,6 +962,10 @@ public enum ManagedBlock {
             if isMatch, let parsed = parseTOMLStringRHS(in: rawLine, afterEquals: eqIdx) {
                 return parsed.decoded
             }
+            if currentTable == nil && segs == ["build"],
+               let inlineParsed = findStringInInlineTable(key: key, in: rawLine, afterEquals: eqIdx) {
+                return inlineParsed.decoded
+            }
             state.feed(String(rawLine[rawLine.index(after: eqIdx)...]))
         }
         return nil
@@ -846,8 +977,8 @@ public enum ManagedBlock {
         case notFound
     }
 
-    /// Replaces `key` strictly inside `[build]` (or root-level `build.<key>`) while preserving inline comments,
-    /// indentation, key quoting, and CRLF/LF line endings!
+    /// Replaces `key` strictly inside `[build]`, root-level `build.<key>`, OR root-level inline `build = { <key> = "..." }`
+    /// while preserving inline comments, indentation, key quoting, and CRLF/LF line endings!
     public static func replaceCargoBuildString(
         key: String,
         newValue: String,
@@ -884,6 +1015,16 @@ public enum ManagedBlock {
                 }
                 var updatedLine = rawLine
                 updatedLine.replaceSubrange(parsed.valueRange, with: RuleHelpers.tomlBasicString(newValue))
+                spans[idx].text = updatedLine
+                return (joinLines(spans), .replaced)
+            }
+            if currentTable == nil && segs == ["build"],
+               let inlineParsed = findStringInInlineTable(key: key, in: rawLine, afterEquals: eqIdx) {
+                if inlineParsed.decoded == newValue {
+                    return (toml, .alreadyMatches)
+                }
+                var updatedLine = rawLine
+                updatedLine.replaceSubrange(inlineParsed.valueRange, with: RuleHelpers.tomlBasicString(newValue))
                 spans[idx].text = updatedLine
                 return (joinLines(spans), .replaced)
             }

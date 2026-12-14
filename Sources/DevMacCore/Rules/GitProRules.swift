@@ -70,8 +70,13 @@ public struct GitWorkflowProRule: SettingRule {
                 ruleID: metadata.id,
                 kind: .gitGlobalRestore,
                 summary: "Restore git config --global \(item.key)",
-                payload: ["key": item.key, "prior": item.prior ?? "__ABSENT__"]
+                payload: ["key": item.key, "prior": item.prior ?? "__ABSENT__", "appliedValue": item.value]
             ))
+            do {
+                try context.persistRecords(records)
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Set git \(item.key) but failed persisting receipt checkpoint: \(error.localizedDescription)")
+            }
         }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Configured \(pending.count) Git workflow default(s).", commands: cmds)
     }
@@ -134,9 +139,23 @@ public struct GitMaintenanceRule: SettingRule {
             .map { Self.canonicalRepoPath($0) })
     }
 
-    private func hasExistingMaintenanceSchedule(fs: FileSystemProviding) -> Bool {
+    private static let requiredSchedulePlists = [
+        "org.git-scm.git.hourly.plist",
+        "org.git-scm.git.daily.plist",
+        "org.git-scm.git.weekly.plist",
+    ]
+
+    /// True if ANY git maintenance launchd plist exists (used to detect partial artifacts created by a failed `start`).
+    private func hasAnyMaintenanceSchedulePlist(fs: FileSystemProviding) -> Bool {
         let agentDir = fs.expandTilde("~/Library/LaunchAgents")
         return fs.listDirectory(atPath: agentDir).contains(where: { $0.hasPrefix("org.git-scm.git.") && $0.hasSuffix(".plist") })
+    }
+
+    /// True only when all 3 macOS git-maintenance launchd plists (hourly, daily, weekly) exist!
+    private func hasCompleteMaintenanceSchedule(fs: FileSystemProviding) -> Bool {
+        let agentDir = fs.expandTilde("~/Library/LaunchAgents")
+        let files = Set(fs.listDirectory(atPath: agentDir))
+        return Self.requiredSchedulePlists.allSatisfy { files.contains($0) }
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
@@ -149,13 +168,23 @@ public struct GitMaintenanceRule: SettingRule {
         }
         let registered = registeredRepos(gitBin: gitBin, runner: context.runner)
         let pending = detected.filter { !registered.contains($0) }
-        if pending.isEmpty {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "All \(detected.count) detected workspace repo(s) are registered for background `git maintenance`.")
+        let scheduleComplete = hasCompleteMaintenanceSchedule(fs: context.fs)
+        if pending.isEmpty && scheduleComplete {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "All \(detected.count) detected workspace repo(s) are registered and background `git maintenance` launchd tasks (hourly/daily/weekly) are installed.")
         }
+        if pending.isEmpty && !scheduleComplete {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .needsAction,
+                detail: "All \(detected.count) workspace repo(s) are registered, but the `git maintenance` launchd schedule is missing or incomplete (expected hourly/daily/weekly plists).",
+                remediation: "Run `devmac apply --git-pro` to repair the background schedule."
+            )
+        }
+        let schedNote = scheduleComplete ? "" : " (launchd schedule also needs installation/repair)"
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "\(pending.count) of \(detected.count) workspace repo(s) not yet registered for background `git maintenance`.",
+            detail: "\(pending.count) of \(detected.count) workspace repo(s) not yet registered for background `git maintenance`\(schedNote).",
             remediation: "Run `devmac apply --git-pro`.",
             suggestedItems: pending
         )
@@ -171,24 +200,32 @@ public struct GitMaintenanceRule: SettingRule {
         }
         let registered = registeredRepos(gitBin: gitBin, runner: context.runner)
         let pending = detected.filter { !registered.contains($0) }
-        if pending.isEmpty {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All \(detected.count) workspace repo(s) already registered.")
+        let hadAnySchedule = hasAnyMaintenanceSchedulePlist(fs: context.fs)
+        let hadCompleteSchedule = hasCompleteMaintenanceSchedule(fs: context.fs)
+        if pending.isEmpty && hadCompleteSchedule {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All \(detected.count) workspace repo(s) already registered with complete launchd schedule.")
         }
-        let hadSchedule = hasExistingMaintenanceSchedule(fs: context.fs)
         var cmds: [String] = []
-        for (idx, repo) in pending.prefix(5).enumerated() {
-            if !hadSchedule && idx == 0 {
-                cmds.append("git -C \"\(repo)\" maintenance start")
-            } else {
-                cmds.append("git -C \"\(repo)\" maintenance register")
+        if pending.isEmpty && !hadCompleteSchedule, let first = detected.first {
+            cmds.append("git -C \"\(first)\" maintenance start")
+        } else {
+            for (idx, repo) in pending.prefix(5).enumerated() {
+                if !hadCompleteSchedule && idx == 0 {
+                    cmds.append("git -C \"\(repo)\" maintenance start")
+                } else {
+                    cmds.append("git -C \"\(repo)\" maintenance register")
+                }
             }
         }
         if dryRun {
+            let desc = pending.isEmpty
+                ? "Would repair incomplete background `git maintenance` launchd schedule."
+                : "Would register \(pending.count) detected workspace repo(s) with background `git maintenance` (note: background prefetch fetches remotes)."
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would register \(pending.count) detected workspace repo(s) with background `git maintenance` (note: background prefetch fetches remotes).",
+                detail: desc,
                 commands: cmds,
                 suggestedItems: pending
             )
@@ -202,7 +239,7 @@ public struct GitMaintenanceRule: SettingRule {
         var failures: [String] = []
         var startedNewSchedule = false
         var scheduleRepo: String? = nil
-        var scheduleReady = hadSchedule
+        var scheduleReady = hadCompleteSchedule
         var seenCommonDirs = Set<String>()
         var recordIndex: Int? = nil
 
@@ -239,6 +276,39 @@ public struct GitMaintenanceRule: SettingRule {
         }
 
         do {
+            // If all repos are already registered but the launchd schedule is missing/incomplete, repair schedule directly!
+            if pending.isEmpty && !hadCompleteSchedule, let repairRepo = detected.first {
+                let startRes = context.runner.run(gitBin, ["-C", repairRepo, "maintenance", "start"])
+                let postAny = hasAnyMaintenanceSchedulePlist(fs: context.fs)
+                if startRes.succeeded {
+                    if !hadAnySchedule {
+                        startedNewSchedule = true
+                        scheduleRepo = repairRepo
+                        try updateMaintenanceRecord()
+                    }
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .applied,
+                        detail: "Repaired background `git maintenance` launchd schedule.",
+                        commands: cmds
+                    )
+                } else {
+                    if !hadAnySchedule && postAny {
+                        startedNewSchedule = true
+                        scheduleRepo = repairRepo
+                        try updateMaintenanceRecord()
+                    }
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Failed repairing `git maintenance` schedule: \(startRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
+                        commands: cmds
+                    )
+                }
+            }
+
             for repo in pending {
                 let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
                 let commonDirKey: String
@@ -288,8 +358,9 @@ public struct GitMaintenanceRule: SettingRule {
                 } else {
                     // Re-inspect whether `git maintenance start` partially installed the scheduler or registered the repo before failing!
                     let postRegistered = registeredRepos(gitBin: gitBin, runner: context.runner).contains(repo)
-                    let postScheduleInstalled = useStart && !hadSchedule && hasExistingMaintenanceSchedule(fs: context.fs)
-                    if postRegistered || postScheduleInstalled {
+                    let postScheduleInstalled = useStart && !hadAnySchedule && hasAnyMaintenanceSchedulePlist(fs: context.fs)
+                    let postScheduleComplete = useStart && hasCompleteMaintenanceSchedule(fs: context.fs)
+                    if postRegistered || postScheduleInstalled || postScheduleComplete {
                         if postRegistered {
                             seenCommonDirs.insert(commonDirKey)
                             if isFirstForCommonDir { commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat) }
@@ -298,9 +369,9 @@ public struct GitMaintenanceRule: SettingRule {
                             priorAutos.append(priorAuto)
                             priorStrategies.append(priorStrat)
                         }
-                        if postScheduleInstalled {
+                        if postScheduleInstalled || postScheduleComplete {
                             startedNewSchedule = true
-                            scheduleReady = true
+                            scheduleReady = postScheduleComplete
                             scheduleRepo = scheduleRepo ?? repo
                         }
                         try updateMaintenanceRecord()

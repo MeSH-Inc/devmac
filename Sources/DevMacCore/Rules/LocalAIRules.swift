@@ -251,11 +251,11 @@ public struct LocalAIModelOffloadRule: SettingRule {
             for dir in targetDirs {
                 if !context.fs.isDirectory(atPath: dir) {
                     try context.fs.createDirectory(atPath: dir)
-                    records.append(RevertRecord(
+                    records.append(RuleHelpers.makeDirectoryRevertRecord(
                         ruleID: metadata.id,
-                        kind: .removeDirectoryIfEmpty,
+                        path: dir,
                         summary: "Remove \(dir) if empty",
-                        payload: ["path": dir]
+                        context: context
                     ))
                 }
             }

@@ -18,7 +18,7 @@ public struct MaxFilesLimitRule: SettingRule {
 
     public init() {}
 
-    public static func plistContent() -> String {
+    public static func plistContent(soft: Int = softLimit, hard: String = "\(hardLimit)") -> String {
         """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,8 +31,8 @@ public struct MaxFilesLimitRule: SettingRule {
                 <string>/bin/launchctl</string>
                 <string>limit</string>
                 <string>maxfiles</string>
-                <string>\(softLimit)</string>
-                <string>\(hardLimit)</string>
+                <string>\(soft)</string>
+                <string>\(hard)</string>
             </array>
             <key>RunAtLoad</key>
             <true/>
@@ -41,6 +41,34 @@ public struct MaxFilesLimitRule: SettingRule {
         </dict>
         </plist>
         """
+    }
+
+    private static func parsePlistMaxfilesLimits(atPath path: String, fs: FileSystemProviding) -> (soft: Int, hard: Int)? {
+        guard let data = try? fs.readData(atPath: path),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let args = dict["ProgramArguments"] as? [String],
+              args.count >= 5,
+              args[1] == "limit",
+              args[2] == "maxfiles",
+              let s = parseLimitNumeric(args[3]),
+              let h = parseLimitNumeric(args[4]) else {
+            return nil
+        }
+        return (s, h)
+    }
+
+    private static func hasExternalPersistentMaxfilesDaemon(fs: FileSystemProviding) -> Bool {
+        let dir = "/Library/LaunchDaemons"
+        for file in fs.listDirectory(atPath: dir) where file.hasSuffix(".plist") {
+            let full = "\(dir)/\(file)"
+            if full == launchDaemonPath { continue }
+            if let parsed = parsePlistMaxfilesLimits(atPath: full, fs: fs),
+               parsed.soft >= softLimit,
+               parsed.hard >= hardLimit {
+                return true
+            }
+        }
+        return false
     }
 
     private static func parseLimitNumeric(_ raw: String) -> Int? {
@@ -64,11 +92,13 @@ public struct MaxFilesLimitRule: SettingRule {
         if RuleHelpers.shellEnvContains(section: "limits", expectedSubstring: target, context: context) {
             return true
         }
-        // Respect modular zsh conf.d setups (e.g., ~/.config/zsh/conf.d/*.zsh) without mutating ~/.zshrc.
-        let confD = context.fs.expandTilde("~/.config/zsh/conf.d")
-        for file in context.fs.listDirectory(atPath: confD) where file.hasSuffix(".zsh") {
-            if let body = try? context.fs.readString(atPath: "\(confD)/\(file)"), body.contains(target) {
-                return true
+        // Respect modular zsh conf.d setups (e.g., ~/.config/zsh/conf.d/*.zsh) only when zsh is the active shell.
+        if context.detectedShell == .zsh {
+            let confD = context.fs.expandTilde("~/.config/zsh/conf.d")
+            for file in context.fs.listDirectory(atPath: confD) where file.hasSuffix(".zsh") {
+                if let body = try? context.fs.readString(atPath: "\(confD)/\(file)"), body.contains(target) {
+                    return true
+                }
             }
         }
         return false
@@ -79,13 +109,14 @@ public struct MaxFilesLimitRule: SettingRule {
         let daemonExists: Bool
         let daemonMatches: Bool
         let daemonLoaded: Bool
+        let externalDaemonReady: Bool
         let shellSet: Bool
 
         var liveSoftOK: Bool { (limits?.softInt ?? -1) >= MaxFilesLimitRule.softLimit }
         var liveHardOK: Bool { (limits?.hardInt ?? -1) >= MaxFilesLimitRule.hardLimit }
         var liveOK: Bool { liveSoftOK && liveHardOK }
         var hasExternalStrongerLimit: Bool {
-            !daemonExists && (limits?.softInt ?? -1) > MaxFilesLimitRule.softLimit && liveHardOK
+            !daemonExists && liveOK && (((limits?.softInt ?? -1) > MaxFilesLimitRule.softLimit) || externalDaemonReady)
         }
         var daemonPersistentReady: Bool {
             hasExternalStrongerLimit || (daemonMatches && daemonLoaded)
@@ -99,18 +130,22 @@ public struct MaxFilesLimitRule: SettingRule {
         let limits = currentLaunchdLimits(runner: context.runner)
         let daemonExists = context.fs.fileExists(atPath: Self.launchDaemonPath)
         let daemonMatches: Bool
-        if daemonExists, let content = try? context.fs.readString(atPath: Self.launchDaemonPath) {
-            daemonMatches = content.trimmingCharacters(in: .whitespacesAndNewlines) == Self.plistContent().trimmingCharacters(in: .whitespacesAndNewlines)
+        if daemonExists, let parsed = Self.parsePlistMaxfilesLimits(atPath: Self.launchDaemonPath, fs: context.fs) {
+            let minSoft = max(Self.softLimit, limits?.softInt ?? Self.softLimit)
+            let minHard = max(Self.hardLimit, limits?.hardInt ?? Self.hardLimit)
+            daemonMatches = parsed.soft >= minSoft && parsed.hard >= minHard
         } else {
             daemonMatches = false
         }
         let daemonLoaded = context.runner.run("/bin/launchctl", ["print", "system/\(Self.launchDaemonLabel)"]).succeeded
+        let externalDaemonReady = !daemonExists && Self.hasExternalPersistentMaxfilesDaemon(fs: context.fs)
         let shellSet = shellAlreadyRaisesUlimit(context: context)
         return MaxFilesState(
             limits: limits,
             daemonExists: daemonExists,
             daemonMatches: daemonMatches,
             daemonLoaded: daemonLoaded,
+            externalDaemonReady: externalDaemonReady,
             shellSet: shellSet
         )
     }
@@ -262,7 +297,12 @@ public struct MaxFilesLimitRule: SettingRule {
         do {
             let existed = state.daemonExists
             let priorLoaded = state.daemonLoaded
-            let finalPlist = Self.plistContent() + "\n"
+            // Preserve stronger existing soft/hard limits (never lower `unlimited` to 524288 on RunAtLoad bootstrap!).
+            let effectiveSoft = max(Self.softLimit, priorLimits.softInt ?? Self.softLimit)
+            let effectiveHard: String = (priorLimits.hard.lowercased() == "unlimited")
+                ? "unlimited"
+                : String(max(Self.hardLimit, priorLimits.hardInt ?? Self.hardLimit))
+            let finalPlist = Self.plistContent(soft: effectiveSoft, hard: effectiveHard) + "\n"
             var payload: [String: String] = [
                 "path": Self.launchDaemonPath,
                 "label": Self.launchDaemonLabel,
@@ -271,7 +311,8 @@ public struct MaxFilesLimitRule: SettingRule {
                 "fileChanged": needsDaemonWrite ? "true" : "false",
                 "bootstrapPerformed": needsDaemonBootstrap ? "true" : "false",
             ]
-            if needsLiveRaise {
+            // Record prior soft/hard limits whenever RunAtLoad bootstrap OR direct live raise can alter limits!
+            if needsDaemonBootstrap || needsLiveRaise {
                 payload["restoreMaxfiles"] = "\(priorLimits.soft) \(priorLimits.hard)"
             }
             if needsDaemonWrite {
@@ -308,7 +349,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 }
             }
             if needsLiveRaise {
-                let lim = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(Self.softLimit)", "\(Self.hardLimit)"])
+                let lim = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(effectiveSoft)", effectiveHard])
                 guard lim.succeeded else {
                     return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Bootstrapped LaunchDaemon but `launchctl limit maxfiles` failed: \(lim.stderr.isEmpty ? lim.stdout : lim.stderr)")
                 }
@@ -317,7 +358,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Ensured launchd maxfiles (\(Self.softLimit)/\(Self.hardLimit)) with boot-persistent LaunchDaemon and shell ulimit.",
+                detail: "Ensured launchd maxfiles (\(effectiveSoft)/\(effectiveHard)) with boot-persistent LaunchDaemon and shell ulimit.",
                 commands: cmds
             )
         } catch {

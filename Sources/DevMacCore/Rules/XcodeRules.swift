@@ -114,12 +114,13 @@ public struct XcodeDerivedDataRule: SettingRule {
         do {
             if !context.fs.isDirectory(atPath: target) {
                 try context.fs.createDirectory(atPath: target)
-                records.append(RevertRecord(
+                records.append(RuleHelpers.makeDirectoryRevertRecord(
                     ruleID: metadata.id,
-                    kind: .removeDirectoryIfEmpty,
+                    path: target,
                     summary: "Remove \(target) if empty",
-                    payload: ["path": target]
+                    context: context
                 ))
+                try context.persistRecords(records)
             }
         } catch {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
@@ -134,6 +135,9 @@ public struct XcodeDerivedDataRule: SettingRule {
             dryRun: false,
             records: &records
         )
+        guard r1.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
+        }
         let r2 = RuleHelpers.writeDefaultBool(
             ruleID: metadata.id,
             domain: "com.apple.dt.Xcode",
@@ -143,8 +147,8 @@ public struct XcodeDerivedDataRule: SettingRule {
             dryRun: false,
             records: &records
         )
-        guard r1.succeeded && r2.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr + " " + r2.stderr)
+        guard r2.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
         }
 
         var excluded: [String] = []

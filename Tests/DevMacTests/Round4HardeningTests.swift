@@ -413,7 +413,7 @@ final class Round4HardeningTests: XCTestCase {
         // 6c. MaxFilesLimitRule live-only repair (plist already matches & loaded, only live soft limit drifted) MUST NOT bootout daemon on revert!
         let fs3 = try SandboxFileSystem()
         defer { fs3.cleanup() }
-        try fs3.writeString(MaxFilesLimitRule.plistContent(), toPath: MaxFilesLimitRule.launchDaemonPath)
+        try fs3.writeString(MaxFilesLimitRule.plistContent(soft: 65536, hard: "unlimited"), toPath: MaxFilesLimitRule.launchDaemonPath)
         var currentSoft = "256"
         var bootoutCalled = false
         let liveOnlyRunner = MockCommandRunner { exe, args in
@@ -459,8 +459,9 @@ final class Round4HardeningTests: XCTestCase {
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, enabledModules: [.quietCLI, .netDev])
         XCTAssertThrowsError(try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["net.ssh-mux", "dev.quiet-cli-env"]))
-        // First rule (net.ssh-mux) failed its checkpoint and halted the engine -> subsequent rule (dev.quiet-cli-env) MUST NEVER have run!
-        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/env.sh")))
+        // Preflight/checkpoint failure MUST prevent ANY rule from writing on disk!
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/ssh_mux.conf")))
+        XCTAssertFalse(fs.fileExists(atPath: ctx.shellEnvFile))
     }
 
     // MARK: - 8. Canonical Receipt Resolution When --receipt latest-receipt.json Is Stale (Astra P1-4)

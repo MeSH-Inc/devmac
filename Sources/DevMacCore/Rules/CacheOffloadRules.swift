@@ -119,11 +119,11 @@ public struct MultiStackCacheOffloadRule: SettingRule {
                     let dir = "\(activeRoot)/\(sub)"
                     if !context.fs.isDirectory(atPath: dir) {
                         try context.fs.createDirectory(atPath: dir)
-                        records.append(RevertRecord(
+                        records.append(RuleHelpers.makeDirectoryRevertRecord(
                             ruleID: metadata.id,
-                            kind: .removeDirectoryIfEmpty,
+                            path: dir,
                             summary: "Remove \(dir) if empty",
-                            payload: ["path": dir]
+                            context: context
                         ))
                     }
                 }
@@ -159,7 +159,7 @@ public struct MultiStackCacheOffloadRule: SettingRule {
                                     ruleID: metadata.id,
                                     kind: .goEnvRestore,
                                     summary: "Restore go env \(key)",
-                                    payload: ["key": key, "prior": prior ?? "__ABSENT__", "goEnvPath": goEnvPath]
+                                    payload: ["key": key, "prior": prior ?? "__ABSENT__", "appliedValue": target, "goEnvPath": goEnvPath]
                                 ))
                                 try context.persistRecords(records)
                             } else {
@@ -269,11 +269,11 @@ public struct CMakeCompilerLauncherRule: SettingRule {
                 let ccacheDir = "\(extCacheRoot ?? localCacheRoot)/ccache"
                 if !context.fs.isDirectory(atPath: ccacheDir) {
                     try context.fs.createDirectory(atPath: ccacheDir)
-                    records.append(RevertRecord(
+                    records.append(RuleHelpers.makeDirectoryRevertRecord(
                         ruleID: metadata.id,
-                        kind: .removeDirectoryIfEmpty,
+                        path: ccacheDir,
                         summary: "Remove \(ccacheDir) if empty",
-                        payload: ["path": ccacheDir]
+                        context: context
                     ))
                 }
             }

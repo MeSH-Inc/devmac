@@ -226,6 +226,16 @@ public enum DevMacEngine {
 
         let receiptPathBox = LockedReceiptPath()
         let checkpointErrorBox = LockedErrorBox()
+
+        // R5-04: Pre-flight verify that the durable receipt store directory is creatable and writable
+        // BEFORE running ANY rule so no mutation can happen when receipts cannot be persisted!
+        if !dryRun {
+            let receiptsDir = baseContext.fs.expandTilde("~/.config/devmac/receipts")
+            try baseContext.fs.createDirectory(atPath: receiptsDir, posixPermissions: 0o700)
+            let probePath = "\(receiptsDir)/.devmac-write-probe-\(UUID().uuidString)"
+            try baseContext.fs.writeData(Data("ok".utf8), toPath: probePath, posixPermissions: 0o600)
+            try? baseContext.fs.removeRegularFile(atPath: probePath)
+        }
         let persistClosure: (@Sendable ([RevertRecord]) throws -> Void)?
         if dryRun {
             persistClosure = nil
@@ -399,22 +409,114 @@ public enum DevMacEngine {
         fs: FileSystemProviding,
         runner: CommandRunner,
         allowSudo: Bool,
-        dryRun: Bool
+        dryRun: Bool,
+        stackedPriorTargets: Set<String> = []
     ) -> RevertSummary {
         let store = ReceiptStore(fs: fs)
         var receipt = originalReceipt
         var effectivePath = receiptPath
 
         // Resolve canonical dated receipt when a caller passes `latest-receipt.json` (or an older copy) so completed indices are never replayed!
+        // Opus Nit-1: Never silently swallow a corrupt canonical dated receipt and fall back to stale latest-receipt.json!
         if let path = receiptPath {
             let dated = store.receiptPath(forID: originalReceipt.id)
-            if dated != path && fs.fileExists(atPath: dated), let canonical = try? store.load(fromPath: dated) {
-                receipt = canonical
-                effectivePath = dated
+            if dated != path && fs.fileExists(atPath: dated) {
+                do {
+                    receipt = try store.load(fromPath: dated)
+                    effectivePath = dated
+                } catch {
+                    return RevertSummary(
+                        dryRun: dryRun,
+                        receiptID: originalReceipt.id,
+                        outcomes: [
+                            ActionOutcome(
+                                ruleID: "receipt.canonical",
+                                title: "Load canonical receipt (\(originalReceipt.id))",
+                                status: .failed,
+                                detail: "Canonical receipt at \(dated) is corrupt or unreadable (\(error.localizedDescription)); refusing to fall back to potentially stale \(path).",
+                                revertDisposition: .failed
+                            ),
+                        ]
+                    )
+                }
             }
         }
 
         var completed = Set(receipt.completedRecordIndices)
+
+        // Opus P2-1: Detect active paused external offload bindings overlapping this receipt so devmac never blames
+        // its own `ext pause` rewrites as manual user edits!
+        let pendingRecordsForPauseCheck = receipt.records.enumerated()
+            .filter { !completed.contains($0.offset) }
+            .map(\.element)
+        switch ExternalOffloadManager.loadPausedStateResult(fs: fs) {
+        case .absent:
+            break
+        case .corrupt(let err):
+            let touchesExternalBind = pendingRecordsForPauseCheck.contains { rec in
+                rec.ruleID == "rust.cargo-config" || rec.ruleID == "rust.cache-env"
+                    || rec.ruleID == "xcode.derived-data" || rec.ruleID == "caches.multi-stack-offload"
+            }
+            if touchesExternalBind {
+                return RevertSummary(
+                    dryRun: dryRun,
+                    receiptID: receipt.id,
+                    outcomes: [
+                        ActionOutcome(
+                            ruleID: "ext.paused-state",
+                            title: "Inspect external offload pause state",
+                            status: .failed,
+                            detail: "External offload pause state file is corrupt or unreadable (\(err)); inspect ~/.config/devmac/ext-paused-state.json before reverting offload rules.",
+                            revertDisposition: .failed
+                        ),
+                    ]
+                )
+            }
+        case .loaded(let paused) where !paused.isEmpty:
+            var overlappingBindings: [String] = []
+            let pausedCargoPath = paused.cargoConfigPath ?? RuleHelpers.resolveCargoConfigPath(fs: fs)
+            let sccachePlistPath = fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)
+            for rec in pendingRecordsForPauseCheck {
+                if (paused.cargoBuildDir != nil || paused.cargoTargetDir != nil),
+                   rec.kind == .restoreFile,
+                   rec.payload["path"] == pausedCargoPath {
+                    overlappingBindings.append("Cargo (\(pausedCargoPath))")
+                }
+                if paused.xcodeDerivedData != nil,
+                   rec.kind == .defaultsRestore,
+                   rec.payload["domain"] == "com.apple.dt.Xcode",
+                   rec.payload["key"] == "IDECustomDerivedDataLocation" {
+                    overlappingBindings.append("Xcode DerivedData")
+                }
+                if paused.sccacheDir != nil,
+                   (rec.kind == .launchAgentRemove || rec.kind == .restoreFile),
+                   rec.payload["path"] == sccachePlistPath {
+                    overlappingBindings.append("sccache LaunchAgent")
+                }
+                if (paused.goCache != nil && rec.kind == .goEnvRestore && rec.payload["key"] == "GOCACHE")
+                    || (paused.goModCache != nil && rec.kind == .goEnvRestore && rec.payload["key"] == "GOMODCACHE") {
+                    overlappingBindings.append("Go (\(rec.payload["key"] ?? "env"))")
+                }
+            }
+            if !overlappingBindings.isEmpty {
+                let unique = Array(Set(overlappingBindings)).sorted().joined(separator: ", ")
+                return RevertSummary(
+                    dryRun: dryRun,
+                    receiptID: receipt.id,
+                    outcomes: [
+                        ActionOutcome(
+                            ruleID: "ext.paused-state",
+                            title: "External offload currently paused",
+                            status: .warning,
+                            detail: "External offload is paused via `devmac ext pause` for \(unique). Run `devmac ext resume` before reverting so paused fallback edits are not misclassified as manual user edits.",
+                            revertDisposition: .conflict
+                        ),
+                    ]
+                )
+            }
+        case .loaded:
+            break
+        }
 
         let sudoRevertKinds: Set<RevertActionKind> = [
             .mdutilRestore, .tmutilRemoveVolumeExclusion, .devToolsSecurityRestore,
@@ -458,6 +560,7 @@ public enum DevMacEngine {
                 record: record,
                 allRecords: receipt.records,
                 unresolvedAgentRuleIDs: unresolvedAgentRuleIDs,
+                stackedPriorTargets: stackedPriorTargets,
                 fs: fs,
                 runner: runner,
                 allowSudo: allowSudo,
@@ -623,17 +726,74 @@ public enum DevMacEngine {
         }
     }
 
-    /// Runs `launchctl bootout <target>` and verifies the service is actually unloaded (`launchctl print` fails).
+    /// Runs `launchctl bootout <target>` and verifies the service is genuinely absent (`launchctl print` exit 113/3 or "Could not find service").
+    /// Never treats arbitrary inspection failures (timeout, EPERM, missing binary) as proof of unload!
     private static func verifiedBootout(target: String, useSudo: Bool, runner: CommandRunner) -> String? {
         let res = useSudo
             ? runner.runSudo("/bin/launchctl", ["bootout", target])
             : runner.run("/bin/launchctl", ["bootout", target])
         if res.succeeded { return nil }
-        // `launchctl bootout` returns nonzero when service is already unloaded; confirm via `launchctl print`!
         let check = runner.run("/bin/launchctl", ["print", target])
-        if !check.succeeded { return nil }
-        let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "launchctl bootout \(target) failed and service is still loaded (\(err.isEmpty ? "exit \(res.exitCode)" : err))"
+        if check.succeeded {
+            let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "launchctl bootout \(target) failed and service is still loaded (\(err.isEmpty ? "exit \(res.exitCode)" : err))"
+        }
+        let combined = (check.stderr + " " + check.stdout).lowercased()
+        let confirmedAbsent = check.exitCode == 113
+            || check.exitCode == 3
+            || combined.contains("could not find service")
+            || combined.contains("no such process")
+        if confirmedAbsent { return nil }
+        let checkErr = check.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "launchctl bootout \(target) failed and `launchctl print` could not confirm service absence (exit \(check.exitCode)\(checkErr.isEmpty ? "" : ": \(checkErr)"))"
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private static func normalizedDefaultValue(_ raw: String, type: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch type.lowercased() {
+        case "bool":
+            let lower = trimmed.lowercased()
+            if lower == "1" || lower == "true" || lower == "yes" { return "1" }
+            if lower == "0" || lower == "false" || lower == "no" { return "0" }
+            return lower
+        case "int":
+            return Int(trimmed).map(String.init) ?? trimmed
+        case "float":
+            return Double(trimmed).map { String($0) } ?? trimmed
+        default:
+            return trimmed
+        }
+    }
+
+    private static func defaultValueMatches(_ live: String, expected: String, type: String) -> Bool {
+        normalizedDefaultValue(live, type: type) == normalizedDefaultValue(expected, type: type)
+    }
+
+    /// Collects target file/setting keys that a receipt would revert, used to prevent false conflicts during `revert --all --dry-run`.
+    public static func dryRunTargetKeys(for summary: RevertSummary, receipt: StateReceipt) -> Set<String> {
+        var keys = Set<String>()
+        let hasRevertibleOutcome = summary.outcomes.contains(where: { $0.revertDisposition == .wouldRevert })
+        guard hasRevertibleOutcome else { return keys }
+        for rec in receipt.records {
+            switch rec.kind {
+            case .restoreFile, .sudoFileRestore, .launchDaemonRemove, .launchAgentRemove:
+                if let p = rec.payload["path"] { keys.insert("file:\(p)") }
+                if let r = rec.payload["resolvedTargetPath"] { keys.insert("file:\(r)") }
+            case .defaultsRestore:
+                if let d = rec.payload["domain"], let k = rec.payload["key"] { keys.insert("default:\(d)::\(k)") }
+            case .gitGlobalRestore:
+                if let k = rec.payload["key"] { keys.insert("git:\(k)") }
+            case .goEnvRestore:
+                if let k = rec.payload["key"] { keys.insert("go:\(k)") }
+            default:
+                break
+            }
+        }
+        return keys
     }
 
     private static func parseSectionHashes(_ raw: String?) -> [String: String] {
@@ -663,6 +823,7 @@ public enum DevMacEngine {
         record: RevertRecord,
         allRecords: [RevertRecord],
         unresolvedAgentRuleIDs: Set<String>,
+        stackedPriorTargets: Set<String>,
         fs: FileSystemProviding,
         runner: CommandRunner,
         allowSudo: Bool,
@@ -689,6 +850,54 @@ public enum DevMacEngine {
             let effectiveTargetPath = (wasDanglingSymlink && !existed)
                 ? (record.payload["resolvedTargetPath"] ?? path)
                 : path
+
+            // R5-09: If the target file resides on an external volume (/Volumes/...), defer when unmounted
+            // and validate recorded volume UUID when mounted!
+            if let volRoot = record.payload["volume"] ?? volumeRoot(from: effectiveTargetPath) {
+                if !fs.isDirectory(atPath: volRoot) {
+                    return ActionOutcome(
+                        ruleID: record.ruleID,
+                        title: record.summary,
+                        status: .skipped,
+                        detail: "External volume \(volRoot) is unmounted; deferred file revert for \(effectiveTargetPath) until reconnected.",
+                        revertDisposition: .deferredUnmountedVolume
+                    )
+                }
+                if let expectedUUID = record.payload["volumeUUID"], !expectedUUID.isEmpty {
+                    guard let liveInfo = VolumeInspector.inspectVolume(atPath: volRoot, runner: runner, fs: fs),
+                          let liveUUID = liveInfo.volumeUUID else {
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .failed,
+                            detail: "Could not verify volume UUID at \(volRoot) (expected \(expectedUUID)); refusing to modify \(effectiveTargetPath) on unverified disk.",
+                            revertDisposition: .failed
+                        )
+                    }
+                    if liveUUID != expectedUUID {
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .failed,
+                            detail: "Volume UUID mismatch at \(volRoot) (expected \(expectedUUID), found \(liveUUID)); refusing to modify \(effectiveTargetPath) on replacement disk.",
+                            revertDisposition: .failed
+                        )
+                    }
+                }
+            }
+
+            // R5-18: In `revert --all --dry-run`, if a newer receipt already plans to restore this file,
+            // avoid false conflict against the pre-stacked live bytes!
+            if dryRun && (stackedPriorTargets.contains("file:\(path)") || stackedPriorTargets.contains("file:\(effectiveTargetPath)")) {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .wouldApply,
+                    detail: "Depends on newer receipt's rollback of \(effectiveTargetPath); would validate against restored state during ordered live revert.",
+                    revertDisposition: .wouldRevert
+                )
+            }
+
             let expectedSHA = record.payload["postApplySHA256"]
             let backupPath = record.payload["backupPath"]
             let expectedBackupSHA = record.payload["backupSHA256"]
@@ -784,15 +993,40 @@ public enum DevMacEngine {
                         return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict on \(path): \(error.localizedDescription) — preserved your changes.", revertDisposition: .conflict)
                     }
                     if let currentBody = ManagedBlock.extract(section: sec, from: currentText) {
-                        if let expectedBodyHash = expectedHashes[sec],
-                           RuleHelpers.sha256Hex(of: Data(currentBody.utf8)) != expectedBodyHash {
+                        // R5-02: Require a recorded managedSectionHashes fingerprint for every section being stripped/replaced!
+                        guard let expectedBodyHash = expectedHashes[sec], !expectedBodyHash.isEmpty else {
                             return ActionOutcome(
                                 ruleID: record.ruleID,
                                 title: record.summary,
                                 status: .warning,
-                                detail: "Conflict on \(path): devmac:\(sec) block itself was manually edited after apply — preserved your changes.",
+                                detail: "Conflict on \(effectiveTargetPath): receipt lacks managedSectionHashes fingerprint for devmac:\(sec); refusing partial block strip without verifying in-block edits (inspect backup at \(backupPath ?? "none")).",
                                 revertDisposition: .conflict
                             )
+                        }
+                        if RuleHelpers.sha256Hex(of: Data(currentBody.utf8)) != expectedBodyHash {
+                            return ActionOutcome(
+                                ruleID: record.ruleID,
+                                title: record.summary,
+                                status: .warning,
+                                detail: "Conflict on \(effectiveTargetPath): devmac:\(sec) block itself was manually edited after apply — preserved your changes.",
+                                revertDisposition: .conflict
+                            )
+                        }
+                        // R5-03: For older Round-3 Cargo receipts lacking explicit `nonManagedContentChanged`, verify the backup
+                        // didn't contain external TOML tables that overlapped the managed block (which `--force-cargo-merge` stripped!).
+                        if existed && record.payload["nonManagedContentChanged"] == nil && record.ruleID == "rust.cargo-config",
+                           let bakText = verifiedBackupText {
+                            let bakScan = ManagedBlock.scanExternalTOML(in: bakText, ignoringSection: sec)
+                            let managedTables = ManagedBlock.scanExternalTOML(in: currentBody, ignoringSection: "__none__").tables
+                            if !bakScan.conflicts(with: managedTables).isEmpty {
+                                return ActionOutcome(
+                                    ruleID: record.ruleID,
+                                    title: record.summary,
+                                    status: .warning,
+                                    detail: "Conflict on \(effectiveTargetPath): pre-apply Cargo backup had overlapping external TOML tables stripped during apply (legacy receipt without nonManagedContentChanged); refusing lossy partial strip (inspect backup at \(backupPath ?? "none")).",
+                                    revertDisposition: .conflict
+                                )
+                            }
                         }
                         touchedSections.append(sec)
                     }
@@ -873,14 +1107,38 @@ public enum DevMacEngine {
             guard let path = record.payload["path"] else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing directory path.", revertDisposition: .failed)
             }
-            if let volRoot = volumeRoot(from: path), !fs.isDirectory(atPath: volRoot) {
-                return ActionOutcome(
-                    ruleID: record.ruleID,
-                    title: record.summary,
-                    status: .skipped,
-                    detail: "External volume \(volRoot) is unmounted; deferred directory cleanup for \(path) until reconnected.",
-                    revertDisposition: .deferredUnmountedVolume
-                )
+            if let volRoot = record.payload["volume"] ?? volumeRoot(from: path) {
+                if !fs.isDirectory(atPath: volRoot) {
+                    return ActionOutcome(
+                        ruleID: record.ruleID,
+                        title: record.summary,
+                        status: .skipped,
+                        detail: "External volume \(volRoot) is unmounted; deferred directory cleanup for \(path) until reconnected.",
+                        revertDisposition: .deferredUnmountedVolume
+                    )
+                }
+                // R5-08: Verify recorded volume UUID before calling rmdir on any /Volumes/... path!
+                if let expectedUUID = record.payload["volumeUUID"], !expectedUUID.isEmpty {
+                    guard let liveInfo = VolumeInspector.inspectVolume(atPath: volRoot, runner: runner, fs: fs),
+                          let liveUUID = liveInfo.volumeUUID else {
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .failed,
+                            detail: "Could not verify volume UUID at \(volRoot) (expected \(expectedUUID)); refusing to remove directory \(path) on unverified disk.",
+                            revertDisposition: .failed
+                        )
+                    }
+                    if liveUUID != expectedUUID {
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .failed,
+                            detail: "Volume UUID mismatch at \(volRoot) (expected \(expectedUUID), found \(liveUUID)); refusing to remove directory \(path) on replacement disk.",
+                            revertDisposition: .failed
+                        )
+                    }
+                }
             }
             if !fs.isDirectory(atPath: path) {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(path) already absent.", revertDisposition: .alreadyClean)
@@ -909,9 +1167,37 @@ public enum DevMacEngine {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete defaults revert payload.", revertDisposition: .failed)
             }
             let restoreType = record.payload["priorType"] ?? record.payload["type"] ?? "string"
+            let appliedType = record.payload["type"] ?? restoreType
+            let appliedValue = record.payload["appliedValue"]
             let useSudo = record.payload["sudo"] == "true"
             if useSudo && !allowSudo {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
+            }
+            if dryRun && stackedPriorTargets.contains("default:\(domain)::\(key)") {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of defaults \(domain) \(key).", revertDisposition: .wouldRevert)
+            }
+            // R5-16: Verify current default against prior & appliedValue so post-apply user changes are preserved!
+            switch RuleHelpers.inspectDefault(domain: domain, key: key, runner: runner) {
+            case .absent:
+                if prior == "__ABSENT__" {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(domain) \(key) is already absent.", revertDisposition: .alreadyClean)
+                }
+                if appliedValue != nil {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(domain) \(key) was removed after apply; refusing to overwrite your change.", revertDisposition: .conflict)
+                }
+            case .present(let liveVal, _):
+                if prior != "__ABSENT__", defaultValueMatches(liveVal, expected: prior, type: restoreType) {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(domain) \(key) already matches pre-apply value (\(prior)).", revertDisposition: .alreadyClean)
+                }
+                if let expectedApplied = appliedValue {
+                    if !defaultValueMatches(liveVal, expected: expectedApplied, type: appliedType) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(domain) \(key) was modified after apply (found '\(liveVal)', expected '\(expectedApplied)'); preserved your change.", revertDisposition: .conflict)
+                    }
+                } else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: legacy receipt lacks appliedValue for \(domain) \(key) (live value '\(liveVal)'); refusing to overwrite without verifying post-apply edits.", revertDisposition: .conflict)
+                }
+            case .unreadable(let msg):
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: could not inspect current \(domain) \(key) (\(msg)); refusing to overwrite.", revertDisposition: .conflict)
             }
             let prefix = useSudo ? "sudo " : ""
             if dryRun {
@@ -948,6 +1234,34 @@ public enum DevMacEngine {
             }
             guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot restore \(key).", revertDisposition: .failed)
+            }
+            if dryRun && stackedPriorTargets.contains("git:\(key)") {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of git global \(key).", revertDisposition: .wouldRevert)
+            }
+            // R5-16: Verify current global git value against prior & appliedValue before restoring!
+            let curRes = runner.run(gitBin, ["config", "--global", "--get", key])
+            let liveGitVal: String? = curRes.succeeded ? curRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            if curRes.exitCode != 0 && curRes.exitCode != 1 {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: could not inspect current git global \(key) (exit \(curRes.exitCode)); refusing to overwrite.", revertDisposition: .conflict)
+            }
+            if let live = liveGitVal {
+                if prior != "__ABSENT__" && live.lowercased() == prior.lowercased() {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "git global \(key) already matches pre-apply value (\(prior)).", revertDisposition: .alreadyClean)
+                }
+                if let expectedApplied = record.payload["appliedValue"] {
+                    if live.lowercased() != expectedApplied.lowercased() {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: git global \(key) was modified after apply (found '\(live)', expected '\(expectedApplied)'); preserved your change.", revertDisposition: .conflict)
+                    }
+                } else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: legacy receipt lacks appliedValue for git global \(key) (live value '\(live)'); refusing to overwrite.", revertDisposition: .conflict)
+                }
+            } else {
+                if prior == "__ABSENT__" {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "git global \(key) is already unset.", revertDisposition: .alreadyClean)
+                }
+                if record.payload["appliedValue"] != nil {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: git global \(key) was unset after apply; refusing to overwrite your change.", revertDisposition: .conflict)
+                }
             }
             if dryRun {
                 let cmd = prior == "__ABSENT__" ? "git config --global --unset \(key)" : "git config --global \(key) \(prior)"
@@ -1001,8 +1315,37 @@ public enum DevMacEngine {
                 )
             }
             var failures: [String] = []
-            var survivingRepo: String? = scheduleRepo.flatMap { fs.isDirectory(atPath: $0) ? $0 : nil }
+            var conflicts: [String] = []
+            var survivingRepo: String? = nil
             var restoredCommonDirs = Set<String>()
+
+            // Helper: verify a directory at `repo` is STILL the exact repository worktree (not a replacement repo or enclosing parent!).
+            func verifyRepoIdentity(_ repo: String) -> Bool {
+                guard let expectedCommon = repoCommonDirMap[repo], !expectedCommon.isEmpty else {
+                    // Legacy receipt without commonDir map: still ensure `repo` has its own `.git` entry (never an enclosing repo subdir!).
+                    return fs.fileExists(atPath: "\(repo)/.git")
+                }
+                guard fs.fileExists(atPath: "\(repo)/.git") else { return false }
+                let topRes = runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--show-toplevel"])
+                if topRes.succeeded {
+                    let liveTop = topRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !liveTop.isEmpty && canonicalPath(liveTop) != canonicalPath(repo) {
+                        return false
+                    }
+                }
+                let cdRes = runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+                if cdRes.succeeded {
+                    let liveCommon = cdRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !liveCommon.isEmpty && canonicalPath(liveCommon) != canonicalPath(expectedCommon) {
+                        return false
+                    }
+                }
+                return true
+            }
+
+            if let sr = scheduleRepo, fs.isDirectory(atPath: sr), verifyRepoIdentity(sr) {
+                survivingRepo = sr
+            }
 
             for idx in repos.indices.reversed() {
                 let repo = repos[idx]
@@ -1011,6 +1354,11 @@ public enum DevMacEngine {
                     if !unsetGlobal.succeeded && unsetGlobal.exitCode != 5 {
                         failures.append("unset global maintenance.repo for deleted repo \(repo): \(unsetGlobal.stderr)")
                     }
+                    continue
+                }
+                // R5-15: Refuse to mutate local config of a reused/replacement repository or enclosing parent!
+                guard verifyRepoIdentity(repo) else {
+                    conflicts.append("\(repo) no longer matches its recorded git worktree / common-dir identity; skipped local config restoration to protect replacement repository")
                     continue
                 }
                 if survivingRepo == nil { survivingRepo = repo }
@@ -1090,14 +1438,30 @@ public enum DevMacEngine {
                     }
                 }
             }
+            if !failures.isEmpty {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .failed,
+                    detail: "Git maintenance revert issues: \((failures + conflicts).joined(separator: "; "))",
+                    revertDisposition: .failed
+                )
+            }
+            if !conflicts.isEmpty {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Git maintenance revert conflicts: \(conflicts.joined(separator: "; "))",
+                    revertDisposition: .conflict
+                )
+            }
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
-                status: failures.isEmpty ? .reverted : .failed,
-                detail: failures.isEmpty
-                    ? "Unregistered \(repos.count) repo(s) and restored maintenance.auto & maintenance.strategy."
-                    : "Git maintenance revert issues: \(failures.joined(separator: "; "))",
-                revertDisposition: failures.isEmpty ? .reverted : .failed
+                status: .reverted,
+                detail: "Unregistered \(repos.count) repo(s) and restored maintenance.auto & maintenance.strategy.",
+                revertDisposition: .reverted
             )
 
         case .goEnvRestore:
@@ -1107,6 +1471,43 @@ public enum DevMacEngine {
             let goEnvPath = record.payload["goEnvPath"]
             guard let goBin = runner.which("go") else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "go binary not found on PATH; cannot restore persisted go env \(key).", revertDisposition: .failed)
+            }
+            if dryRun && stackedPriorTargets.contains("go:\(key)") {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of go env \(key).", revertDisposition: .wouldRevert)
+            }
+            // R5-16: Verify current persisted go env against prior & appliedValue so post-apply user edits are preserved!
+            let goInspect: PersistedGoEnvMapResult
+            if let overridePath = goEnvPath, !overridePath.isEmpty {
+                goInspect = RuleHelpers.readGoEnvFile(atPath: overridePath, fs: fs)
+            } else {
+                goInspect = RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: runner, fs: fs)
+            }
+            switch goInspect {
+            case .disabled:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: GOENV=off prevents verifying persisted go env \(key).", revertDisposition: .conflict)
+            case .unreadable(let err):
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: could not read persisted go env \(key) (\(err)); refusing to overwrite.", revertDisposition: .conflict)
+            case .values(_, let map):
+                let liveVal = map[key]
+                if let live = liveVal, !live.isEmpty {
+                    if prior != "__ABSENT__" && live == prior {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "go env \(key) already matches pre-apply value (\(prior)).", revertDisposition: .alreadyClean)
+                    }
+                    if let expectedApplied = record.payload["appliedValue"] {
+                        if live != expectedApplied {
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: go env \(key) was modified after apply (found '\(live)', expected '\(expectedApplied)'); preserved your change.", revertDisposition: .conflict)
+                        }
+                    } else {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: legacy receipt lacks appliedValue for go env \(key) (live value '\(live)'); refusing to overwrite.", revertDisposition: .conflict)
+                    }
+                } else {
+                    if prior == "__ABSENT__" {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "go env \(key) is already unset.", revertDisposition: .alreadyClean)
+                    }
+                    if record.payload["appliedValue"] != nil {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: go env \(key) was unset after apply; refusing to overwrite your change.", revertDisposition: .conflict)
+                    }
+                }
             }
             if dryRun {
                 let cmd = prior == "__ABSENT__" ? "go env -u \(key)" : "go env -w \(key)=\(prior)"
@@ -1452,16 +1853,25 @@ public enum DevMacEngine {
             let bootstrapPerformed = record.payload["bootstrapPerformed"] != "false"
             let manageFile = record.payload["manageFile"] != "false" && pairedRestore == nil
             let existed = record.payload["existed"] == "true" || pairedRestore?.payload["existed"] == "true"
+            let wasDanglingSymlink = record.payload["wasDanglingSymlink"] == "true"
+            let effectivePlistPath = (wasDanglingSymlink && !existed)
+                ? (record.payload["resolvedTargetPath"] ?? path)
+                : path
+            let restoreMode = parseOctalMode(record.payload["posixPermissions"])
             let priorLoaded = record.payload["priorLoaded"] == "true"
             let backupPath = record.payload["backupPath"] ?? pairedRestore?.payload["backupPath"]
             let expectedBackupSHA = record.payload["backupSHA256"] ?? pairedRestore?.payload["backupSHA256"]
+
+            if dryRun && (stackedPriorTargets.contains("file:\(path)") || stackedPriorTargets.contains("file:\(effectivePlistPath)")) {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of LaunchAgent \(effectivePlistPath).", revertDisposition: .wouldRevert)
+            }
 
             var fileAlreadyRestored = !fileChanged
             var verifiedBackupData: Data? = nil
 
             if fileChanged {
                 let fp = inspectTargetFingerprint(
-                    path: path,
+                    path: effectivePlistPath,
                     expectedPostSHA: expectedSHA,
                     expectedBackupSHA: expectedBackupSHA,
                     backupPath: backupPath,
@@ -1470,20 +1880,20 @@ public enum DevMacEngine {
                 )
                 switch fp {
                 case .targetIsDirectory:
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(path) is now a directory; left service untouched.", revertDisposition: .conflict)
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(effectivePlistPath) is now a directory; left service untouched.", revertDisposition: .conflict)
                 case .danglingSymlink:
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(path) is now a dangling symlink; left service untouched.", revertDisposition: .conflict)
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(effectivePlistPath) is now a dangling symlink; left service untouched.", revertDisposition: .conflict)
                 case .unreadable(let msg), .missingExpectedFingerprint(let msg):
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
                 case .modifiedAfterApply:
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(path) was modified after apply — preserved your changes and left launchd service untouched.", revertDisposition: .conflict)
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(effectivePlistPath) was modified after apply — preserved your changes and left launchd service untouched.", revertDisposition: .conflict)
                 case .matchesBackupAlready:
                     fileAlreadyRestored = true
                 case .targetAbsent where !existed:
                     fileAlreadyRestored = true
                 case .matchesPostApply, .targetAbsent:
                     if manageFile && existed {
-                        switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                        switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: effectivePlistPath, fs: fs) {
                         case .failed(let err):
                             return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
                         case .verified(let data):
@@ -1494,9 +1904,10 @@ public enum DevMacEngine {
             }
 
             if dryRun {
+                let removeDesc = wasDanglingSymlink ? "unload and remove created target \(effectivePlistPath) (preserving symlink \(path))" : "unload and remove \(effectivePlistPath)"
                 let action = !manageFile
                     ? "unload \(label) (plist handled by paired file restore)"
-                    : (!fileChanged ? "unload \(label) (keeping pre-existing plist)" : (existed ? "restore prior \(path)" : "unload and remove \(path)"))
+                    : (!fileChanged ? "unload \(label) (keeping pre-existing plist)" : (existed ? "restore prior \(path)" : removeDesc))
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).", revertDisposition: .wouldRevert)
             }
 
@@ -1518,9 +1929,10 @@ public enum DevMacEngine {
             do {
                 if !fileAlreadyRestored {
                     if existed, let data = verifiedBackupData {
-                        try fs.writeData(data, toPath: path)
+                        try fs.writeData(data, toPath: path, posixPermissions: restoreMode)
                     } else {
-                        try fs.removeRegularFile(atPath: path)
+                        // R5-17: For dangling LaunchAgent symlinks, unlink only the newly created target so user's symlink survives!
+                        try fs.removeRegularFile(atPath: effectivePlistPath)
                     }
                 }
                 if existed && priorLoaded {
@@ -1532,11 +1944,14 @@ public enum DevMacEngine {
                         }
                     }
                 }
+                let detail = existed
+                    ? "Restored prior LaunchAgent \(path)."
+                    : (wasDanglingSymlink ? "Unloaded and removed created target \(effectivePlistPath) (preserved original symlink \(path))." : "Unloaded and removed \(effectivePlistPath).")
                 return ActionOutcome(
                     ruleID: record.ruleID,
                     title: record.summary,
                     status: .reverted,
-                    detail: existed ? "Restored prior LaunchAgent \(path)." : "Unloaded and removed \(path).",
+                    detail: detail,
                     revertDisposition: .reverted
                 )
             } catch {

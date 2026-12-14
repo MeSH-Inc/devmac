@@ -637,11 +637,11 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         do {
             if !context.fs.isDirectory(atPath: cacheDir) {
                 try context.fs.createDirectory(atPath: cacheDir)
-                records.append(RevertRecord(
+                records.append(RuleHelpers.makeDirectoryRevertRecord(
                     ruleID: metadata.id,
-                    kind: .removeDirectoryIfEmpty,
+                    path: cacheDir,
                     summary: "Remove \(cacheDir) if empty",
-                    payload: ["path": cacheDir]
+                    context: context
                 ))
             }
             if !envMatches {
@@ -666,7 +666,10 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                         payload: ["path": privateTmpDir]
                     ))
                 }
+                let wasSymlink = context.fs.isSymlink(atPath: agentPath)
                 let existed = context.fs.fileExists(atPath: agentPath)
+                let resolvedAgentTarget = wasSymlink ? context.fs.resolveSymlinkTarget(atPath: agentPath) : agentPath
+                let priorMode = existed ? context.fs.posixPermissions(atPath: resolvedAgentTarget) : nil
                 var agentPayload: [String: String] = [
                     "path": agentPath,
                     "label": Self.sccacheAgentLabel,
@@ -676,6 +679,13 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     "bootstrapPerformed": needsBootstrap ? "true" : "false",
                     "manageFile": "true",
                 ]
+                if wasSymlink && !existed {
+                    agentPayload["wasDanglingSymlink"] = "true"
+                    agentPayload["resolvedTargetPath"] = resolvedAgentTarget
+                }
+                if let priorMode {
+                    agentPayload["posixPermissions"] = String(format: "%04o", priorMode)
+                }
                 if plistNeedsWrite {
                     if existed {
                         try RuleHelpers.ensureBackupDirectory(context: context)
@@ -685,17 +695,39 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                         agentPayload["backupPath"] = backupPath
                         agentPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: priorData)
                     }
-                    try context.fs.writeString(plist, toPath: agentPath)
+                    // Pre-checkpoint pending LaunchAgent record BEFORE writing plist!
+                    let agentRecIdx = records.count
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .launchAgentRemove,
+                        summary: "Unload and restore or remove \(agentPath)",
+                        payload: agentPayload
+                    ))
+                    do {
+                        try context.persistRecords(records)
+                    } catch {
+                        records.remove(at: agentRecIdx)
+                        throw error
+                    }
+                    do {
+                        try context.fs.writeString(plist, toPath: agentPath, posixPermissions: priorMode)
+                    } catch {
+                        records.remove(at: agentRecIdx)
+                        try? context.persistRecords(records)
+                        throw error
+                    }
                     let postData = (try? context.fs.readData(atPath: agentPath)) ?? Data(plist.utf8)
-                    agentPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
+                    records[agentRecIdx].payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
+                    try context.persistRecords(records)
+                } else {
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .launchAgentRemove,
+                        summary: "Unload LaunchAgent \(Self.sccacheAgentLabel)",
+                        payload: agentPayload
+                    ))
+                    try context.persistRecords(records)
                 }
-                records.append(RevertRecord(
-                    ruleID: metadata.id,
-                    kind: .launchAgentRemove,
-                    summary: plistNeedsWrite ? "Unload and restore or remove \(agentPath)" : "Unload LaunchAgent \(Self.sccacheAgentLabel)",
-                    payload: agentPayload
-                ))
-                try context.persistRecords(records)
 
                 if needsBootstrap {
                     _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.sccacheAgentLabel)"])
@@ -856,24 +888,30 @@ public enum RustExternalManager {
         ManagedBlock.extractCargoBuildString(key: "build-dir", from: cargoToml)
     }
 
-    public static func status(fs: FileSystemProviding, runner: CommandRunner) -> RustExternalStatus {
+    public static func status(
+        fs: FileSystemProviding,
+        runner: CommandRunner,
+        manifestPath: String? = nil,
+        useSavedManifest: Bool = true
+    ) -> RustExternalStatus {
         let cargoVer = RustCargoConfigRule.detectCargoVersion(runner: runner).map { "\($0.major).\($0.minor).\($0.patch)" }
         let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         let toml = (try? fs.readString(atPath: cargoPath)) ?? ""
         let activeBuildDir = extractBuildDirLine(from: toml)
+        let extStatus = ExternalOffloadManager.status(
+            fs: fs,
+            runner: runner,
+            manifestPath: manifestPath,
+            useSavedManifest: useSavedManifest
+        )
         let pausedVal: String?
-        let stateWarning: String?
         switch ExternalOffloadManager.loadPausedStateResult(fs: fs) {
-        case .absent:
-            pausedVal = nil
-            stateWarning = nil
         case .loaded(let st):
             pausedVal = st.cargoBuildDir
-            stateWarning = nil
-        case .corrupt(let err):
+        case .absent, .corrupt:
             pausedVal = nil
-            stateWarning = "Paused offload state file is corrupt or unreadable (\(err))."
         }
+        let stateWarning = extStatus.stateWarning
 
         var mounted: Bool? = nil
         let externalPath: String?
@@ -920,9 +958,17 @@ public enum RustExternalManager {
     public static func pauseExternalBuildDir(
         fs: FileSystemProviding,
         runner: CommandRunner = LiveCommandRunner(),
-        dryRun: Bool
+        dryRun: Bool,
+        manifestPath: String? = nil,
+        useSavedManifest: Bool = true
     ) throws -> ExternalTransitionResult {
-        try ExternalOffloadManager.pause(fs: fs, runner: runner, dryRun: dryRun)
+        try ExternalOffloadManager.pause(
+            fs: fs,
+            runner: runner,
+            dryRun: dryRun,
+            manifestPath: manifestPath,
+            useSavedManifest: useSavedManifest
+        )
     }
 
     /// Delegates to the unified `ExternalOffloadManager.resume` lifecycle.

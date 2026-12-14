@@ -78,7 +78,7 @@ public struct GitMacOSPerfRule: SettingRule {
                 ruleID: metadata.id,
                 kind: .gitGlobalRestore,
                 summary: "Restore git config --global \(entry.key)",
-                payload: ["key": entry.key, "prior": entry.prior ?? "__ABSENT__"]
+                payload: ["key": entry.key, "prior": entry.prior ?? "__ABSENT__", "appliedValue": entry.value]
             ))
             do {
                 try context.persistRecords(records)

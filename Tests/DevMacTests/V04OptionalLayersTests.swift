@@ -77,17 +77,25 @@ final class V04OptionalLayersTests: XCTestCase {
         XCTAssertEqual(listed.errors.count, 1)
         XCTAssertEqual(listed.errors.first?.path, v99Path)
 
-        // Verify v1 receipt reverts cleanly
-        var deletedKey: String? = nil
+        // Verify v1 receipt lacking appliedValue protects live value (conflict) and cleanly completes when already absent!
+        var liveDialog: String? = "none"
         let runner = MockCommandRunner { exe, args in
-            if exe == "/usr/bin/defaults", args == ["delete", "com.apple.CrashReporter", "DialogType"] {
-                deletedKey = args[2]
+            if exe == "/usr/bin/defaults", args == ["read", "com.apple.CrashReporter", "DialogType"] {
+                if let v = liveDialog { return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "") }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist")
+            }
+            if exe == "/usr/bin/defaults", args == ["read-type", "com.apple.CrashReporter", "DialogType"] {
+                if liveDialog != nil { return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "") }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist")
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
-        let rev = DevMacEngine.revert(receipt: listed.receipts[0].receipt, receiptPath: v1Path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
-        XCTAssertFalse(rev.outcomes.contains(where: { $0.status == .failed }))
-        XCTAssertEqual(deletedKey, "DialogType")
+        let revConflict = DevMacEngine.revert(receipt: listed.receipts[0].receipt, receiptPath: v1Path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        XCTAssertEqual(revConflict.conflictCount, 1, "Legacy v1 defaults receipt lacking appliedValue must not clobber live default")
+
+        liveDialog = nil
+        let revClean = DevMacEngine.revert(receipt: listed.receipts[0].receipt, receiptPath: v1Path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        XCTAssertTrue(revClean.isComplete, "Legacy v1 defaults receipt completes cleanly when target is already absent")
     }
 
     // MARK: - P0: SSH Hardening Real Key Validation & Effective Config Verification
@@ -513,6 +521,8 @@ final class V04OptionalLayersTests: XCTestCase {
         try fs.createDirectory(atPath: fs.expandTilde("~/Developer/sample-repo/.git"))
 
         var unsetGoKeys: [String] = []
+        var goEnvStore: [String: String] = [:]
+        let goEnvFile = fs.expandTilde("~/Library/Application Support/go/env")
         var gitCalls: [[String]] = []
         var registered: [String] = []
         let runner = MockCommandRunner { exe, args in
@@ -525,8 +535,18 @@ final class V04OptionalLayersTests: XCTestCase {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "")
             }
             if exe == "/opt/homebrew/bin/go" {
-                if args == ["env", "GOENV"] { return CommandResult(exitCode: 0, stdout: fs.expandTilde("~/Library/Application Support/go/env") + "\n", stderr: "") }
-                if args.count == 3, args[1] == "-u" { unsetGoKeys.append(args[2]) }
+                if args == ["env", "GOENV"] { return CommandResult(exitCode: 0, stdout: goEnvFile + "\n", stderr: "") }
+                if args.count == 3, args[1] == "-w", let eq = args[2].firstIndex(of: "=") {
+                    goEnvStore[String(args[2][..<eq])] = String(args[2][args[2].index(after: eq)...])
+                    let body = goEnvStore.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: "\n") + "\n"
+                    try? fs.writeString(body, toPath: goEnvFile)
+                }
+                if args.count == 3, args[1] == "-u" {
+                    unsetGoKeys.append(args[2])
+                    goEnvStore.removeValue(forKey: args[2])
+                    let body = goEnvStore.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: "\n") + "\n"
+                    try? fs.writeString(body, toPath: goEnvFile)
+                }
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if exe == "/opt/homebrew/bin/git" {

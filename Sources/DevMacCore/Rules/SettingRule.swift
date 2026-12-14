@@ -510,69 +510,129 @@ public enum RuleHelpers {
 
         let intendedData = Data(content.utf8)
 
-        // Perform the actual write BEFORE mutating `records`!
-        try context.fs.writeString(content, toPath: path, posixPermissions: posixPermissions)
+        // Resolve external volume identity if target lives under /Volumes/<Name>/... so revert defers when unmounted
+        // and verifies UUID on reconnection!
+        let externalVolumeInfo: (volume: String, uuid: String?)? = {
+            let effective = (wasSymlink && !existedBefore) ? resolvedTargetPath : path
+            guard let vol = Self.externalVolumeRoot(from: effective) else { return nil }
+            let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: context.runner, fs: context.fs)?.volumeUUID
+            return (vol, uuid)
+        }()
 
-        let postData = (try? context.fs.readData(atPath: path)) ?? intendedData
-        let postSHA = sha256Hex(of: postData)
-
+        // Pre-commit a pending restore record BEFORE touching the target file so a receipt-store write failure
+        // never leaves an unrecorded filesystem mutation!
+        let targetIdx: Int
         if let idx = existingRecordIdx {
-            records[idx].payload["postApplySHA256"] = postSHA
-            if detectedNonManagedChange {
-                records[idx].payload["nonManagedContentChanged"] = "true"
-            }
-            for (k, v) in extraPayload {
-                records[idx].payload[k] = v
-            }
-            if let managedSection {
-                var sections = (records[idx].payload["managedSection"] ?? "")
-                    .split(separator: ",")
-                    .map(String.init)
-                if !sections.contains(managedSection) {
-                    sections.append(managedSection)
-                    records[idx].payload["managedSection"] = sections.joined(separator: ",")
-                }
-                if let body = ManagedBlock.extract(section: managedSection, from: content) {
-                    var hashes = parseSectionHashes(records[idx].payload["managedSectionHashes"])
-                    hashes[managedSection] = sha256Hex(of: Data(body.utf8))
-                    records[idx].payload["managedSectionHashes"] = encodeSectionHashes(hashes)
-                }
+            targetIdx = idx
+            if let ext = externalVolumeInfo {
+                records[idx].payload["volume"] = ext.volume
+                if let u = ext.uuid, !u.isEmpty { records[idx].payload["volumeUUID"] = u }
             }
         } else {
-            var payload: [String: String] = [
+            var pendingPayload: [String: String] = [
                 "path": path,
                 "existed": existedBefore ? "true" : "false",
-                "postApplySHA256": postSHA,
+                "nonManagedContentChanged": detectedNonManagedChange ? "true" : "false",
             ]
             if wasSymlink && !existedBefore {
-                payload["wasDanglingSymlink"] = "true"
-                payload["resolvedTargetPath"] = resolvedTargetPath
+                pendingPayload["wasDanglingSymlink"] = "true"
+                pendingPayload["resolvedTargetPath"] = resolvedTargetPath
             }
             if let mode = priorPerms ?? posixPermissions {
-                payload["posixPermissions"] = String(format: "%04o", mode)
+                pendingPayload["posixPermissions"] = String(format: "%04o", mode)
             }
-            if detectedNonManagedChange {
-                payload["nonManagedContentChanged"] = "true"
-            }
-            if let stagedBackupPath { payload["backupPath"] = stagedBackupPath }
-            if let stagedBackupSHA { payload["backupSHA256"] = stagedBackupSHA }
-            if let managedSection {
-                payload["managedSection"] = managedSection
-                if let body = ManagedBlock.extract(section: managedSection, from: content) {
-                    payload["managedSectionHashes"] = encodeSectionHashes([managedSection: sha256Hex(of: Data(body.utf8))])
-                }
+            if let stagedBackupPath { pendingPayload["backupPath"] = stagedBackupPath }
+            if let stagedBackupSHA { pendingPayload["backupSHA256"] = stagedBackupSHA }
+            if let ext = externalVolumeInfo {
+                pendingPayload["volume"] = ext.volume
+                if let u = ext.uuid, !u.isEmpty { pendingPayload["volumeUUID"] = u }
             }
             for (k, v) in extraPayload {
-                payload[k] = v
+                pendingPayload[k] = v
             }
+            targetIdx = records.count
             records.append(RevertRecord(
                 ruleID: ruleID,
                 kind: .restoreFile,
                 summary: summary,
-                payload: payload
+                payload: pendingPayload
             ))
+            do {
+                try context.persistRecords(records)
+            } catch {
+                records.remove(at: targetIdx)
+                throw error
+            }
+        }
+
+        // Perform the actual target file write now that backup + pending receipt are durable!
+        do {
+            try context.fs.writeString(content, toPath: path, posixPermissions: posixPermissions)
+        } catch {
+            if existingRecordIdx == nil {
+                records.remove(at: targetIdx)
+                try? context.persistRecords(records)
+            }
+            throw error
+        }
+
+        let postData = (try? context.fs.readData(atPath: path)) ?? intendedData
+        let postSHA = sha256Hex(of: postData)
+
+        records[targetIdx].payload["postApplySHA256"] = postSHA
+        if detectedNonManagedChange {
+            records[targetIdx].payload["nonManagedContentChanged"] = "true"
+        } else if records[targetIdx].payload["nonManagedContentChanged"] == nil {
+            records[targetIdx].payload["nonManagedContentChanged"] = "false"
+        }
+        for (k, v) in extraPayload {
+            records[targetIdx].payload[k] = v
+        }
+        if let managedSection {
+            var sections = (records[targetIdx].payload["managedSection"] ?? "")
+                .split(separator: ",")
+                .map(String.init)
+            if !sections.contains(managedSection) {
+                sections.append(managedSection)
+                records[targetIdx].payload["managedSection"] = sections.joined(separator: ",")
+            }
+            if let body = ManagedBlock.extract(section: managedSection, from: content) {
+                var hashes = parseSectionHashes(records[targetIdx].payload["managedSectionHashes"])
+                hashes[managedSection] = sha256Hex(of: Data(body.utf8))
+                records[targetIdx].payload["managedSectionHashes"] = encodeSectionHashes(hashes)
+            }
         }
         try context.persistRecords(records)
+    }
+
+    /// Extracts `/Volumes/<Name>` when `path` resides on an external mount point.
+    public static func externalVolumeRoot(from path: String) -> String? {
+        guard path.hasPrefix("/Volumes/") else { return nil }
+        let comps = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard comps.count >= 2, comps[0] == "Volumes" else { return nil }
+        return "/Volumes/\(comps[1])"
+    }
+
+    /// Builds a `.removeDirectoryIfEmpty` record that automatically attaches external volume UUID when path lives on `/Volumes/...`.
+    public static func makeDirectoryRevertRecord(
+        ruleID: String,
+        path: String,
+        summary: String,
+        context: SettingContext
+    ) -> RevertRecord {
+        var payload: [String: String] = ["path": path]
+        if let vol = externalVolumeRoot(from: path) {
+            payload["volume"] = vol
+            if let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: context.runner, fs: context.fs)?.volumeUUID, !uuid.isEmpty {
+                payload["volumeUUID"] = uuid
+            }
+        }
+        return RevertRecord(
+            ruleID: ruleID,
+            kind: .removeDirectoryIfEmpty,
+            summary: summary,
+            payload: payload
+        )
     }
 
     /// Converts simple POSIX `export KEY="VALUE"` lines into fish `set -gx KEY "VALUE"` when shell == .fish.
@@ -786,7 +846,9 @@ public enum RuleHelpers {
                 var idx = 1
                 var hasExportFlag = false
                 while idx < tokens.count && tokens[idx].hasPrefix("-") {
-                    if tokens[idx].contains("x") { hasExportFlag = true }
+                    if tokens[idx] == "--export" || (tokens[idx].hasPrefix("-") && !tokens[idx].hasPrefix("--") && tokens[idx].contains("x")) {
+                        hasExportFlag = true
+                    }
                     idx += 1
                 }
                 if hasExportFlag, idx + 1 < tokens.count, tokens[idx] == varName {
@@ -796,11 +858,9 @@ public enum RuleHelpers {
                 continue
             }
 
-            // POSIX: optional `export ` followed by `VAR=VAL`
-            var candidate = line
-            if candidate.hasPrefix("export ") {
-                candidate = String(candidate.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
-            }
+            // POSIX: require exported assignment (`export VAR=VAL`), never bare unexported `VAR=VAL`!
+            guard line.hasPrefix("export ") else { continue }
+            let candidate = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
             if let eq = candidate.firstIndex(of: "=") {
                 let lhs = String(candidate[..<eq]).trimmingCharacters(in: .whitespaces)
                 if lhs == varName {
@@ -833,19 +893,26 @@ public enum RuleHelpers {
                 return true
             }
         }
-        let zshConfD = context.fs.expandTilde("~/.config/zsh/conf.d")
-        for file in context.fs.listDirectory(atPath: zshConfD) where file.hasSuffix(".zsh") {
-            if let text = try? context.fs.readString(atPath: "\(zshConfD)/\(file)"),
-               shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: text) {
-                return true
+        // Inspect only the active login shell's modular conf.d directory (never treat another shell's config as active).
+        switch context.detectedShell {
+        case .zsh:
+            let zshConfD = context.fs.expandTilde("~/.config/zsh/conf.d")
+            for file in context.fs.listDirectory(atPath: zshConfD) where file.hasSuffix(".zsh") {
+                if let text = try? context.fs.readString(atPath: "\(zshConfD)/\(file)"),
+                   shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: text) {
+                    return true
+                }
             }
-        }
-        let fishConfD = context.fs.expandTilde("~/.config/fish/conf.d")
-        for file in context.fs.listDirectory(atPath: fishConfD) where file.hasSuffix(".fish") {
-            if let text = try? context.fs.readString(atPath: "\(fishConfD)/\(file)"),
-               shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: text) {
-                return true
+        case .fish:
+            let fishConfD = context.fs.expandTilde("~/.config/fish/conf.d")
+            for file in context.fs.listDirectory(atPath: fishConfD) where file.hasSuffix(".fish") {
+                if let text = try? context.fs.readString(atPath: "\(fishConfD)/\(file)"),
+                   shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: text) {
+                    return true
+                }
             }
+        case .bash:
+            break
         }
         return false
     }
@@ -999,6 +1066,7 @@ public enum RuleHelpers {
                 "key": key,
                 "type": type,
                 "prior": priorString,
+                "appliedValue": serializedValue,
             ]
             if let priorType { payload["priorType"] = priorType }
             if useSudo { payload["sudo"] = "true" }

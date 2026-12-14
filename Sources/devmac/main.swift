@@ -284,7 +284,12 @@ func runMain() -> Int32 {
         let action = parsedInvocation.positionalArgs.first?.lowercased() ?? "status"
         switch action {
         case "status":
-            let st = RustExternalManager.status(fs: fs, runner: runner)
+            let st = RustExternalManager.status(
+                fs: fs,
+                runner: runner,
+                manifestPath: parsedInvocation.configPath,
+                useSavedManifest: parsedInvocation.useSavedManifest
+            )
             if parsedInvocation.jsonOutput {
                 TerminalUI.printJSON(st)
             } else {
@@ -293,7 +298,13 @@ func runMain() -> Int32 {
             return st.stateWarning == nil ? 0 : 1
         case "pause":
             do {
-                let res = try RustExternalManager.pauseExternalBuildDir(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
+                let res = try RustExternalManager.pauseExternalBuildDir(
+                    fs: fs,
+                    runner: runner,
+                    dryRun: parsedInvocation.dryRun,
+                    manifestPath: parsedInvocation.configPath,
+                    useSavedManifest: parsedInvocation.useSavedManifest
+                )
                 if parsedInvocation.jsonOutput {
                     TerminalUI.printJSON(res)
                 } else {
@@ -339,6 +350,7 @@ func runMain() -> Int32 {
             role: inv.role,
             preset: inv.preset,
             externalVolumePath: inv.externalVolumePath,
+            expectedExternalVolumeUUID: inv.expectedExternalVolumeUUID,
             gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
             rustOptions: inv.rustOptions,
             openGuidedPanes: false,
@@ -454,6 +466,7 @@ func runMain() -> Int32 {
             }
             var summaries: [RevertSummary] = []
             var anyIncomplete = false
+            var stackedDryRunTargets = Set<String>()
             for stored in active {
                 let summary = DevMacEngine.revert(
                     receipt: stored.receipt,
@@ -461,9 +474,13 @@ func runMain() -> Int32 {
                     fs: fs,
                     runner: runner,
                     allowSudo: parsedInvocation.allowSudo,
-                    dryRun: parsedInvocation.dryRun
+                    dryRun: parsedInvocation.dryRun,
+                    stackedPriorTargets: parsedInvocation.dryRun ? stackedDryRunTargets : []
                 )
                 summaries.append(summary)
+                if parsedInvocation.dryRun {
+                    stackedDryRunTargets.formUnion(DevMacEngine.dryRunTargetKeys(for: summary, receipt: stored.receipt))
+                }
                 if !summary.isComplete {
                     anyIncomplete = true
                     if !parsedInvocation.dryRun {
