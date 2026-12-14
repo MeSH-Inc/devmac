@@ -47,17 +47,37 @@ public struct JVMCacheOffloadRule: SettingRule {
         return (body, activeRoot)
     }
 
+    private func probeMobileTMCaches(context: SettingContext) -> (included: [String], unknown: [(path: String, reason: String)]) {
+        var included: [String] = []
+        var unknown: [(String, String)] = []
+        for path in existingMobileTMCaches(fs: context.fs) {
+            switch RuleHelpers.probeTimeMachineExclusion(path, runner: context.runner) {
+            case .excluded: break
+            case .included: included.append(path)
+            case .unknown(let err): unknown.append((path, err))
+            }
+        }
+        return (included, unknown)
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         let (expectedBody, activeRoot) = renderBody(context: context)
         let envOK = RuleHelpers.shellEnvSectionMatches(section: "jvm-mobile", expectedBody: expectedBody, preFormatted: true, context: context)
-        let missingTM = existingMobileTMCaches(fs: context.fs).filter {
-            !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]")
-        }
-        if envOK && missingTM.isEmpty {
+        let (missingTM, unknownTM) = probeMobileTMCaches(context: context)
+        if envOK && missingTM.isEmpty && unknownTM.isEmpty {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
                 detail: "Mount-aware Flutter/CocoaPods/AVD caches configured at \(activeRoot) (Gradle home kept coherent at ~/.gradle) and local AVD/Gradle cache dirs excluded from Time Machine."
+            )
+        }
+        if envOK && missingTM.isEmpty && !unknownTM.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "JVM/mobile cache env configured, but Time Machine status unknown for \(unknownTM.count) dir(s).",
+                remediation: "Inspect `tmutil isexcluded` on the affected directories.",
+                suggestedItems: unknownTM.map(\.path)
             )
         }
         return AuditReportItem(
@@ -79,9 +99,7 @@ public struct JVMCacheOffloadRule: SettingRule {
             }
         }
         let (body, activeRoot) = renderBody(context: context)
-        let missingTM = existingMobileTMCaches(fs: context.fs).filter {
-            !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]")
-        }
+        let (missingTM, unknownTM) = probeMobileTMCaches(context: context)
         var cmds = ["Write mount-aware Pub/CocoaPods/AVD env block to \(context.shellEnvFile) (\(activeRoot))"]
         for p in missingTM { cmds.append("tmutil addexclusion \"\(p)\"") }
 
@@ -97,7 +115,16 @@ public struct JVMCacheOffloadRule: SettingRule {
         do {
             for item in Self.exports {
                 if let sub = item.subpath {
-                    try context.fs.createDirectory(atPath: "\(activeRoot)/\(sub)")
+                    let dir = "\(activeRoot)/\(sub)"
+                    if !context.fs.isDirectory(atPath: dir) {
+                        try context.fs.createDirectory(atPath: dir)
+                        records.append(RevertRecord(
+                            ruleID: metadata.id,
+                            kind: .removeDirectoryIfEmpty,
+                            summary: "Remove \(dir) if empty",
+                            payload: ["path": dir]
+                        ))
+                    }
                 }
             }
             if !RuleHelpers.shellEnvSectionMatches(section: "jvm-mobile", expectedBody: body, preFormatted: true, context: context) {
@@ -112,7 +139,7 @@ public struct JVMCacheOffloadRule: SettingRule {
                 )
             }
             var excluded: [String] = []
-            var tmFailures: [String] = []
+            var tmFailures: [String] = unknownTM.map { "\($0.path): prior TM state unknown (\($0.reason))" }
             for p in missingTM {
                 let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", p])
                 if res.succeeded {
@@ -215,6 +242,11 @@ public struct JVMGradleTuningRule: SettingRule {
         case .unreadable(let err):
             return AuditReportItem(metadata: metadata, status: .error, detail: err)
         }
+        do {
+            try ManagedBlock.validate(section: "gradle", in: existing)
+        } catch {
+            return AuditReportItem(metadata: metadata, status: .error, detail: "\(path): \(error.localizedDescription)")
+        }
         let (expectedBody, heap, workers) = renderBlockBody(context: context)
         let conflicts = Self.externalConflictingGradleKeys(in: existing)
         if !conflicts.isEmpty {
@@ -296,7 +328,7 @@ public struct JVMGradleTuningRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would write hardware-sized Gradle properties to \(path).", commands: [cmd])
         }
         do {
-            let updated = ManagedBlock.upsert(section: "gradle", body: blockBody, in: existing)
+            let updated = try ManagedBlock.safeUpsert(section: "gradle", body: blockBody, in: existing)
             try RuleHelpers.writeManagedFile(
                 ruleID: metadata.id,
                 path: path,

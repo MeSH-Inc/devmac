@@ -9,6 +9,8 @@ public protocol FileSystemProviding: Sendable {
     func fileExists(atPath path: String) -> Bool
     func isDirectory(atPath path: String) -> Bool
     func isSymlink(atPath path: String) -> Bool
+    func symlinkDestination(atPath path: String) -> String?
+    func posixPermissions(atPath path: String) -> Int?
     func isWritable(atPath path: String) -> Bool
     func readString(atPath path: String) throws -> String
     func readData(atPath path: String) throws -> Data
@@ -29,6 +31,8 @@ public extension FileSystemProviding {
     func environmentVariable(_ name: String) -> String? { nil }
 
     func isSymlink(atPath path: String) -> Bool { false }
+    func symlinkDestination(atPath path: String) -> String? { nil }
+    func posixPermissions(atPath path: String) -> Int? { nil }
 
     func expandTilde(_ path: String) -> String {
         if path == "~" { return homeDirectory }
@@ -80,6 +84,18 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
     }
 
+    public func symlinkDestination(atPath path: String) -> String? {
+        try? FileManager.default.destinationOfSymbolicLink(atPath: path)
+    }
+
+    public func posixPermissions(atPath path: String) -> Int? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let perms = attrs[.posixPermissions] as? NSNumber else {
+            return nil
+        }
+        return perms.intValue & 0o777
+    }
+
     public func isWritable(atPath path: String) -> Bool {
         FileManager.default.isWritableFile(atPath: path)
     }
@@ -92,13 +108,21 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
         try Data(contentsOf: URL(fileURLWithPath: path))
     }
 
-    /// Resolves symlinks before writing so atomic writes update symlinked dotfiles (Stow/Chezmoi/Nix)
-    /// in place instead of replacing the symlink with a disconnected regular file.
+    /// Resolves symlinks (including dangling symlink chains!) before writing so atomic writes update
+    /// symlinked dotfiles (Stow/Chezmoi/Nix) in place instead of replacing the symlink with a regular file.
     private func resolveWriteTarget(_ path: String) -> URL {
-        if isSymlink(atPath: path) {
-            return URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        var current = URL(fileURLWithPath: path)
+        for _ in 0..<16 {
+            guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path) else {
+                break
+            }
+            if dest.hasPrefix("/") {
+                current = URL(fileURLWithPath: dest).standardizedFileURL
+            } else {
+                current = current.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
+            }
         }
-        return URL(fileURLWithPath: path)
+        return current
     }
 
     public func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {

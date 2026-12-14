@@ -99,10 +99,12 @@ public struct NetSocketTuningRule: SettingRule {
                 "restoreSysctl": "kern.ipc.somaxconn=\(priorSomax)\nnet.inet.ip.portrange.first=\(priorPort)",
             ]
             if existed {
+                try RuleHelpers.ensureBackupDirectory(context: context)
                 let backupPath = "\(context.backupDirectory)/Library__LaunchDaemons__\(Self.launchDaemonLabel).plist.bak"
                 let data = try context.fs.readData(atPath: Self.launchDaemonPath)
                 try context.fs.writeData(data, toPath: backupPath)
                 revertPayload["backupPath"] = backupPath
+                revertPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
             }
 
             let plistXML = try Self.plistContent()
@@ -113,6 +115,7 @@ public struct NetSocketTuningRule: SettingRule {
             guard install.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
             }
+            revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
             // Append revert record immediately after install succeeds so bootstrap/sysctl failure still has a valid receipt!
             records.append(RevertRecord(
                 ruleID: metadata.id,
@@ -120,6 +123,7 @@ public struct NetSocketTuningRule: SettingRule {
                 summary: existed ? "Restore prior \(Self.launchDaemonPath) and socket sysctls" : "Unload \(Self.launchDaemonPath) and restore socket sysctls",
                 payload: revertPayload
             ))
+            try? context.persistRecords(records)
 
             _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
@@ -162,20 +166,44 @@ public struct NetSSHMuxRule: SettingRule {
 
     public init() {}
 
-    public static func dropInContent() -> String {
-        """
-        # Managed by devmac — SSH multiplexing & macOS Keychain fallback defaults
-        # Included after a trailing `Host *` boundary in ~/.ssh/config so explicit per-Host blocks above always win.
-        Host *
-          ControlMaster auto
-          ControlPath ~/.ssh/cm-%C
-          ControlPersist 10m
-          ServerAliveInterval 30
-          ServerAliveCountMax 3
-          AddKeysToAgent yes
-          IgnoreUnknown UseKeychain
-          UseKeychain yes
-        """
+    public static func dropInContent(includeMacOSKeychain: Bool = true) -> String {
+        var lines = [
+            "# Managed by devmac — SSH multiplexing & macOS Keychain fallback defaults",
+            "# Included after a trailing `Host *` boundary in ~/.ssh/config so explicit per-Host blocks above always win.",
+            "Host *",
+            "  ControlMaster auto",
+            "  ControlPath ~/.ssh/cm-%C",
+            "  ControlPersist 10m",
+            "  ServerAliveInterval 30",
+            "  ServerAliveCountMax 3",
+            "  AddKeysToAgent yes",
+        ]
+        if includeMacOSKeychain {
+            lines.append("  IgnoreUnknown UseKeychain")
+            lines.append("  UseKeychain yes")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Detects an earlier user `IgnoreUnknown` directive outside the devmac block that does not allow `UseKeychain`.
+    /// Because OpenSSH uses first-match-wins for `IgnoreUnknown`, emitting `UseKeychain yes` underneath such a
+    /// directive would break non-Apple OpenSSH (Homebrew/Nix) with `Bad configuration option: usekeychain`.
+    public static func hasConflictingIgnoreUnknown(in sshConfig: String) -> Bool {
+        let stripped = ManagedBlock.remove(section: "ssh-mux", from: sshConfig)
+        for raw in stripped.components(separatedBy: .newlines) {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "=" }).map(String.init)
+            guard tokens.count >= 2, tokens[0].lowercased() == "ignoreunknown" else { continue }
+            let patterns = tokens.dropFirst().joined(separator: ",").split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            let allowsUseKeychain = patterns.contains("usekeychain") || patterns.contains("*")
+            if !allowsUseKeychain {
+                return true
+            }
+        }
+        return false
     }
 
     /// Trailing `Host *` resets any preceding `Host`/`Match` scope in `~/.ssh/config` before `Include`!
@@ -185,6 +213,7 @@ public struct NetSSHMuxRule: SettingRule {
     """
 
     public func audit(context: SettingContext) -> AuditReportItem {
+        let sshDir = context.fs.expandTilde("~/.ssh")
         let dropIn = context.fs.expandTilde(Self.dropInRelPath)
         let sshConfig = context.fs.expandTilde("~/.ssh/config")
         let sshConfigContent: String
@@ -194,21 +223,48 @@ public struct NetSSHMuxRule: SettingRule {
         case .unreadable(let err):
             return AuditReportItem(metadata: metadata, status: .error, detail: err)
         }
-        let expectedDropIn = Self.dropInContent() + "\n"
+        do {
+            try ManagedBlock.validate(section: "ssh-mux", in: sshConfigContent)
+        } catch {
+            return AuditReportItem(metadata: metadata, status: .error, detail: "\(sshConfig): \(error.localizedDescription)")
+        }
+
+        let includeKeychain = !Self.hasConflictingIgnoreUnknown(in: sshConfigContent)
+        let expectedDropIn = Self.dropInContent(includeMacOSKeychain: includeKeychain) + "\n"
         let hasDropIn = (try? context.fs.readString(atPath: dropIn)) == expectedDropIn
         let sshSection = ManagedBlock.extract(section: "ssh-mux", from: sshConfigContent)
-        let hasProperInclude = sshSection == Self.includeBlockBody
-        if hasDropIn && hasProperInclude {
+        let atBottom = ManagedBlock.isAtBottom(section: "ssh-mux", in: sshConfigContent)
+        let hasProperInclude = (sshSection == Self.includeBlockBody) && atBottom
+
+        var permIssues: [String] = []
+        if let dirPerm = context.fs.posixPermissions(atPath: sshDir), (dirPerm & 0o022) != 0 {
+            permIssues.append("\(sshDir) is group/world-writable (\(String(format: "%04o", dirPerm)); OpenSSH requires non-group/world-writable mode such as 0700)")
+        }
+        if let cfgPerm = context.fs.posixPermissions(atPath: sshConfig), (cfgPerm & 0o022) != 0 {
+            permIssues.append("\(sshConfig) is group/world-writable (\(String(format: "%04o", cfgPerm)); OpenSSH rejects group/world-writable config — use 0600)")
+        }
+
+        if hasDropIn && hasProperInclude && permIssues.isEmpty {
+            let kcNote = includeKeychain ? "" : " (omitted UseKeychain to respect existing IgnoreUnknown)"
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
-                detail: "SSH multiplexing active via \(dropIn) included after trailing `Host *` boundary in \(sshConfig)."
+                detail: "SSH multiplexing active via \(dropIn) included at bottom of \(sshConfig)\(kcNote)."
             )
         }
+        if hasDropIn && hasProperInclude && !permIssues.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: permIssues.joined(separator: "; "),
+                remediation: "Run `chmod 0700 ~/.ssh && chmod 0600 ~/.ssh/config`."
+            )
+        }
+        let posNote = (sshSection == Self.includeBlockBody && !atBottom) ? " (block not at bottom — trailing Host entries override precedence)" : ""
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "SSH multiplexing drop-in not configured or out of date (drop-in=\(hasDropIn ? "ok" : "needs-update"), bottom Host * + Include=\(hasProperInclude ? "ok" : "needs-update")).",
+            detail: "SSH multiplexing drop-in not configured or out of date (drop-in=\(hasDropIn ? "ok" : "needs-update"), bottom Host * + Include=\(hasProperInclude ? "ok" : "needs-update"))\(posNote).",
             remediation: "Run `devmac apply --net-dev`."
         )
     }
@@ -221,36 +277,46 @@ public struct NetSSHMuxRule: SettingRule {
         if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
         let sshDir = context.fs.expandTilde("~/.ssh")
         let dropIn = context.fs.expandTilde(Self.dropInRelPath)
         let sshConfig = "\(sshDir)/config"
+        let existingConfig: String
+        switch RuleHelpers.inspectExistingUTF8(atPath: sshConfig, fs: context.fs) {
+        case .absent: existingConfig = ""
+        case .content(let text): existingConfig = text
+        case .unreadable(let err):
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: err)
+        }
+        let includeKeychain = !Self.hasConflictingIgnoreUnknown(in: existingConfig)
         let cmds = [
-            "Write \(dropIn) (mode 0600, ControlMaster auto, ControlPath ~/.ssh/cm-%C, IgnoreUnknown UseKeychain)",
-            "Append managed `Host *` + `Include \(Self.dropInRelPath)` block at bottom of \(sshConfig) (mode 0600)",
+            "Write \(dropIn) (mode 0600, ControlMaster auto, ControlPath ~/.ssh/cm-%C\(includeKeychain ? ", IgnoreUnknown UseKeychain" : ""))",
+            "Ensure managed `Host *` + `Include \(Self.dropInRelPath)` block sits at bottom of \(sshConfig) (mode 0600)",
         ]
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would configure SSH multiplexing in \(dropIn) and append trailing `Host *` + `Include` in \(sshConfig).",
+                detail: "Would configure SSH multiplexing in \(dropIn) and place trailing `Host *` + `Include` at bottom of \(sshConfig).",
                 commands: cmds
             )
         }
         do {
-            let existingConfig: String
-            switch RuleHelpers.inspectExistingUTF8(atPath: sshConfig, fs: context.fs) {
-            case .absent: existingConfig = ""
-            case .content(let text): existingConfig = text
-            case .unreadable(let err):
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: err)
-            }
+            let updatedConfig = try ManagedBlock.safeUpsert(
+                section: "ssh-mux",
+                body: Self.includeBlockBody,
+                in: existingConfig,
+                moveToBottom: true
+            )
             if !context.fs.isDirectory(atPath: sshDir) {
                 try context.fs.createDirectory(atPath: sshDir, posixPermissions: 0o700)
                 records.append(RevertRecord(ruleID: metadata.id, kind: .removeDirectoryIfEmpty, summary: "Remove \(sshDir) if empty", payload: ["path": sshDir]))
             }
 
-            let expectedDropIn = Self.dropInContent() + "\n"
+            let expectedDropIn = Self.dropInContent(includeMacOSKeychain: includeKeychain) + "\n"
             if (try? context.fs.readString(atPath: dropIn)) != expectedDropIn {
                 try RuleHelpers.writeManagedFile(
                     ruleID: metadata.id,
@@ -263,8 +329,7 @@ public struct NetSSHMuxRule: SettingRule {
                 )
             }
 
-            let updatedConfig = ManagedBlock.upsert(section: "ssh-mux", body: Self.includeBlockBody, in: existingConfig)
-            if updatedConfig != existingConfig {
+            if updatedConfig != existingConfig || !context.fs.fileExists(atPath: sshConfig) {
                 try RuleHelpers.writeManagedFile(
                     ruleID: metadata.id,
                     path: sshConfig,
@@ -277,11 +342,12 @@ public struct NetSSHMuxRule: SettingRule {
                 )
             }
 
+            let kcNote = includeKeychain ? "" : " (omitted UseKeychain to avoid conflicting with existing IgnoreUnknown)"
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Configured SSH multiplexing in \(dropIn) and appended trailing `Host *` + `Include` in \(sshConfig).",
+                detail: "Configured SSH multiplexing in \(dropIn) and placed trailing `Host *` + `Include` at bottom of \(sshConfig)\(kcNote).",
                 commands: cmds
             )
         } catch {

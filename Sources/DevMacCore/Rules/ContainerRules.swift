@@ -23,14 +23,36 @@ public struct ContainerVMTMExclusionsRule: SettingRule {
         return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
     }
 
-    public func audit(context: SettingContext) -> AuditReportItem {
+    private func probeDirs(context: SettingContext) -> (dirs: [String], included: [String], unknown: [(path: String, reason: String)]) {
         let dirs = Self.detectContainerVMDirs(fs: context.fs)
+        var included: [String] = []
+        var unknown: [(String, String)] = []
+        for d in dirs {
+            switch RuleHelpers.probeTimeMachineExclusion(d, runner: context.runner) {
+            case .excluded: break
+            case .included: included.append(d)
+            case .unknown(let err): unknown.append((d, err))
+            }
+        }
+        return (dirs, included, unknown)
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let (dirs, missing, unknown) = probeDirs(context: context)
         if dirs.isEmpty {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "No Docker, OrbStack, Podman, or Colima VM disk directories detected.")
         }
-        let missing = dirs.filter { !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]") }
-        if missing.isEmpty {
+        if missing.isEmpty && unknown.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "All \(dirs.count) detected container VM disk directory(s) excluded from Time Machine.")
+        }
+        if missing.isEmpty && !unknown.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Could not verify Time Machine status for \(unknown.count) container VM directory(s).",
+                remediation: "Inspect `tmutil isexcluded` on the affected directories.",
+                suggestedItems: unknown.map(\.path)
+            )
         }
         return AuditReportItem(
             metadata: metadata,
@@ -42,13 +64,20 @@ public struct ContainerVMTMExclusionsRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let dirs = Self.detectContainerVMDirs(fs: context.fs)
+        let (dirs, missing, unknown) = probeDirs(context: context)
         if dirs.isEmpty {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "No container VM directories detected.")
         }
-        let missing = dirs.filter { !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]") }
-        if missing.isEmpty {
+        if missing.isEmpty && unknown.isEmpty {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All detected container VM directories already excluded from Time Machine.")
+        }
+        if missing.isEmpty && !unknown.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not verify prior Time Machine state for \(unknown.count) container VM directory(s); refusing to mutate without exact rollback state."
+            )
         }
         let cmds = missing.map { "tmutil addexclusion \"\($0)\"" }
         if dryRun {
@@ -62,7 +91,7 @@ public struct ContainerVMTMExclusionsRule: SettingRule {
             )
         }
         var excluded: [String] = []
-        var errors: [String] = []
+        var errors: [String] = unknown.map { "\($0.path): prior TM state unknown (\($0.reason))" }
         for path in missing {
             let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", path])
             if res.succeeded {

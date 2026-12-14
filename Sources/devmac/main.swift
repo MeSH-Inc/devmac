@@ -45,6 +45,8 @@ func runMain() -> Int32 {
 
     switch parsedInvocation.subcommand {
     case .wizard:
+        let wizardSaveManifest = parsedInvocation.saveManifest
+            && (parsedInvocation.useSavedManifest || parsedInvocation.saveManifestExplicitlySet)
         return InteractiveWizard.run(
             fs: fs,
             runner: runner,
@@ -52,7 +54,7 @@ func runMain() -> Int32 {
             noShellRC: parsedInvocation.noShellRC,
             dryRunOnly: parsedInvocation.dryRun,
             allowSudoDefault: parsedInvocation.allowSudo,
-            saveManifest: parsedInvocation.saveManifest
+            saveManifest: wizardSaveManifest
         )
 
     case .status:
@@ -144,13 +146,18 @@ func runMain() -> Int32 {
         let action = parsedInvocation.positionalArgs.first?.lowercased() ?? "status"
         switch action {
         case "status":
-            let st = ExternalOffloadManager.status(fs: fs, runner: runner)
+            let st = ExternalOffloadManager.status(
+                fs: fs,
+                runner: runner,
+                configuredExternalVolume: parsedInvocation.externalVolumePath,
+                useSavedManifest: parsedInvocation.useSavedManifest && parsedInvocation.configPath == nil
+            )
             if parsedInvocation.jsonOutput {
                 TerminalUI.printJSON(st)
             } else {
                 TerminalUI.printExternalStatus(st)
             }
-            return 0
+            return st.stateWarning == nil ? 0 : 1
         case "pause":
             do {
                 let res = try ExternalOffloadManager.pause(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
@@ -444,11 +451,12 @@ func runMain() -> Int32 {
                     dryRun: parsedInvocation.dryRun
                 )
                 summaries.append(summary)
-                let skipped = summary.outcomes.contains(where: { $0.status == .skipped })
-                if summary.hasFailuresOrConflicts || skipped {
+                if !summary.isComplete {
                     anyIncomplete = true
-                    // Stop immediately: never revert older receipts out of order beneath an incomplete newer receipt!
-                    break
+                    if !parsedInvocation.dryRun {
+                        // Stop immediately in live mode: never revert older receipts out of order beneath an incomplete newer receipt!
+                        break
+                    }
                 }
             }
             if parsedInvocation.jsonOutput {
@@ -458,7 +466,7 @@ func runMain() -> Int32 {
                     TerminalUI.printRevert(s)
                     print("")
                 }
-                if anyIncomplete && summaries.count < active.count {
+                if anyIncomplete && !parsedInvocation.dryRun && summaries.count < active.count {
                     fputs("Stopped revert --all after incomplete receipt '\(summaries.last?.receiptID ?? "")' to preserve rollback ordering.\n", stderr)
                 }
             }
@@ -494,7 +502,7 @@ func runMain() -> Int32 {
         } else {
             TerminalUI.printRevert(summary)
         }
-        return summary.hasFailuresOrConflicts ? 1 : 0
+        return summary.isComplete ? 0 : 1
 
     case .openPanes:
         let requested = parsedInvocation.positionalArgs.isEmpty ? ["all"] : parsedInvocation.positionalArgs
@@ -515,33 +523,45 @@ func runMain() -> Int32 {
                 return 2
             }
             for item in matches {
-                print("Opening \(item.label): \(item.url)")
-                _ = runner.run("/usr/bin/open", [item.url])
+                if parsedInvocation.dryRun {
+                    print("Dry-run: would open \(item.label): \(item.url)")
+                } else {
+                    print("Opening \(item.label): \(item.url)")
+                    _ = runner.run("/usr/bin/open", [item.url])
+                }
                 if item.key == "spotlight" {
                     let dirs = AppDetector.detectDevAndCacheDirectories(fs: fs)
                     if !dirs.isEmpty {
                         print("  Tip: in the Spotlight Privacy dialog press Cmd+Shift+. (show dotfiles) or Cmd+Shift+G (paste path):")
                         for d in dirs { print("    • \(d)") }
                         if parsedInvocation.copyToClipboard {
-                            let pb = Process()
-                            pb.executableURL = URL(fileURLWithPath: "/usr/bin/pbcopy")
-                            let pipe = Pipe()
-                            pb.standardInput = pipe
-                            try? pb.run()
-                            pipe.fileHandleForWriting.write((dirs.joined(separator: "\n") + "\n").data(using: .utf8) ?? Data())
-                            try? pipe.fileHandleForWriting.close()
-                            pb.waitUntilExit()
-                            print("  Copied \(dirs.count) detected dev/cache path(s) to clipboard via pbcopy.")
+                            if parsedInvocation.dryRun {
+                                print("  Dry-run: would copy \(dirs.count) detected dev/cache path(s) to clipboard via pbcopy.")
+                            } else {
+                                let pb = Process()
+                                pb.executableURL = URL(fileURLWithPath: "/usr/bin/pbcopy")
+                                let pipe = Pipe()
+                                pb.standardInput = pipe
+                                try? pb.run()
+                                pipe.fileHandleForWriting.write((dirs.joined(separator: "\n") + "\n").data(using: .utf8) ?? Data())
+                                try? pipe.fileHandleForWriting.close()
+                                pb.waitUntilExit()
+                                print("  Copied \(dirs.count) detected dev/cache path(s) to clipboard via pbcopy.")
+                            }
                         }
                         if parsedInvocation.revealInFinder {
-                            for d in dirs.prefix(6) {
-                                _ = runner.run("/usr/bin/open", ["-R", d])
+                            if parsedInvocation.dryRun {
+                                print("  Dry-run: would reveal up to \(min(dirs.count, 6)) directory(s) in Finder.")
+                            } else {
+                                for d in dirs.prefix(6) {
+                                    _ = runner.run("/usr/bin/open", ["-R", d])
+                                }
                             }
                         }
                     }
                 }
                 opened += 1
-                if matches.count > 1 {
+                if !parsedInvocation.dryRun && matches.count > 1 {
                     usleep(400_000)
                 }
             }

@@ -13,7 +13,7 @@ All notable changes to `devmac` are documented here.
 - **Transparent composable presets (`--preset <laptop|agent-workstation|ci-mini|ai-studio>`):** Expand cleanly into explicit `profile + role + modules` in `--dry-run`, `list --all`, and `profile.json`.
 - **New operational subcommands:**
   - `devmac status` — one-screen posture, drift, external APFS offload health, boot APFS headroom, and receipt dashboard.
-  - `devmac ext <status|pause|resume>` — atomic travel pause/resume across Cargo, Xcode `DerivedData`, `sccache` LaunchAgent, and `go env`.
+  - `devmac ext <status|pause|resume>` — incremental travel pause/resume across Cargo, Xcode `DerivedData`, `sccache` LaunchAgent, and `go env` with volume UUID verification and checkpointed recovery.
   - `devmac disk-audit` — read-only breakdown of APFS local snapshots, boot free-space headroom (`<15%` warning), and developer storage footprint.
   - `devmac gc [--dry-run|--apply]` — safe cache-only pruner defaulting to `--dry-run`.
 - **Auto-detect-first 4-step `devmac wizard`:** Probes battery/desktop form factor, High Power capability, mounted APFS SSDs, and installed toolchains upfront.

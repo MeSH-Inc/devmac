@@ -31,20 +31,40 @@ public struct XcodeDerivedDataRule: SettingRule {
         return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
     }
 
+    private func probeXcodeTMCaches(context: SettingContext) -> (included: [String], unknown: [(path: String, reason: String)]) {
+        var included: [String] = []
+        var unknown: [(String, String)] = []
+        for path in extraXcodeTMCaches(fs: context.fs) {
+            switch RuleHelpers.probeTimeMachineExclusion(path, runner: context.runner) {
+            case .excluded: break
+            case .included: included.append(path)
+            case .unknown(let err): unknown.append((path, err))
+            }
+        }
+        return (included, unknown)
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         let target = Self.targetDerivedDataPath(context: context)
         let curLoc = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner)
         let curDur = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner)
         let durOn = curDur == "1" || curDur?.lowercased() == "true"
-        let tmMissing = extraXcodeTMCaches(fs: context.fs).filter { path in
-            !context.runner.run("/usr/bin/tmutil", ["isexcluded", path]).stdout.contains("[Excluded]")
-        }
+        let (tmMissing, tmUnknown) = probeXcodeTMCaches(context: context)
 
-        if curLoc == target && durOn && tmMissing.isEmpty {
+        if curLoc == target && durOn && tmMissing.isEmpty && tmUnknown.isEmpty {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
                 detail: "Xcode DerivedData routed to \(target), build duration enabled, and Xcode caches excluded from Time Machine."
+            )
+        }
+        if curLoc == target && durOn && tmMissing.isEmpty && !tmUnknown.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "DerivedData configured, but Time Machine exclusion status unknown for \(tmUnknown.count) Xcode cache dir(s).",
+                remediation: "Inspect `tmutil isexcluded` on the affected Xcode cache directories.",
+                suggestedItems: tmUnknown.map(\.path)
             )
         }
         var gaps: [String] = []
@@ -71,9 +91,7 @@ public struct XcodeDerivedDataRule: SettingRule {
         }
 
         let target = Self.targetDerivedDataPath(context: context)
-        let tmMissing = extraXcodeTMCaches(fs: context.fs).filter { path in
-            !context.runner.run("/usr/bin/tmutil", ["isexcluded", path]).stdout.contains("[Excluded]")
-        }
+        let (tmMissing, tmUnknown) = probeXcodeTMCaches(context: context)
         var cmds = [
             "mkdir -p \"\(target)\"",
             "defaults write com.apple.dt.Xcode IDECustomDerivedDataLocation -string \"\(target)\"",
@@ -130,7 +148,7 @@ public struct XcodeDerivedDataRule: SettingRule {
         }
 
         var excluded: [String] = []
-        var tmErrors: [String] = []
+        var tmErrors: [String] = tmUnknown.map { "\($0.path): prior TM state unknown (\($0.reason))" }
         for path in tmMissing {
             let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", path])
             if res.succeeded {

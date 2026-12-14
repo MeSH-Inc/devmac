@@ -208,6 +208,9 @@ public struct ExternalVolumePrepRule: SettingRule {
                         payload: ["path": dir]
                     ))
                 }
+                if !missingDirs.isEmpty {
+                    try? context.persistRecords(records)
+                }
             } catch {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
             }
@@ -233,6 +236,7 @@ public struct ExternalVolumePrepRule: SettingRule {
                             summary: "Re-enable Spotlight on \(info.mountPoint)",
                             payload: payload
                         ))
+                        try? context.persistRecords(records)
                     } else {
                         failures.append("mdutil failed: \(res.stderr.isEmpty ? res.stdout : res.stderr)")
                     }
@@ -253,6 +257,7 @@ public struct ExternalVolumePrepRule: SettingRule {
                             summary: "Remove Time Machine volume exclusion on \(info.mountPoint)",
                             payload: payload
                         ))
+                        try? context.persistRecords(records)
                     } else {
                         failures.append("tmutil -v failed (requires root + Full Disk Access on macOS): \(res.stderr.isEmpty ? res.stdout : res.stderr)")
                     }
@@ -312,6 +317,27 @@ public struct ExternalOffloadStatus: Codable, Sendable, Equatable {
     public let volumeMounted: Bool
     public let isPaused: Bool
     public let bindings: [ExternalBindingStatus]
+    public let stateWarning: String?
+
+    public init(
+        configuredVolume: String?,
+        volumeMounted: Bool,
+        isPaused: Bool,
+        bindings: [ExternalBindingStatus],
+        stateWarning: String? = nil
+    ) {
+        self.configuredVolume = configuredVolume
+        self.volumeMounted = volumeMounted
+        self.isPaused = isPaused
+        self.bindings = bindings
+        self.stateWarning = stateWarning
+    }
+}
+
+public enum PausedStateLoadResult: Sendable, Equatable {
+    case absent
+    case loaded(ExternalPausedState)
+    case corrupt(String)
 }
 
 public struct ExternalPausedState: Codable, Sendable, Equatable {
@@ -388,6 +414,10 @@ public enum ExternalOffloadManager {
         fs.expandTilde("~/.config/devmac/ext-paused-state.json")
     }
 
+    public static func legacyRustPausedPath(fs: FileSystemProviding) -> String {
+        fs.expandTilde("~/.config/devmac/rust-paused-build-dir.txt")
+    }
+
     private static func volumeRoot(from path: String) -> String? {
         guard path.hasPrefix("/Volumes/") else { return nil }
         let comps = path.split(separator: "/")
@@ -395,10 +425,43 @@ public enum ExternalOffloadManager {
         return "/Volumes/\(comps[1])"
     }
 
-    public static func loadPausedState(fs: FileSystemProviding) -> ExternalPausedState? {
+    /// Strict paused-state loader distinguishing absent vs valid (including legacy v0.3 migration) vs corrupt/unreadable JSON.
+    public static func loadPausedStateResult(fs: FileSystemProviding) -> PausedStateLoadResult {
         let path = pausedStatePath(fs: fs)
-        guard let data = try? fs.readData(atPath: path) else { return nil }
-        return try? JSONDecoder().decode(ExternalPausedState.self, from: data)
+        if fs.fileExists(atPath: path) || fs.isSymlink(atPath: path) {
+            do {
+                let data = try fs.readData(atPath: path)
+                let decoded = try JSONDecoder().decode(ExternalPausedState.self, from: data)
+                return .loaded(decoded)
+            } catch {
+                return .corrupt("\(path): \(error.localizedDescription)")
+            }
+        }
+        // Migrate legacy v0.3 `~/.config/devmac/rust-paused-build-dir.txt` if present.
+        let legacyPath = legacyRustPausedPath(fs: fs)
+        if fs.fileExists(atPath: legacyPath) {
+            do {
+                let raw = try fs.readString(atPath: legacyPath).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else { return .absent }
+                let localFallback = "\(fs.expandTilde("~/DevBuild.noindex"))/cargo/{workspace-path-hash}"
+                let migrated = ExternalPausedState(
+                    volumePath: volumeRoot(from: raw),
+                    cargoBuildDir: raw,
+                    cargoBuildFallback: localFallback
+                )
+                return .loaded(migrated)
+            } catch {
+                return .corrupt("\(legacyPath): \(error.localizedDescription)")
+            }
+        }
+        return .absent
+    }
+
+    public static func loadPausedState(fs: FileSystemProviding) -> ExternalPausedState? {
+        if case .loaded(let state) = loadPausedStateResult(fs: fs) {
+            return state
+        }
+        return nil
     }
 
     private static func savePausedState(_ state: ExternalPausedState, fs: FileSystemProviding) throws {
@@ -406,6 +469,17 @@ public enum ExternalOffloadManager {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(state)
         try fs.writeData(data, toPath: pausedStatePath(fs: fs))
+    }
+
+    private static func clearPausedStateFiles(fs: FileSystemProviding) throws {
+        let path = pausedStatePath(fs: fs)
+        if fs.fileExists(atPath: path) || fs.isSymlink(atPath: path) {
+            try fs.removeRegularFile(atPath: path)
+        }
+        let legacyPath = legacyRustPausedPath(fs: fs)
+        if fs.fileExists(atPath: legacyPath) || fs.isSymlink(atPath: legacyPath) {
+            try fs.removeRegularFile(atPath: legacyPath)
+        }
     }
 
     private static func extractPlistEnvValue(key: String, from plistText: String) -> String? {
@@ -425,12 +499,24 @@ public enum ExternalOffloadManager {
         useSavedManifest: Bool = true
     ) -> ExternalOffloadStatus {
         let manifest = useSavedManifest ? (try? HostManifestStore(fs: fs).load()) : nil
-        let paused = loadPausedState(fs: fs)
+        let paused: ExternalPausedState?
+        let stateWarning: String?
+        switch loadPausedStateResult(fs: fs) {
+        case .absent:
+            paused = nil
+            stateWarning = nil
+        case .loaded(let st):
+            paused = st
+            stateWarning = nil
+        case .corrupt(let err):
+            paused = nil
+            stateWarning = "Paused offload state file is corrupt or unreadable (\(err))."
+        }
         var bindings: [ExternalBindingStatus] = []
         var detectedVolume = configuredExternalVolume ?? manifest?.externalVolumePath ?? paused?.volumePath
 
-        // 1. Cargo build-dir / target-dir (section-aware [build] only)
-        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        // 1. Cargo build-dir / target-dir (honoring CARGO_HOME and legacy extensionless `config`)
+        let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         if let toml = try? fs.readString(atPath: cargoPath) {
             if let buildDir = ManagedBlock.extractCargoBuildString(key: "build-dir", from: toml) {
                 if let vol = volumeRoot(from: buildDir) {
@@ -572,29 +658,56 @@ public enum ExternalOffloadManager {
             configuredVolume: detectedVolume,
             volumeMounted: mounted,
             isPaused: paused != nil && !(paused!.isEmpty),
-            bindings: bindings
+            bindings: bindings,
+            stateWarning: stateWarning
         )
     }
 
     private static func recordVolumeUUID(_ vol: String, into state: inout ExternalPausedState, runner: CommandRunner, fs: FileSystemProviding) {
         if state.volumePath == nil { state.volumePath = vol }
-        if state.volumeUUIDs[vol] == nil,
-           let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: runner, fs: fs)?.volumeUUID {
+        guard state.volumeUUIDs[vol] == nil else { return }
+        if let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: runner, fs: fs)?.volumeUUID, !uuid.isEmpty {
             state.volumeUUIDs[vol] = uuid
+            return
+        }
+        // If the external drive was already unplugged BEFORE `devmac ext pause`, inherit the saved UUID from ~/.config/devmac/profile.json.
+        if let manifest = try? HostManifestStore(fs: fs).load(),
+           let savedVol = manifest.externalVolumePath,
+           RuleHelpers.normalizeMountPath(savedVol) == RuleHelpers.normalizeMountPath(vol),
+           let savedUUID = manifest.externalVolumeUUID,
+           !savedUUID.isEmpty {
+            state.volumeUUIDs[vol] = savedUUID
         }
     }
 
     /// Incrementally pauses persistent `/Volumes/...` bindings to local `~/DevBuild.noindex` fallback,
     /// checkpointing recovery state so partial failures retain exact rollback paths.
     public static func pause(fs: FileSystemProviding, runner: CommandRunner, dryRun: Bool) throws -> ExternalTransitionResult {
-        var plannedState = loadPausedState(fs: fs) ?? ExternalPausedState()
-        var persistedState = loadPausedState(fs: fs) ?? ExternalPausedState()
+        let initialState: ExternalPausedState
+        switch loadPausedStateResult(fs: fs) {
+        case .absent:
+            initialState = ExternalPausedState()
+        case .loaded(let existing):
+            initialState = existing
+        case .corrupt(let err):
+            return ExternalTransitionResult(
+                dryRun: dryRun,
+                action: "pause",
+                succeeded: false,
+                changedBindings: [],
+                failedBindings: ["Paused state file is corrupt or unreadable: \(err)"],
+                notes: ["Inspect or repair \(pausedStatePath(fs: fs)) before pausing again."],
+                message: "Refusing to pause while existing recovery state is corrupt."
+            )
+        }
+        var plannedState = initialState
+        var persistedState = initialState
         var changes: [String] = []
         var failures: [String] = []
         var notes = ["Env-based caches (uv/pip/npm/Playwright/models) auto-fallback to ~/DevBuild.noindex automatically when unplugged."]
         let localRoot = fs.expandTilde("~/DevBuild.noindex")
 
-        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         let cargoToml = try? fs.readString(atPath: cargoPath)
         let activeCargoBuild = cargoToml.flatMap { ManagedBlock.extractCargoBuildString(key: "build-dir", from: $0) }.flatMap { volumeRoot(from: $0) != nil ? $0 : nil }
         let activeCargoTarget = cargoToml.flatMap { ManagedBlock.extractCargoBuildString(key: "target-dir", from: $0) }.flatMap { volumeRoot(from: $0) != nil ? $0 : nil }
@@ -775,7 +888,7 @@ public enum ExternalOffloadManager {
 
         // 4. Go GOCACHE / GOMODCACHE
         if let goBin {
-            let goEnv = goEnvPath.map { ["GOENV": $0] }
+            let goEnv = RuleHelpers.goCommandEnvironment(goEnvOverride: goEnvPath)
             if let active = activeGoCache {
                 if dryRun {
                     changes.append("Go GOCACHE: \(active) -> \(goCacheFallback)")
@@ -824,8 +937,12 @@ public enum ExternalOffloadManager {
         if !dryRun {
             if !persistedState.isEmpty {
                 try savePausedState(persistedState, fs: fs)
+                let legacyPath = legacyRustPausedPath(fs: fs)
+                if fs.fileExists(atPath: legacyPath) {
+                    try? fs.removeRegularFile(atPath: legacyPath)
+                }
             } else {
-                try? fs.removeItem(atPath: pausedStatePath(fs: fs))
+                try clearPausedStateFiles(fs: fs)
             }
         }
 
@@ -865,7 +982,19 @@ public enum ExternalOffloadManager {
     /// Incrementally restores paused bindings per-volume, checking for user modifications made while paused
     /// and checkpointing `ext-paused-state.json` after each successful binding.
     public static func resume(fs: FileSystemProviding, runner: CommandRunner, dryRun: Bool) throws -> ExternalTransitionResult {
-        guard let state = loadPausedState(fs: fs), !state.isEmpty else {
+        let state: ExternalPausedState
+        switch loadPausedStateResult(fs: fs) {
+        case .corrupt(let err):
+            return ExternalTransitionResult(
+                dryRun: dryRun,
+                action: "resume",
+                succeeded: false,
+                changedBindings: [],
+                failedBindings: ["Paused state file is corrupt or unreadable: \(err)"],
+                notes: ["Inspect or repair \(pausedStatePath(fs: fs)) before resuming."],
+                message: "Refusing to resume while recovery state file is corrupt."
+            )
+        case .absent:
             return ExternalTransitionResult(
                 dryRun: dryRun,
                 action: "resume",
@@ -875,6 +1004,19 @@ public enum ExternalOffloadManager {
                 notes: [],
                 message: "No paused external offload state found."
             )
+        case .loaded(let loaded):
+            guard !loaded.isEmpty else {
+                return ExternalTransitionResult(
+                    dryRun: dryRun,
+                    action: "resume",
+                    succeeded: true,
+                    changedBindings: [],
+                    failedBindings: [],
+                    notes: [],
+                    message: "No paused external offload state found."
+                )
+            }
+            state = loaded
         }
 
         var remaining = state
@@ -884,15 +1026,19 @@ public enum ExternalOffloadManager {
 
         func checkpoint() {
             guard !dryRun else { return }
-            if remaining.isEmpty {
-                try? fs.removeItem(atPath: pausedStatePath(fs: fs))
-            } else {
-                try? savePausedState(remaining, fs: fs)
+            do {
+                if remaining.isEmpty {
+                    try clearPausedStateFiles(fs: fs)
+                } else {
+                    try savePausedState(remaining, fs: fs)
+                }
+            } catch {
+                failures.append("Failed persisting paused-state checkpoint at \(pausedStatePath(fs: fs)): \(error.localizedDescription)")
             }
         }
 
         // 1. Cargo build-dir & target-dir
-        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         if let savedCargo = state.cargoBuildDir {
             if let err = verifyTargetVolumeMounted(for: savedCargo, state: state, fs: fs, runner: runner) {
                 failures.append("Cargo build-dir: \(err)")
@@ -903,8 +1049,9 @@ public enum ExternalOffloadManager {
                     remaining.cargoBuildDir = nil
                     remaining.cargoBuildFallback = nil
                     checkpoint()
-                } else if let expected = state.cargoBuildFallback, let current, current != expected {
-                    failures.append("Cargo build-dir was modified while paused (found '\(current)', expected paused fallback '\(expected)'); refusing to overwrite manual edit.")
+                } else if let expected = state.cargoBuildFallback, current != expected {
+                    let foundDesc = current.map { "'\($0)'" } ?? "absent/removed"
+                    failures.append("Cargo build-dir was modified while paused (found \(foundDesc), expected paused fallback '\(expected)'); refusing to overwrite.")
                 } else {
                     let rep = ManagedBlock.replaceCargoBuildString(key: "build-dir", newValue: savedCargo, in: toml)
                     switch rep.status {
@@ -942,8 +1089,9 @@ public enum ExternalOffloadManager {
                     remaining.cargoTargetDir = nil
                     remaining.cargoTargetFallback = nil
                     checkpoint()
-                } else if let expected = state.cargoTargetFallback, let current, current != expected {
-                    failures.append("Cargo target-dir was modified while paused (found '\(current)', expected paused fallback '\(expected)'); refusing to overwrite manual edit.")
+                } else if let expected = state.cargoTargetFallback, current != expected {
+                    let foundDesc = current.map { "'\($0)'" } ?? "absent/removed"
+                    failures.append("Cargo target-dir was modified while paused (found \(foundDesc), expected paused fallback '\(expected)'); refusing to overwrite.")
                 } else {
                     let rep = ManagedBlock.replaceCargoBuildString(key: "target-dir", newValue: savedTarget, in: toml)
                     switch rep.status {
@@ -971,43 +1119,70 @@ public enum ExternalOffloadManager {
             }
         }
 
-        // 2. Xcode DerivedData
+        // 2. Xcode DerivedData (distinguish absent/deleted from expected paused fallback!)
         if let savedXcode = state.xcodeDerivedData {
             if let err = verifyTargetVolumeMounted(for: savedXcode, state: state, fs: fs, runner: runner) {
                 failures.append("Xcode DerivedData: \(err)")
             } else {
-                let current = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner)
-                if current == savedXcode {
-                    changes.append("Xcode DerivedData already set to \(savedXcode)")
-                    remaining.xcodeDerivedData = nil
-                    remaining.xcodeDerivedDataFallback = nil
-                    checkpoint()
-                } else if let expected = state.xcodeDerivedDataFallback, let current, current != expected {
-                    failures.append("Xcode DerivedData was modified while paused (found '\(current)', expected '\(expected)'); refusing to overwrite manual edit.")
-                } else if dryRun {
-                    changes.append("Xcode DerivedData -> \(savedXcode)")
-                    remaining.xcodeDerivedData = nil
-                    remaining.xcodeDerivedDataFallback = nil
-                } else {
-                    do {
-                        try fs.createDirectory(atPath: savedXcode)
-                        let res = runner.run("/usr/bin/defaults", ["write", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation", "-string", savedXcode])
-                        if res.succeeded {
-                            changes.append("Xcode DerivedData -> \(savedXcode)")
-                            remaining.xcodeDerivedData = nil
-                            remaining.xcodeDerivedDataFallback = nil
-                            checkpoint()
-                        } else {
-                            failures.append("Xcode DerivedData: defaults write failed (\(res.stderr))")
+                switch RuleHelpers.inspectDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
+                case .unreadable(let err):
+                    failures.append("Xcode DerivedData could not be read (\(err)); refusing to overwrite.")
+                case .absent:
+                    if let expected = state.xcodeDerivedDataFallback {
+                        failures.append("Xcode DerivedData was deleted or reverted while paused (expected paused fallback '\(expected)'); refusing to overwrite.")
+                    } else if dryRun {
+                        changes.append("Xcode DerivedData -> \(savedXcode)")
+                        remaining.xcodeDerivedData = nil
+                        remaining.xcodeDerivedDataFallback = nil
+                    } else {
+                        do {
+                            try fs.createDirectory(atPath: savedXcode)
+                            let res = runner.run("/usr/bin/defaults", ["write", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation", "-string", savedXcode])
+                            if res.succeeded {
+                                changes.append("Xcode DerivedData -> \(savedXcode)")
+                                remaining.xcodeDerivedData = nil
+                                remaining.xcodeDerivedDataFallback = nil
+                                checkpoint()
+                            } else {
+                                failures.append("Xcode DerivedData: defaults write failed (\(res.stderr))")
+                            }
+                        } catch {
+                            failures.append("Xcode DerivedData resume failed: \(error.localizedDescription)")
                         }
-                    } catch {
-                        failures.append("Xcode DerivedData resume failed: \(error.localizedDescription)")
+                    }
+                case .present(let current, _):
+                    if current == savedXcode {
+                        changes.append("Xcode DerivedData already set to \(savedXcode)")
+                        remaining.xcodeDerivedData = nil
+                        remaining.xcodeDerivedDataFallback = nil
+                        checkpoint()
+                    } else if let expected = state.xcodeDerivedDataFallback, current != expected {
+                        failures.append("Xcode DerivedData was modified while paused (found '\(current)', expected '\(expected)'); refusing to overwrite manual edit.")
+                    } else if dryRun {
+                        changes.append("Xcode DerivedData -> \(savedXcode)")
+                        remaining.xcodeDerivedData = nil
+                        remaining.xcodeDerivedDataFallback = nil
+                    } else {
+                        do {
+                            try fs.createDirectory(atPath: savedXcode)
+                            let res = runner.run("/usr/bin/defaults", ["write", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation", "-string", savedXcode])
+                            if res.succeeded {
+                                changes.append("Xcode DerivedData -> \(savedXcode)")
+                                remaining.xcodeDerivedData = nil
+                                remaining.xcodeDerivedDataFallback = nil
+                                checkpoint()
+                            } else {
+                                failures.append("Xcode DerivedData: defaults write failed (\(res.stderr))")
+                            }
+                        } catch {
+                            failures.append("Xcode DerivedData resume failed: \(error.localizedDescription)")
+                        }
                     }
                 }
             }
         }
 
-        // 3. sccache LaunchAgent
+        // 3. sccache LaunchAgent (verify agent is actually loaded in launchd even when plist already has savedSccache!)
         if let savedSccache = state.sccacheDir {
             if let err = verifyTargetVolumeMounted(for: savedSccache, state: state, fs: fs, runner: runner) {
                 failures.append("sccache LaunchAgent: \(err)")
@@ -1018,13 +1193,42 @@ public enum ExternalOffloadManager {
                    var obj = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
                    var env = obj["EnvironmentVariables"] as? [String: Any] {
                     let current = env["SCCACHE_DIR"] as? String
-                    if current == savedSccache {
-                        changes.append("sccache LaunchAgent already set to \(savedSccache)")
+                    let uid = getuid()
+                    let isLoaded = runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(RustCacheEnvAndDaemonRule.sccacheAgentLabel)"]).succeeded
+
+                    if current == savedSccache && isLoaded {
+                        changes.append("sccache LaunchAgent already set to \(savedSccache) and loaded")
                         remaining.sccacheDir = nil
                         remaining.sccacheDirFallback = nil
                         checkpoint()
-                    } else if let expected = state.sccacheDirFallback, let current, current != expected {
-                        failures.append("sccache LaunchAgent SCCACHE_DIR was modified while paused (found '\(current)', expected '\(expected)'); refusing to overwrite manual edit.")
+                    } else if current == savedSccache && !isLoaded {
+                        if dryRun {
+                            changes.append("sccache LaunchAgent -> bootstrap \(savedSccache)")
+                            remaining.sccacheDir = nil
+                            remaining.sccacheDirFallback = nil
+                        } else {
+                            do {
+                                try fs.createDirectory(atPath: savedSccache)
+                                if let sccacheBin = runner.which("sccache") {
+                                    _ = runner.run(sccacheBin, ["--stop-server"])
+                                }
+                                _ = runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(RustCacheEnvAndDaemonRule.sccacheAgentLabel)"])
+                                let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
+                                if boot.succeeded {
+                                    changes.append("sccache LaunchAgent bootstrapped for \(savedSccache)")
+                                    remaining.sccacheDir = nil
+                                    remaining.sccacheDirFallback = nil
+                                    checkpoint()
+                                } else {
+                                    failures.append("sccache LaunchAgent bootstrap failed: \(boot.stderr)")
+                                }
+                            } catch {
+                                failures.append("sccache LaunchAgent resume failed: \(error.localizedDescription)")
+                            }
+                        }
+                    } else if let expected = state.sccacheDirFallback, current != expected {
+                        let foundDesc = current.map { "'\($0)'" } ?? "absent"
+                        failures.append("sccache LaunchAgent SCCACHE_DIR was modified while paused (found \(foundDesc), expected '\(expected)'); refusing to overwrite manual edit.")
                     } else if dryRun {
                         changes.append("sccache LaunchAgent -> \(savedSccache)")
                         remaining.sccacheDir = nil
@@ -1039,7 +1243,6 @@ public enum ExternalOffloadManager {
                             if let sccacheBin = runner.which("sccache") {
                                 _ = runner.run(sccacheBin, ["--stop-server"])
                             }
-                            let uid = getuid()
                             _ = runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(RustCacheEnvAndDaemonRule.sccacheAgentLabel)"])
                             let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
                             if boot.succeeded {
@@ -1060,89 +1263,85 @@ public enum ExternalOffloadManager {
             }
         }
 
-        // 4. Go GOCACHE / GOMODCACHE
+        // 4. Go GOCACHE / GOMODCACHE (never fall back to a different GOENV file when state.goEnvPath is set!)
         if state.goCache != nil || state.goModCache != nil {
             if let goBin = runner.which("go") {
-                let goEnv = state.goEnvPath.map { ["GOENV": $0] }
-                let persistedMap: [String: String]
-                if let overridePath = state.goEnvPath, let content = try? fs.readString(atPath: overridePath) {
-                    var parsed: [String: String] = [:]
-                    for rawLine in content.components(separatedBy: .newlines) {
-                        let line = rawLine.trimmingCharacters(in: .whitespaces)
-                        guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
-                        let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-                        var v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                        if (v.hasPrefix("'") && v.hasSuffix("'")) || (v.hasPrefix("\"") && v.hasSuffix("\"")), v.count >= 2 {
-                            v = String(v.dropFirst().dropLast())
-                        }
-                        parsed[k] = v
-                    }
-                    persistedMap = parsed
-                } else if case .values(_, let map) = RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: runner, fs: fs) {
-                    persistedMap = map
+                let goEnv = RuleHelpers.goCommandEnvironment(goEnvOverride: state.goEnvPath)
+                let inspectResult: PersistedGoEnvMapResult
+                if let overridePath = state.goEnvPath, !overridePath.isEmpty {
+                    inspectResult = RuleHelpers.readGoEnvFile(atPath: overridePath, fs: fs)
                 } else {
-                    persistedMap = [:]
+                    inspectResult = RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: runner, fs: fs)
                 }
 
-                if let savedGoCache = state.goCache {
-                    if let err = verifyTargetVolumeMounted(for: savedGoCache, state: state, fs: fs, runner: runner) {
-                        failures.append("Go GOCACHE: \(err)")
-                    } else if persistedMap["GOCACHE"] == savedGoCache {
-                        changes.append("Go GOCACHE already set to \(savedGoCache)")
-                        remaining.goCache = nil
-                        remaining.goCacheFallback = nil
-                        checkpoint()
-                    } else if let expected = state.goCacheFallback, let current = persistedMap["GOCACHE"], current != expected {
-                        failures.append("Go GOCACHE was modified while paused (found '\(current)', expected '\(expected)'); refusing to overwrite manual edit.")
-                    } else if dryRun {
-                        changes.append("Go GOCACHE -> \(savedGoCache)")
-                        remaining.goCache = nil
-                        remaining.goCacheFallback = nil
-                    } else {
-                        do {
-                            try fs.createDirectory(atPath: savedGoCache)
-                            let res = runner.run(goBin, arguments: ["env", "-w", "GOCACHE=\(savedGoCache)"], environment: goEnv, timeoutSeconds: 15)
-                            if res.succeeded {
-                                changes.append("Go GOCACHE -> \(savedGoCache)")
-                                remaining.goCache = nil
-                                remaining.goCacheFallback = nil
-                                checkpoint()
-                            } else {
-                                failures.append("Go GOCACHE restore failed: \(res.stderr)")
+                switch inspectResult {
+                case .disabled:
+                    failures.append("Go persistent GOENV is disabled (`GOENV=off`); cannot resume Go caches.")
+                case .unreadable(let err):
+                    failures.append("Go GOENV unreadable (\(err)); refusing to overwrite Go caches.")
+                case .values(_, let persistedMap):
+                    if let savedGoCache = state.goCache {
+                        if let err = verifyTargetVolumeMounted(for: savedGoCache, state: state, fs: fs, runner: runner) {
+                            failures.append("Go GOCACHE: \(err)")
+                        } else if persistedMap["GOCACHE"] == savedGoCache {
+                            changes.append("Go GOCACHE already set to \(savedGoCache)")
+                            remaining.goCache = nil
+                            remaining.goCacheFallback = nil
+                            checkpoint()
+                        } else if let expected = state.goCacheFallback, persistedMap["GOCACHE"] != expected {
+                            let foundDesc = persistedMap["GOCACHE"].map { "'\($0)'" } ?? "absent/unset"
+                            failures.append("Go GOCACHE was modified or unset while paused (found \(foundDesc), expected '\(expected)'); refusing to overwrite.")
+                        } else if dryRun {
+                            changes.append("Go GOCACHE -> \(savedGoCache)")
+                            remaining.goCache = nil
+                            remaining.goCacheFallback = nil
+                        } else {
+                            do {
+                                try fs.createDirectory(atPath: savedGoCache)
+                                let res = runner.run(goBin, arguments: ["env", "-w", "GOCACHE=\(savedGoCache)"], environment: goEnv, timeoutSeconds: 15)
+                                if res.succeeded {
+                                    changes.append("Go GOCACHE -> \(savedGoCache)")
+                                    remaining.goCache = nil
+                                    remaining.goCacheFallback = nil
+                                    checkpoint()
+                                } else {
+                                    failures.append("Go GOCACHE restore failed: \(res.stderr)")
+                                }
+                            } catch {
+                                failures.append("Go GOCACHE resume failed: \(error.localizedDescription)")
                             }
-                        } catch {
-                            failures.append("Go GOCACHE resume failed: \(error.localizedDescription)")
                         }
                     }
-                }
-                if let savedGoMod = state.goModCache {
-                    if let err = verifyTargetVolumeMounted(for: savedGoMod, state: state, fs: fs, runner: runner) {
-                        failures.append("Go GOMODCACHE: \(err)")
-                    } else if persistedMap["GOMODCACHE"] == savedGoMod {
-                        changes.append("Go GOMODCACHE already set to \(savedGoMod)")
-                        remaining.goModCache = nil
-                        remaining.goModCacheFallback = nil
-                        checkpoint()
-                    } else if let expected = state.goModCacheFallback, let current = persistedMap["GOMODCACHE"], current != expected {
-                        failures.append("Go GOMODCACHE was modified while paused (found '\(current)', expected '\(expected)'); refusing to overwrite manual edit.")
-                    } else if dryRun {
-                        changes.append("Go GOMODCACHE -> \(savedGoMod)")
-                        remaining.goModCache = nil
-                        remaining.goModCacheFallback = nil
-                    } else {
-                        do {
-                            try fs.createDirectory(atPath: savedGoMod)
-                            let res = runner.run(goBin, arguments: ["env", "-w", "GOMODCACHE=\(savedGoMod)"], environment: goEnv, timeoutSeconds: 15)
-                            if res.succeeded {
-                                changes.append("Go GOMODCACHE -> \(savedGoMod)")
-                                remaining.goModCache = nil
-                                remaining.goModCacheFallback = nil
-                                checkpoint()
-                            } else {
-                                failures.append("Go GOMODCACHE restore failed: \(res.stderr)")
+                    if let savedGoMod = state.goModCache {
+                        if let err = verifyTargetVolumeMounted(for: savedGoMod, state: state, fs: fs, runner: runner) {
+                            failures.append("Go GOMODCACHE: \(err)")
+                        } else if persistedMap["GOMODCACHE"] == savedGoMod {
+                            changes.append("Go GOMODCACHE already set to \(savedGoMod)")
+                            remaining.goModCache = nil
+                            remaining.goModCacheFallback = nil
+                            checkpoint()
+                        } else if let expected = state.goModCacheFallback, persistedMap["GOMODCACHE"] != expected {
+                            let foundDesc = persistedMap["GOMODCACHE"].map { "'\($0)'" } ?? "absent/unset"
+                            failures.append("Go GOMODCACHE was modified or unset while paused (found \(foundDesc), expected '\(expected)'); refusing to overwrite.")
+                        } else if dryRun {
+                            changes.append("Go GOMODCACHE -> \(savedGoMod)")
+                            remaining.goModCache = nil
+                            remaining.goModCacheFallback = nil
+                        } else {
+                            do {
+                                try fs.createDirectory(atPath: savedGoMod)
+                                let res = runner.run(goBin, arguments: ["env", "-w", "GOMODCACHE=\(savedGoMod)"], environment: goEnv, timeoutSeconds: 15)
+                                if res.succeeded {
+                                    changes.append("Go GOMODCACHE -> \(savedGoMod)")
+                                    remaining.goModCache = nil
+                                    remaining.goModCacheFallback = nil
+                                    checkpoint()
+                                } else {
+                                    failures.append("Go GOMODCACHE restore failed: \(res.stderr)")
+                                }
+                            } catch {
+                                failures.append("Go GOMODCACHE resume failed: \(error.localizedDescription)")
                             }
-                        } catch {
-                            failures.append("Go GOMODCACHE resume failed: \(error.localizedDescription)")
                         }
                     }
                 }
@@ -1154,7 +1353,7 @@ public enum ExternalOffloadManager {
         // Finalize ext-paused-state.json
         if !dryRun {
             if remaining.isEmpty {
-                try? fs.removeItem(atPath: pausedStatePath(fs: fs))
+                try clearPausedStateFiles(fs: fs)
             } else {
                 try savePausedState(remaining, fs: fs)
                 notes.append("Unresolved bindings preserved in \(pausedStatePath(fs: fs)); fix issues and re-run `devmac ext resume`.")

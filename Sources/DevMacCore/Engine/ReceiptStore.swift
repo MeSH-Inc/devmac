@@ -56,6 +56,14 @@ public struct ReceiptStore: Sendable {
         "\(receiptsDirectory)/\(id).json"
     }
 
+    public func canonicalPath(for receipt: StateReceipt, fallbackPath: String) -> String {
+        let dated = receiptPath(forID: receipt.id)
+        if fs.fileExists(atPath: dated) {
+            return dated
+        }
+        return fallbackPath
+    }
+
     public func save(_ receipt: StateReceipt) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -72,7 +80,13 @@ public struct ReceiptStore: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(receipt)
-        try fs.writeData(data, toPath: path)
+        let target = canonicalPath(for: receipt, fallbackPath: path)
+        try fs.writeData(data, toPath: target)
+        if target != latestReceiptPath,
+           let latest = try? load(fromPath: latestReceiptPath),
+           latest.id == receipt.id {
+            try fs.writeData(data, toPath: latestReceiptPath)
+        }
     }
 
     public func loadLatest() throws -> StateReceipt {
@@ -133,7 +147,13 @@ public struct ReceiptStore: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let updatedData = try encoder.encode(receipt)
-        try fs.writeData(updatedData, toPath: receiptPath)
+
+        // Resolve canonical dated receipt so reverting via `--receipt latest-receipt.json` updates the dated source of truth too.
+        let target = canonicalPath(for: receipt, fallbackPath: receiptPath)
+        try fs.writeData(updatedData, toPath: target)
+        if receiptPath != target && receiptPath != latestReceiptPath {
+            try fs.writeData(updatedData, toPath: receiptPath)
+        }
 
         // Advance latest-receipt.json to the next most-recent unreverted receipt, or remove it if none remain.
         let remaining = listReceipts().filter { !$0.receipt.isReverted }
@@ -141,7 +161,7 @@ public struct ReceiptStore: Sendable {
             let nextData = try encoder.encode(nextActive.receipt)
             try fs.writeData(nextData, toPath: latestReceiptPath)
         } else {
-            try? fs.removeItem(atPath: latestReceiptPath)
+            try fs.removeRegularFile(atPath: latestReceiptPath)
         }
     }
 
@@ -156,12 +176,27 @@ public struct ReceiptStore: Sendable {
     public func listReceiptsWithErrors() -> (receipts: [StoredReceipt], errors: [(path: String, message: String)]) {
         var loaded: [StoredReceipt] = []
         var errors: [(path: String, message: String)] = []
+        var seenIDs = Set<String>()
         for path in listReceiptPaths() {
             do {
                 let receipt = try load(fromPath: path)
+                seenIDs.insert(receipt.id)
                 loaded.append(StoredReceipt(path: path, receipt: receipt))
             } catch {
                 errors.append((path: path, message: error.localizedDescription))
+            }
+        }
+        // Include latest-receipt.json fallback if no dated receipt matches it (keeps `receipts` & `revert --all` consistent with `loadLatestUnreverted`).
+        if fs.fileExists(atPath: latestReceiptPath) {
+            do {
+                let latest = try load(fromPath: latestReceiptPath)
+                if !seenIDs.contains(latest.id) {
+                    loaded.insert(StoredReceipt(path: latestReceiptPath, receipt: latest), at: 0)
+                }
+            } catch {
+                if loaded.isEmpty && errors.isEmpty {
+                    errors.append((path: latestReceiptPath, message: error.localizedDescription))
+                }
             }
         }
         return (loaded, errors)
@@ -203,6 +238,6 @@ public struct AckStore: Sendable {
     }
 
     public func clear() throws {
-        try fs.removeItem(atPath: ackFilePath)
+        try fs.removeRegularFile(atPath: ackFilePath)
     }
 }

@@ -13,39 +13,61 @@ public struct TimeMachineExclusionsRule: SettingRule {
 
     public init() {}
 
-    private func unexcludedPaths(context: SettingContext) -> (all: [String], missing: [String]) {
+    private func probePaths(context: SettingContext) -> (all: [String], included: [String], unknown: [(path: String, reason: String)]) {
         let targets = AppDetector.detectTimeMachineCacheDirectories(fs: context.fs)
-        var missing: [String] = []
+        var included: [String] = []
+        var unknown: [(String, String)] = []
         for path in targets {
-            let res = context.runner.run("/usr/bin/tmutil", ["isexcluded", path])
-            if !res.stdout.contains("[Excluded]") {
-                missing.append(path)
+            switch RuleHelpers.probeTimeMachineExclusion(path, runner: context.runner) {
+            case .excluded:
+                break
+            case .included:
+                included.append(path)
+            case .unknown(let reason):
+                unknown.append((path, reason))
             }
         }
-        return (targets, missing)
+        return (targets, included, unknown)
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
-        let (all, missing) = unexcludedPaths(context: context)
+        let (all, included, unknown) = probePaths(context: context)
         if all.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "No existing cache/build roots detected to exclude yet.")
         }
-        if missing.isEmpty {
+        if included.isEmpty && unknown.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "All \(all.count) detected build/cache directories are excluded from Time Machine.")
+        }
+        if included.isEmpty && !unknown.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Could not verify Time Machine exclusion status for \(unknown.count) directory(s): \(unknown.prefix(2).map { "\($0.path) (\($0.reason))" }.joined(separator: "; ")).",
+                remediation: "Inspect `tmutil isexcluded` on the affected directories.",
+                suggestedItems: unknown.map(\.path)
+            )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "\(missing.count) of \(all.count) build/cache directories are still included in Time Machine local snapshots.",
+            detail: "\(included.count) of \(all.count) build/cache directories are still included in Time Machine local snapshots" + (unknown.isEmpty ? "." : " (\(unknown.count) unknown)."),
             remediation: "Run `devmac apply` to run `tmutil addexclusion` on each cache/build directory.",
-            suggestedItems: missing
+            suggestedItems: included
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let (_, missing) = unexcludedPaths(context: context)
-        if missing.isEmpty {
+        let (_, missing, unknown) = probePaths(context: context)
+        if missing.isEmpty && unknown.isEmpty {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All detected dev cache/build roots already excluded from Time Machine.")
+        }
+        if missing.isEmpty && !unknown.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not verify prior Time Machine status for \(unknown.count) directory(s) (\(unknown.prefix(2).map { "\($0.path): \($0.reason)" }.joined(separator: "; "))); refusing to mutate without exact rollback state."
+            )
         }
         let cmds = missing.map { "tmutil addexclusion \"\($0)\"" }
         if dryRun {
@@ -59,7 +81,7 @@ public struct TimeMachineExclusionsRule: SettingRule {
             )
         }
         var excluded: [String] = []
-        var errors: [String] = []
+        var errors: [String] = unknown.map { "\($0.path): prior TM state unknown (\($0.reason))" }
         for path in missing {
             let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", path])
             if res.succeeded {

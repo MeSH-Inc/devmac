@@ -29,6 +29,8 @@ public struct CLIInvocation: Sendable, Equatable {
     public var role: HostRole
     public var roleExplicitlySet: Bool
     public var preset: Preset?
+    /// True only when `--preset` was explicitly passed on this invocation (prevents saved manifest provenance from re-enabling wizard opt-outs).
+    public var presetExplicitlySet: Bool
     public var configPath: String?
     public var useSavedManifest: Bool
     public var saveManifest: Bool
@@ -59,10 +61,10 @@ public struct CLIInvocation: Sendable, Equatable {
     public var receiptPath: String?
     public var positionalArgs: [String]
 
-    /// Effective enabled modules derived cleanly from `role` + `preset` + `explicitModules`.
+    /// Effective enabled modules derived cleanly from `role` + explicit `--preset` + `explicitModules`.
     public var enabledModules: Set<OptInModule> {
         var set = explicitModules.subtracting(HostRole.allRoleModules)
-        if let preset {
+        if presetExplicitlySet, let preset {
             set.formUnion(preset.extraModules)
         }
         set.formUnion(role.impliedModules)
@@ -78,7 +80,7 @@ public struct CLIInvocation: Sendable, Equatable {
     public var hasExplicitPostureFlags: Bool {
         profileExplicitlySet
             || roleExplicitlySet
-            || preset != nil
+            || presetExplicitlySet
             || !explicitModules.isEmpty
             || externalVolumePath != nil
             || !onlyIDs.isEmpty
@@ -91,6 +93,7 @@ public struct CLIInvocation: Sendable, Equatable {
         role: HostRole = .laptop,
         roleExplicitlySet: Bool = false,
         preset: Preset? = nil,
+        presetExplicitlySet: Bool? = nil,
         configPath: String? = nil,
         useSavedManifest: Bool = true,
         saveManifest: Bool = true,
@@ -126,6 +129,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.role = role
         self.roleExplicitlySet = roleExplicitlySet
         self.preset = preset
+        self.presetExplicitlySet = presetExplicitlySet ?? (preset != nil)
         self.configPath = configPath
         self.useSavedManifest = useSavedManifest
         self.saveManifest = saveManifest
@@ -165,14 +169,16 @@ public struct CLIInvocation: Sendable, Equatable {
     /// and never inheriting one-time dangerous authorizations (`.disableBootSpotlight`, `forceCargoConfigMerge`).
     public func applyingManifest(_ manifest: HostManifest) -> CLIInvocation {
         var copy = self
-        if !copy.profileExplicitlySet && copy.preset == nil {
+        if !copy.profileExplicitlySet && !copy.presetExplicitlySet {
             copy.profile = manifest.profile
         }
-        if !copy.roleExplicitlySet && copy.preset == nil {
+        if !copy.roleExplicitlySet && !copy.presetExplicitlySet {
             copy.role = manifest.role
         }
         if copy.preset == nil {
+            // Keep manifest preset as provenance only — never re-expand preset defaults over wizard opt-outs!
             copy.preset = manifest.preset
+            copy.presetExplicitlySet = false
         }
         let manifestNonRole = Set(manifest.enabledModules)
             .subtracting(HostRole.allRoleModules)
@@ -200,6 +206,8 @@ public struct CLIInvocation: Sendable, Equatable {
         copy.rustOptions = mergedRust
 
         copy.skipIDs.formUnion(manifest.skipIDs)
+        // Explicit `--only <id>` always overrides saved manifest `skipIDs` for that run!
+        copy.skipIDs.subtract(copy.onlyIDs)
         if !copy.noShellRC {
             copy.noShellRC = manifest.noShellRC
         }
@@ -393,6 +401,7 @@ public enum CLIParser {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: Preset.allCases.map(\.rawValue).joined(separator: ", "))
                 }
                 inv.preset = preset
+                inv.presetExplicitlySet = true
                 if !inv.profileExplicitlySet {
                     inv.profile = preset.profile
                 }
@@ -403,6 +412,9 @@ public enum CLIParser {
                 inv.configPath = try nextValue(for: arg)
             case "--no-manifest":
                 inv.useSavedManifest = false
+            case "--save-manifest":
+                inv.saveManifest = true
+                inv.saveManifestExplicitlySet = true
             case "--no-save-manifest":
                 inv.saveManifest = false
                 inv.saveManifestExplicitlySet = true
@@ -452,9 +464,7 @@ public enum CLIParser {
 
             // Layer 1 · Host Role & Compute
             case "--always-on":
-                if !inv.roleExplicitlySet || inv.role == .laptop {
-                    inv.role = .workstation
-                }
+                inv.role = .workstation
                 inv.roleExplicitlySet = true
             case "--high-power":
                 inv.explicitModules.insert(.highPower)
@@ -547,6 +557,11 @@ public enum CLIParser {
 
             case "--receipt":
                 inv.receiptPath = try nextValue(for: arg)
+            case "--":
+                let rest = args[(i + 1)...].map(\.token)
+                inv.positionalArgs.append(contentsOf: rest)
+                i = args.count
+                continue
             default:
                 if arg.hasPrefix("-") {
                     throw CLIParseError.unknownFlag(arg)
@@ -600,8 +615,9 @@ public enum CLIParser {
               --preset <laptop|agent-workstation|ci-mini|ai-studio>
                                                   Transparent composable preset (expands into role + modules)
               --config <path>                     Load declarative host manifest JSON (merged with explicit flags)
-              --no-manifest                       Ignore saved ~/.config/devmac/profile.json (and do not overwrite it)
-              --no-save-manifest                  Do not update ~/.config/devmac/profile.json after live apply
+              --no-manifest                       Ignore saved ~/.config/devmac/profile.json (and do not overwrite it unless --save-manifest)
+              --save-manifest                     Explicitly write ~/.config/devmac/profile.json after live apply/wizard
+              --no-save-manifest                  Do not update ~/.config/devmac/profile.json after live apply/wizard
           -n, --dry-run                           Preview exact actions without modifying the system
               --apply                             Execute live cache pruning (for `devmac gc`)
               --include-extended                  For `devmac gc`: also run `brew cleanup --prune=14` & `xcrun simctl delete unavailable`
@@ -712,7 +728,8 @@ public enum ShellCompletions {
                     '--preset[Composable preset]:preset:(\(presets))' \\
                     '--config[Host manifest path]:file:_files' \\
                     '--no-manifest[Ignore saved profile.json]' \\
-                    '--no-save-manifest[Do not save profile.json after apply]' \\
+                    '--save-manifest[Explicitly save profile.json after apply/wizard]' \\
+                    '--no-save-manifest[Do not save profile.json after apply/wizard]' \\
                     '(-n --dry-run)'{-n,--dry-run}'[Preview without mutating]' \\
                     '--apply[Execute live cache pruning (gc)]' \\
                     '--include-extended[Also run brew cleanup & unavailable simulator removal in gc]' \\
@@ -801,7 +818,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --force-cargo-merge --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --force-cargo-merge --json" -- "$cur") )
                   ;;
               esac
             }
@@ -818,6 +835,7 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l preset -xa '\(presets)'")
             lines.append("complete -c devmac -l config -r")
             lines.append("complete -c devmac -l no-manifest")
+            lines.append("complete -c devmac -l save-manifest")
             lines.append("complete -c devmac -l no-save-manifest")
             lines.append("complete -c devmac -l dry-run -s n")
             lines.append("complete -c devmac -l apply")

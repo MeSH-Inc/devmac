@@ -113,7 +113,15 @@ public struct StorageGCAgentRule: SettingRule {
             )
         }
         do {
-            try context.fs.createDirectory(atPath: logDir)
+            if !context.fs.isDirectory(atPath: logDir) {
+                try context.fs.createDirectory(atPath: logDir)
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .removeDirectoryIfEmpty,
+                    summary: "Remove \(logDir) if empty",
+                    payload: ["path": logDir]
+                ))
+            }
 
             if (try? context.fs.readString(atPath: scriptPath)) != expectedScript {
                 try RuleHelpers.writeManagedFile(
@@ -125,37 +133,56 @@ public struct StorageGCAgentRule: SettingRule {
                     context: context,
                     records: &records
                 )
-            }
-
-            let plistXML = try Self.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath)
-            let plistChanged = (try? context.fs.readString(atPath: plistPath)) != plistXML
-            if plistChanged {
-                try RuleHelpers.writeManagedFile(
-                    ruleID: metadata.id,
-                    path: plistPath,
-                    content: plistXML,
-                    summary: "Restore or remove storage-gc LaunchAgent plist",
-                    context: context,
-                    records: &records
-                )
-                records.append(RevertRecord(
-                    ruleID: metadata.id,
-                    kind: .launchAgentRemove,
-                    summary: "Unload and remove \(plistPath)",
-                    payload: ["path": plistPath, "label": Self.agentLabel]
-                ))
+                try? context.persistRecords(records)
             }
 
             let uid = getuid()
-            _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.agentLabel)"])
-            let boot = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
-            guard boot.succeeded else {
-                return ActionOutcome(
+            let plistXML = try Self.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath)
+            let plistChanged = (try? context.fs.readString(atPath: plistPath)) != plistXML
+            let priorLoaded = context.runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(Self.agentLabel)"]).succeeded
+            let needsBootstrap = plistChanged || !priorLoaded
+
+            if plistChanged || needsBootstrap {
+                let existed = context.fs.fileExists(atPath: plistPath)
+                var agentPayload: [String: String] = [
+                    "path": plistPath,
+                    "label": Self.agentLabel,
+                    "existed": existed ? "true" : "false",
+                    "priorLoaded": priorLoaded ? "true" : "false",
+                    "fileChanged": plistChanged ? "true" : "false",
+                    "manageFile": "true",
+                ]
+                if plistChanged {
+                    if existed {
+                        try RuleHelpers.ensureBackupDirectory(context: context)
+                        let backupPath = "\(context.backupDirectory)/\(Self.agentLabel).plist.bak"
+                        let priorData = try context.fs.readData(atPath: plistPath)
+                        try context.fs.writeData(priorData, toPath: backupPath)
+                        agentPayload["backupPath"] = backupPath
+                        agentPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: priorData)
+                    }
+                    try context.fs.writeString(plistXML, toPath: plistPath)
+                    let postData = (try? context.fs.readData(atPath: plistPath)) ?? Data(plistXML.utf8)
+                    agentPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
+                }
+                records.append(RevertRecord(
                     ruleID: metadata.id,
-                    title: metadata.title,
-                    status: .failed,
-                    detail: "Wrote \(plistPath) (recorded in receipt), but launchctl bootstrap failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)"
-                )
+                    kind: .launchAgentRemove,
+                    summary: plistChanged ? "Unload and restore or remove \(plistPath)" : "Unload LaunchAgent \(Self.agentLabel)",
+                    payload: agentPayload
+                ))
+                try? context.persistRecords(records)
+
+                _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.agentLabel)"])
+                let boot = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
+                guard boot.succeeded else {
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Configured \(plistPath) (recorded in receipt), but launchctl bootstrap failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)"
+                    )
+                }
             }
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -231,14 +258,18 @@ public enum DiskAuditEngine {
     ]
 
     public static func measureDirectoryKiB(atPath path: String, runner: CommandRunner) -> Int64? {
-        // Large build/cache trees routinely take >15s for `du -sk`; never enforce the default 15s cap here.
-        let res = runner.run("/usr/bin/du", arguments: ["-sk", path], environment: nil, timeoutSeconds: nil)
-        guard res.succeeded else { return nil }
-        guard let firstToken = res.stdout.split(whereSeparator: { $0.isWhitespace }).first,
-              let kib = Int64(firstToken) else {
-            return nil
+        // Large build/cache trees routinely take >15s for `du -Hsk`; never enforce the default 15s cap here.
+        // `-H` follows top-level symlinked cache roots without traversing nested symlinks.
+        // Even when `du` exits 1 due to partial `Permission denied` on TCC-protected subfolders, stdout still prints the scanned total.
+        let res = runner.run("/usr/bin/du", arguments: ["-Hsk", path], environment: nil, timeoutSeconds: nil)
+        for line in res.stdout.components(separatedBy: .newlines).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let firstToken = trimmed.split(whereSeparator: { $0.isWhitespace }).first,
+               let kib = Int64(firstToken) {
+                return kib
+            }
         }
-        return kib
+        return nil
     }
 
     public static func run(fs: FileSystemProviding, runner: CommandRunner) -> DiskAuditReport {
@@ -256,11 +287,15 @@ public enum DiskAuditEngine {
             : []
 
         var categories: [DiskCategoryUsage] = []
-        var seenPaths = Set<String>()
+        var canonicalByPath: [String: String] = [:]
+        var seenCanonical = Set<String>()
         for target in scanTargets {
             let expanded = fs.expandTilde(target.rawPath)
-            guard seenPaths.insert(expanded).inserted, fs.isDirectory(atPath: expanded) else { continue }
+            guard fs.isDirectory(atPath: expanded) else { continue }
+            let canonical = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
+            guard seenCanonical.insert(canonical).inserted else { continue }
             if let kib = measureDirectoryKiB(atPath: expanded, runner: runner), kib > 0 {
+                canonicalByPath[expanded] = canonical
                 categories.append(DiskCategoryUsage(
                     label: target.label,
                     path: expanded,
@@ -272,11 +307,12 @@ public enum DiskAuditEngine {
 
         categories.sort { $0.sizeKiB > $1.sizeKiB }
 
-        // Sum only non-overlapping roots so nested directories (e.g., ~/.cache/huggingface inside ~/.cache) are never double-counted.
-        let allPaths = categories.map(\.path)
+        // Sum only non-overlapping canonical roots so nested or symlinked directories (e.g., ~/.cache/huggingface inside ~/.cache) are never double-counted.
+        let allCanonical = categories.map { canonicalByPath[$0.path] ?? $0.path }
         let totalKiB = categories.reduce(Int64(0)) { acc, item in
-            let hasScannedAncestor = allPaths.contains { other in
-                other != item.path && item.path.hasPrefix(other.hasSuffix("/") ? other : other + "/")
+            let itemCanonical = canonicalByPath[item.path] ?? item.path
+            let hasScannedAncestor = allCanonical.contains { other in
+                other != itemCanonical && itemCanonical.hasPrefix(other.hasSuffix("/") ? other : other + "/")
             }
             return hasScannedAncestor ? acc : acc + item.sizeKiB
         }

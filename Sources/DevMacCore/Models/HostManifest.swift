@@ -12,6 +12,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
     public var preset: Preset?
     public var enabledModules: [OptInModule]
     public var externalVolumePath: String?
+    public var externalVolumeUUID: String?
     public var gpuWiredLimitGiB: Int?
     public var rustOptions: RustOptions
     public var skipIDs: [String]
@@ -25,6 +26,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
         case preset
         case enabledModules
         case externalVolumePath
+        case externalVolumeUUID
         case gpuWiredLimitGiB
         case rustOptions
         case skipIDs
@@ -38,6 +40,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
         preset: Preset? = nil,
         enabledModules: [OptInModule] = [],
         externalVolumePath: String? = nil,
+        externalVolumeUUID: String? = nil,
         gpuWiredLimitGiB: Int? = nil,
         rustOptions: RustOptions = RustOptions(),
         skipIDs: [String] = [],
@@ -66,6 +69,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
         }
         self.enabledModules = moduleSet.sorted()
         self.externalVolumePath = externalVolumePath
+        self.externalVolumeUUID = externalVolumePath != nil ? externalVolumeUUID : nil
         self.gpuWiredLimitGiB = gpuWiredLimitGiB
         self.rustOptions = sanitizedRust
         self.skipIDs = Array(Set(skipIDs)).sorted()
@@ -88,6 +92,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
         let preset = try c.decodeIfPresent(Preset.self, forKey: .preset)
         let rawModules = try c.decodeIfPresent([OptInModule].self, forKey: .enabledModules) ?? []
         let extPath = try c.decodeIfPresent(String.self, forKey: .externalVolumePath)
+        let extUUID = try c.decodeIfPresent(String.self, forKey: .externalVolumeUUID)
         let gpuGiB = try c.decodeIfPresent(Int.self, forKey: .gpuWiredLimitGiB)
         if let gpuGiB, (gpuGiB < 8 || gpuGiB > 512) {
             throw DecodingError.dataCorruptedError(
@@ -105,14 +110,10 @@ public struct HostManifest: Codable, Sendable, Equatable {
                 debugDescription: "rustOptions.cacheSizeGiB \(cacheGiB) out of supported range 1...2048."
             )
         }
-        let skipIDs = try c.decodeIfPresent([String].self, forKey: .skipIDs) ?? []
-        if let bad = RuleRegistry.validateRuleIDs(Set(skipIDs)).first {
-            throw DecodingError.dataCorruptedError(
-                forKey: .skipIDs,
-                in: c,
-                debugDescription: "Unknown rule ID '\(bad.unknown)' in manifest skipIDs."
-            )
-        }
+        let rawSkipIDs = try c.decodeIfPresent([String].self, forKey: .skipIDs) ?? []
+        let knownIDs = RuleRegistry.allRuleIDs()
+        // Ignore unknown rule IDs gracefully for forward compatibility across future devmac versions.
+        let skipIDs = rawSkipIDs.filter { knownIDs.contains($0) }
         let noShellRC = try c.decodeIfPresent(Bool.self, forKey: .noShellRC) ?? false
         let updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAtISO8601) ?? ""
 
@@ -122,6 +123,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
             preset: preset,
             enabledModules: rawModules,
             externalVolumePath: extPath,
+            externalVolumeUUID: extUUID,
             gpuWiredLimitGiB: gpuGiB,
             rustOptions: rustOpts,
             skipIDs: skipIDs,

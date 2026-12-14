@@ -6,6 +6,15 @@ final class MockCommandRunner: CommandRunner, @unchecked Sendable {
     struct Call: Equatable {
         let executable: String
         let arguments: [String]
+        let environment: [String: String]?
+        let timeoutSeconds: Double?
+
+        init(executable: String, arguments: [String], environment: [String: String]? = nil, timeoutSeconds: Double? = nil) {
+            self.executable = executable
+            self.arguments = arguments
+            self.environment = environment
+            self.timeoutSeconds = timeoutSeconds
+        }
     }
 
     private let lock = NSLock()
@@ -52,7 +61,7 @@ final class MockCommandRunner: CommandRunner, @unchecked Sendable {
         timeoutSeconds: Double?
     ) -> CommandResult {
         lock.lock()
-        _calls.append(Call(executable: executable, arguments: arguments))
+        _calls.append(Call(executable: executable, arguments: arguments, environment: environment, timeoutSeconds: timeoutSeconds))
         let h = handler
         lock.unlock()
         return h(executable, arguments)
@@ -65,6 +74,7 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     let currentUser: String = "testdev"
     var loginShellPath: String = "/bin/zsh"
     var envVars: [String: String] = [:]
+    var failWritesAtPaths: Set<String> = []
     private let fm = FileManager.default
 
     init() throws {
@@ -104,6 +114,18 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         (try? fm.destinationOfSymbolicLink(atPath: mapPath(path))) != nil
     }
 
+    func symlinkDestination(atPath path: String) -> String? {
+        try? fm.destinationOfSymbolicLink(atPath: mapPath(path))
+    }
+
+    func posixPermissions(atPath path: String) -> Int? {
+        guard let attrs = try? fm.attributesOfItem(atPath: mapPath(path)),
+              let perms = attrs[.posixPermissions] as? NSNumber else {
+            return nil
+        }
+        return perms.intValue & 0o777
+    }
+
     func isWritable(atPath path: String) -> Bool {
         fm.isWritableFile(atPath: mapPath(path))
     }
@@ -117,14 +139,24 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     private func resolveWriteTarget(_ path: String) -> URL {
-        let mapped = mapPath(path)
-        if (try? fm.destinationOfSymbolicLink(atPath: mapped)) != nil {
-            return URL(fileURLWithPath: mapped).resolvingSymlinksInPath()
+        var current = URL(fileURLWithPath: mapPath(path))
+        for _ in 0..<16 {
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: current.path) else {
+                break
+            }
+            if dest.hasPrefix("/") {
+                current = URL(fileURLWithPath: dest).standardizedFileURL
+            } else {
+                current = current.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
+            }
         }
-        return URL(fileURLWithPath: mapped)
+        return current
     }
 
     func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {
+        if failWritesAtPaths.contains(path) {
+            throw NSError(domain: "DevMacTests", code: 5, userInfo: [NSLocalizedDescriptionKey: "Simulated write failure at \(path)"])
+        }
         let url = resolveWriteTarget(path)
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)
@@ -134,6 +166,9 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     func writeData(_ data: Data, toPath path: String) throws {
+        if failWritesAtPaths.contains(path) {
+            throw NSError(domain: "DevMacTests", code: 5, userInfo: [NSLocalizedDescriptionKey: "Simulated write failure at \(path)"])
+        }
         let url = resolveWriteTarget(path)
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)

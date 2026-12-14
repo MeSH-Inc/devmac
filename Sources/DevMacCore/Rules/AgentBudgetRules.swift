@@ -105,15 +105,30 @@ public struct AgentWorktreesRootRule: SettingRule {
         let (expectedBody, activeRoot, localDir) = renderBody(context: context)
         let dirExists = context.fs.isDirectory(atPath: activeRoot) && context.fs.isDirectory(atPath: localDir)
         let envOK = RuleHelpers.shellEnvSectionMatches(section: "agent-worktrees", expectedBody: expectedBody, preFormatted: true, context: context)
-        let localTMExcluded = !context.fs.isDirectory(atPath: localDir)
-            || context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]")
-        if dirExists && envOK && localTMExcluded {
+        let tmProbe: TMExclusionProbe = context.fs.isDirectory(atPath: localDir)
+            ? RuleHelpers.probeTimeMachineExclusion(localDir, runner: context.runner)
+            : .excluded
+        if dirExists && envOK && tmProbe == .excluded {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent worktrees root ready at \(activeRoot) (DEVMAC_WORKTREES_DIR active).")
+        }
+        if case .unknown(let err) = tmProbe, dirExists && envOK {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Agent worktrees root ready at \(activeRoot), but Time Machine exclusion status of \(localDir) could not be probed (\(err)).",
+                remediation: "Inspect `tmutil isexcluded \"\(localDir)\"`."
+            )
+        }
+        let tmDesc: String
+        switch tmProbe {
+        case .excluded: tmDesc = "excluded"
+        case .included: tmDesc = "included"
+        case .unknown: tmDesc = "unknown"
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Agent worktrees root at \(activeRoot) is not fully configured (exists=\(dirExists ? "yes" : "no"), env=\(envOK ? "ok" : "needs-update"), tm=\(localTMExcluded ? "excluded" : "included")).",
+            detail: "Agent worktrees root at \(activeRoot) is not fully configured (exists=\(dirExists ? "yes" : "no"), env=\(envOK ? "ok" : "needs-update"), tm=\(tmDesc)).",
             remediation: "Run `devmac apply --agent-budget`."
         )
     }
@@ -165,7 +180,17 @@ public struct AgentWorktreesRootRule: SettingRule {
                     records: &records
                 )
             }
-            if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]") {
+            switch RuleHelpers.probeTimeMachineExclusion(localDir, runner: context.runner) {
+            case .excluded:
+                break
+            case .unknown(let err):
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Created worktrees root, but could not verify prior Time Machine status of \(localDir) (\(err)); refusing to mutate without exact rollback state."
+                )
+            case .included:
                 let tmRes = context.runner.run("/usr/bin/tmutil", ["addexclusion", localDir])
                 guard tmRes.succeeded else {
                     return ActionOutcome(

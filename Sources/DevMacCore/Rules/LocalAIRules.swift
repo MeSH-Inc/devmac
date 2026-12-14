@@ -115,10 +115,12 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 "restoreSysctl": "iogpu.wired_limit_mb=\(prior)",
             ]
             if existed {
+                try RuleHelpers.ensureBackupDirectory(context: context)
                 let backupPath = "\(context.backupDirectory)/Library__LaunchDaemons__\(Self.launchDaemonLabel).plist.bak"
                 let data = try context.fs.readData(atPath: Self.launchDaemonPath)
                 try context.fs.writeData(data, toPath: backupPath)
                 revertPayload["backupPath"] = backupPath
+                revertPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
             }
 
             let plistXML = try Self.plistContent(limitMiB: targetMiB)
@@ -129,6 +131,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
             guard install.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
             }
+            revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
             // Record revert immediately after install succeeds so any subsequent bootstrap/sysctl failure still has a valid receipt!
             records.append(RevertRecord(
                 ruleID: metadata.id,
@@ -136,6 +139,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 summary: existed ? "Restore prior \(Self.launchDaemonPath) and iogpu.wired_limit_mb=\(prior)" : "Unload \(Self.launchDaemonPath) and restore iogpu.wired_limit_mb=\(prior)",
                 payload: revertPayload
             ))
+            try? context.persistRecords(records)
 
             _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
@@ -192,9 +196,18 @@ public struct LocalAIModelOffloadRule: SettingRule {
     public func audit(context: SettingContext) -> AuditReportItem {
         let (expectedBody, activeRoot, localModels) = renderBody(context: context)
         let configured = RuleHelpers.shellEnvSectionMatches(section: "local-ai-models", expectedBody: expectedBody, preFormatted: true, context: context)
-        let localTMExcluded = !context.fs.isDirectory(atPath: localModels)
-            || context.runner.run("/usr/bin/tmutil", ["isexcluded", localModels]).stdout.contains("[Excluded]")
-        if configured && localTMExcluded {
+        let tmProbe: TMExclusionProbe = context.fs.isDirectory(atPath: localModels)
+            ? RuleHelpers.probeTimeMachineExclusion(localModels, runner: context.runner)
+            : .excluded
+        if case .unknown(let err) = tmProbe, configured {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Model offload env is active, but Time Machine status of \(localModels) could not be probed (\(err)).",
+                remediation: "Inspect `tmutil isexcluded \"\(localModels)\"`."
+            )
+        }
+        if configured && tmProbe == .excluded {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
@@ -219,7 +232,12 @@ public struct LocalAIModelOffloadRule: SettingRule {
             }
         }
         let (body, activeRoot, localModels) = renderBody(context: context)
-        let cmds = ["Write mount-aware OLLAMA_MODELS & HF_HUB_CACHE to \(context.shellEnvFile) (\(activeRoot))"]
+        let targetDirs = ["\(activeRoot)/ollama", "\(activeRoot)/huggingface-hub", localModels]
+        let cmds = [
+            "mkdir -p \"\(activeRoot)/ollama\" \"\(activeRoot)/huggingface-hub\" \"\(localModels)\"",
+            "Write mount-aware OLLAMA_MODELS & HF_HUB_CACHE to \(context.shellEnvFile) (\(activeRoot))",
+            "tmutil addexclusion \"\(localModels)\"",
+        ]
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -230,8 +248,17 @@ public struct LocalAIModelOffloadRule: SettingRule {
             )
         }
         do {
-            try context.fs.createDirectory(atPath: "\(activeRoot)/ollama")
-            try context.fs.createDirectory(atPath: "\(activeRoot)/huggingface-hub")
+            for dir in targetDirs {
+                if !context.fs.isDirectory(atPath: dir) {
+                    try context.fs.createDirectory(atPath: dir)
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .removeDirectoryIfEmpty,
+                        summary: "Remove \(dir) if empty",
+                        payload: ["path": dir]
+                    ))
+                }
+            }
             if !RuleHelpers.shellEnvSectionMatches(section: "local-ai-models", expectedBody: body, preFormatted: true, context: context) {
                 _ = try RuleHelpers.upsertShellEnvSection(
                     ruleID: metadata.id,
@@ -243,8 +270,17 @@ public struct LocalAIModelOffloadRule: SettingRule {
                     records: &records
                 )
             }
-            try context.fs.createDirectory(atPath: localModels)
-            if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localModels]).stdout.contains("[Excluded]") {
+            switch RuleHelpers.probeTimeMachineExclusion(localModels, runner: context.runner) {
+            case .excluded:
+                break
+            case .unknown(let err):
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Configured model offload env, but could not verify prior Time Machine exclusion state of \(localModels) (\(err)); refusing to mutate without exact rollback state."
+                )
+            case .included:
                 let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", localModels])
                 guard res.succeeded else {
                     return ActionOutcome(

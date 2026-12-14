@@ -74,48 +74,102 @@ public struct DevToolsSecurityRule: SettingRule {
 
     public init() {}
 
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let dts = context.runner.run("/usr/sbin/DevToolsSecurity", ["-status"])
-        let enabled = dts.stdout.lowercased().contains("enabled")
-        let grp = context.runner.run("/usr/sbin/dseditgroup", ["-o", "checkmember", "-m", context.fs.currentUser, "_developer"])
-        let inGroup = grp.stdout.lowercased().contains("yes ")
+    private enum TriState: Equatable {
+        case enabled
+        case disabled
+        case unknown(String)
+    }
 
-        if enabled && inGroup {
+    private func probeDevToolsSecurity(runner: CommandRunner) -> TriState {
+        let dts = runner.run("/usr/sbin/DevToolsSecurity", ["-status"])
+        guard dts.succeeded else {
+            let err = dts.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .unknown(err.isEmpty ? "DevToolsSecurity -status exited \(dts.exitCode)" : err)
+        }
+        let lower = dts.stdout.lowercased()
+        if lower.contains("enabled") { return .enabled }
+        if lower.contains("disabled") { return .disabled }
+        return .unknown("unrecognized DevToolsSecurity output: '\(dts.stdout.trimmingCharacters(in: .whitespacesAndNewlines))'")
+    }
+
+    private func probeDeveloperGroup(context: SettingContext) -> TriState {
+        let grp = context.runner.run("/usr/sbin/dseditgroup", ["-o", "checkmember", "-m", context.fs.currentUser, "_developer"])
+        guard grp.succeeded else {
+            let err = grp.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .unknown(err.isEmpty ? "dseditgroup checkmember exited \(grp.exitCode)" : err)
+        }
+        let lower = grp.stdout.lowercased()
+        if lower.contains("yes ") { return .enabled }
+        if lower.contains("no ") { return .disabled }
+        return .unknown("unrecognized dseditgroup output: '\(grp.stdout.trimmingCharacters(in: .whitespacesAndNewlines))'")
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let dtsState = probeDevToolsSecurity(runner: context.runner)
+        let grpState = probeDeveloperGroup(context: context)
+
+        if dtsState == .enabled && grpState == .enabled {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "DevToolsSecurity is enabled and \(context.fs.currentUser) is in _developer.")
         }
         var missing: [String] = []
-        if !enabled { missing.append("DevToolsSecurity is disabled") }
-        if !inGroup { missing.append("\(context.fs.currentUser) is not in _developer group") }
+        var unknowns: [String] = []
+        switch dtsState {
+        case .enabled: break
+        case .disabled: missing.append("DevToolsSecurity is disabled")
+        case .unknown(let msg): unknowns.append("DevToolsSecurity status unknown (\(msg))")
+        }
+        switch grpState {
+        case .enabled: break
+        case .disabled: missing.append("\(context.fs.currentUser) is not in _developer group")
+        case .unknown(let msg): unknowns.append("_developer group membership unknown (\(msg))")
+        }
+        if !unknowns.isEmpty && missing.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: unknowns.joined(separator: "; "),
+                remediation: "Inspect `DevToolsSecurity -status` and `dseditgroup -o checkmember -m \(context.fs.currentUser) _developer`."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: missing.joined(separator: "; "),
+            detail: (missing + unknowns).joined(separator: "; "),
             remediation: "sudo DevToolsSecurity -enable && sudo dseditgroup -o edit -a \(context.fs.currentUser) -t user _developer"
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let dts = context.runner.run("/usr/sbin/DevToolsSecurity", ["-status"])
-        let alreadyEnabled = dts.stdout.lowercased().contains("enabled")
-        let grp = context.runner.run("/usr/sbin/dseditgroup", ["-o", "checkmember", "-m", context.fs.currentUser, "_developer"])
-        let grpOut = grp.stdout.lowercased()
-        let alreadyInGroup = grpOut.contains("yes ")
-        let confirmedNotInGroup = grpOut.contains("no ")
+        let dtsState = probeDevToolsSecurity(runner: context.runner)
+        let grpState = probeDeveloperGroup(context: context)
 
-        if alreadyEnabled && alreadyInGroup {
+        if dtsState == .enabled && grpState == .enabled {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "DevToolsSecurity and _developer membership already configured.")
         }
         guard context.allowSudo else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
+        var unknownErrors: [String] = []
+        if case .unknown(let msg) = dtsState {
+            unknownErrors.append("Cannot verify prior DevToolsSecurity state (\(msg)); refusing to mutate without exact rollback state.")
+        }
+        if case .unknown(let msg) = grpState {
+            unknownErrors.append("Cannot verify prior _developer group membership (\(msg)); refusing to mutate without exact rollback state.")
+        }
+        if !unknownErrors.isEmpty {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: unknownErrors.joined(separator: " "))
+        }
+
+        let needsEnable = (dtsState == .disabled)
+        let needsGroupAdd = (grpState == .disabled)
         var cmds: [String] = []
-        if !alreadyEnabled { cmds.append("sudo DevToolsSecurity -enable") }
-        if !alreadyInGroup { cmds.append("sudo dseditgroup -o edit -a \(context.fs.currentUser) -t user _developer") }
+        if needsEnable { cmds.append("sudo DevToolsSecurity -enable") }
+        if needsGroupAdd { cmds.append("sudo dseditgroup -o edit -a \(context.fs.currentUser) -t user _developer") }
 
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable DevToolsSecurity / _developer group.", commands: cmds)
         }
-        if !alreadyEnabled {
+        if needsEnable {
             let r1 = context.runner.runSudo("/usr/sbin/DevToolsSecurity", ["-enable"])
             guard r1.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
@@ -126,20 +180,19 @@ public struct DevToolsSecurityRule: SettingRule {
                 summary: "Restore DevToolsSecurity to disabled",
                 payload: ["priorEnabled": "false"]
             ))
+            try? context.persistRecords(records)
         }
-        if !alreadyInGroup {
+        if needsGroupAdd {
             let r2 = context.runner.runSudo("/usr/sbin/dseditgroup", ["-o", "edit", "-a", context.fs.currentUser, "-t", "user", "_developer"])
             guard r2.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
             }
-            if confirmedNotInGroup {
-                records.append(RevertRecord(
-                    ruleID: metadata.id,
-                    kind: .groupMembershipRestore,
-                    summary: "Remove \(context.fs.currentUser) from _developer group",
-                    payload: ["user": context.fs.currentUser, "group": "_developer"]
-                ))
-            }
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .groupMembershipRestore,
+                summary: "Remove \(context.fs.currentUser) from _developer group",
+                payload: ["user": context.fs.currentUser, "group": "_developer"]
+            ))
         }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled DevToolsSecurity and verified _developer group membership.", commands: cmds)
     }
@@ -242,9 +295,11 @@ public struct TouchIDSudoRule: SettingRule {
                     )
                 }
                 priorContent = decoded
+                try RuleHelpers.ensureBackupDirectory(context: context)
                 let backupPath = "\(context.backupDirectory)/sudo_local.bak"
                 try context.fs.writeData(rawData, toPath: backupPath)
                 payload["backupPath"] = backupPath
+                payload["backupSHA256"] = RuleHelpers.sha256Hex(of: rawData)
             }
             var pamLines = ["# sudo_local: managed by devmac (survives macOS updates)"]
             if let reattachPath = pamReattach {
@@ -259,6 +314,7 @@ public struct TouchIDSudoRule: SettingRule {
             guard res.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
             }
+            payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(finalContent.utf8))
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .sudoLocalRestore,

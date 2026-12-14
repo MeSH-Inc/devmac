@@ -324,6 +324,11 @@ final class Round2HardeningTests: XCTestCase {
                 return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "")
             }
             if exe == "/usr/bin/sudo" {
+                if args.contains("/usr/bin/install"), args.count >= 10 {
+                    if let srcData = try? fs.readData(atPath: args[8]) {
+                        try? fs.writeData(srcData, toPath: args[9])
+                    }
+                }
                 if args.contains("/usr/sbin/DevToolsSecurity") { dtsEnabled = args.contains("-enable") }
                 if args.contains("/usr/sbin/dseditgroup") && args.contains("-a") { inDevGroup = true }
                 if args.contains("/usr/sbin/dseditgroup") && args.contains("-d") {

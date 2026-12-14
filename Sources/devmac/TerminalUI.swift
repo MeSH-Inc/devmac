@@ -83,22 +83,21 @@ enum TerminalUI {
     static func printStatus(_ snap: HostStatusSnapshot) {
         printBanner(hardware: snap.hardware)
 
-        print(bold("== Declared Host Posture =="))
-        if let path = snap.manifestPath, let m = snap.manifest {
+        print(bold("== Effective Host Posture =="))
+        if let path = snap.manifestPath {
             print("  Manifest:   \(green(path))")
-            let presetTag = m.preset.map { "  preset=\(cyan($0.rawValue))" } ?? ""
-            print("  Profile:    \(cyan(m.profile.rawValue))  role=\(cyan(m.role.rawValue))\(presetTag)")
-            let modList = m.enabledModules.isEmpty ? dim("(none)") : yellow(m.enabledModules.map(\.cliFlag).joined(separator: ", "))
-            print("  Modules:    \(modList)")
-            if let ext = m.externalVolumePath {
-                print("  Ext APFS:   \(cyan(ext))")
-            }
-            if !m.skipIDs.isEmpty {
-                print("  Skipped:    \(dim(m.skipIDs.joined(separator: ", ")))")
-            }
         } else {
-            print("  Manifest:   \(dim("none saved yet (run `devmac wizard` or `devmac apply` to save ~/.config/devmac/profile.json)"))")
-            print("  Active audit baseline: \(cyan(snap.audit.profile.rawValue)) (role=\(snap.audit.role.rawValue))")
+            print("  Manifest:   \(dim("none loaded (run `devmac wizard` or `devmac apply` to save ~/.config/devmac/profile.json)"))")
+        }
+        let presetTag = snap.audit.preset.map { "  preset=\(cyan($0.rawValue))" } ?? ""
+        print("  Profile:    \(cyan(snap.audit.profile.rawValue))  role=\(cyan(snap.audit.role.rawValue))\(presetTag)")
+        let modList = snap.audit.enabledModules.isEmpty ? dim("(none)") : yellow(snap.audit.enabledModules.map(\.cliFlag).joined(separator: ", "))
+        print("  Modules:    \(modList)")
+        if let ext = snap.externalOffload.configuredVolume {
+            print("  Ext APFS:   \(cyan(ext))")
+        }
+        if let m = snap.manifest, !m.skipIDs.isEmpty {
+            print("  Skipped:    \(dim(m.skipIDs.joined(separator: ", ")))")
         }
 
         print("")
@@ -119,6 +118,9 @@ enum TerminalUI {
 
         print("")
         print(bold("== External APFS Offload =="))
+        if let warn = snap.externalOffload.stateWarning {
+            print("  \(red("Warning:"))    \(red(warn))")
+        }
         if let vol = snap.externalOffload.configuredVolume {
             let mountBadge = snap.externalOffload.volumeMounted ? green("MOUNTED") : red("UNMOUNTED")
             let pauseNote = snap.externalOffload.isPaused ? yellow(" [PAUSED -> local fallback]") : ""
@@ -229,6 +231,9 @@ enum TerminalUI {
             print("  External volume:  \(bold(vol)) (\(mountBadge))")
         } else {
             print("  External volume:  \(dim("(none configured)"))")
+        }
+        if let warn = st.stateWarning {
+            print("  \(red("Warning:"))          \(red(warn))")
         }
         print("  Paused state:     \(st.isPaused ? yellow("PAUSED (using local ~/DevBuild.noindex fallback)") : green("active"))")
         print("")
@@ -404,12 +409,18 @@ enum TerminalUI {
         let mode: String
         if summary.dryRun {
             mode = yellow("DRY-RUN REVERT PREVIEW")
-        } else if summary.outcomes.contains(where: { $0.status == .failed }) {
+        } else if summary.failedCount > 0 {
             mode = red("REVERT FAILED")
-        } else if summary.outcomes.contains(where: { $0.status == .warning }) {
+        } else if summary.conflictCount > 0 {
             mode = magenta("REVERT INCOMPLETE (manual edit conflict)")
-        } else if summary.outcomes.contains(where: { $0.status == .skipped }) {
-            mode = yellow("REVERT PARTIAL (sudo steps skipped)")
+        } else if summary.deferredSudoCount > 0 && summary.deferredUnmountedCount > 0 {
+            mode = yellow("REVERT PARTIAL (sudo & unmounted volume steps deferred)")
+        } else if summary.deferredSudoCount > 0 {
+            mode = yellow("REVERT PARTIAL (sudo steps deferred)")
+        } else if summary.deferredUnmountedCount > 0 {
+            mode = yellow("REVERT PARTIAL (unmounted volume steps deferred)")
+        } else if summary.preservedDirectoryCount > 0 {
+            mode = green("REVERT COMPLETE") + dim(" (\(summary.preservedDirectoryCount) non-empty dir preserved)")
         } else {
             mode = green("REVERT COMPLETE")
         }

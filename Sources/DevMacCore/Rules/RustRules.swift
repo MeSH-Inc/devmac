@@ -141,6 +141,11 @@ public struct RustCargoConfigRule: SettingRule {
         case .unreadable(let err):
             return AuditReportItem(metadata: metadata, status: .error, detail: err)
         }
+        do {
+            try ManagedBlock.validate(section: "rust", in: existing)
+        } catch {
+            return AuditReportItem(metadata: metadata, status: .error, detail: "\(context.cargoConfigFile): \(error.localizedDescription)")
+        }
         let cargoVer = Self.detectCargoVersion(runner: context.runner)
         let resolved = Self.resolveRoutingMode(
             requested: context.rustOptions.routingMode,
@@ -287,12 +292,16 @@ public struct RustCargoConfigRule: SettingRule {
         }
 
         let updatedConfig: String
-        if !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge {
-            // Preserve all unrelated user TOML tables ([net], [alias], [target.*], etc.) while replacing only conflicting tables.
-            let preserved = ManagedBlock.removeConflictingTOMLTables(Set(conflicts), ignoringSection: "rust", from: existing)
-            updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: preserved)
-        } else {
-            updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: existing)
+        do {
+            if !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge {
+                // Preserve all unrelated user TOML tables ([net], [alias], [target.*], etc.) while replacing only conflicting tables.
+                let preserved = try ManagedBlock.removeConflictingTOMLTablesChecked(Set(conflicts), ignoringSection: "rust", from: existing)
+                updatedConfig = try ManagedBlock.safeUpsert(section: "rust", body: rendered.toml, in: preserved)
+            } else {
+                updatedConfig = try ManagedBlock.safeUpsert(section: "rust", body: rendered.toml, in: existing)
+            }
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "\(context.cargoConfigFile): \(error.localizedDescription)")
         }
 
         let wrapperPath = context.fs.expandTilde("~/.local/bin/devmac-cargo")
@@ -338,7 +347,7 @@ public struct RustCargoConfigRule: SettingRule {
                     path: context.cargoConfigFile,
                     content: updatedConfig,
                     managedSection: "rust",
-                    summary: "Restore ~/.cargo/config.toml",
+                    summary: "Restore \(context.cargoConfigFile)",
                     context: context,
                     records: &records
                 )
@@ -612,7 +621,15 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         }
 
         do {
-            try context.fs.createDirectory(atPath: cacheDir)
+            if !context.fs.isDirectory(atPath: cacheDir) {
+                try context.fs.createDirectory(atPath: cacheDir)
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .removeDirectoryIfEmpty,
+                    summary: "Remove \(cacheDir) if empty",
+                    payload: ["path": cacheDir]
+                ))
+            }
             if !envMatches {
                 _ = try RuleHelpers.upsertShellEnvSection(
                     ruleID: metadata.id,
@@ -623,37 +640,58 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     dryRun: false,
                     records: &records
                 )
+                try? context.persistRecords(records)
             }
 
-            if let plist = expectedPlist {
-                try context.fs.createDirectory(atPath: privateTmpDir, posixPermissions: 0o700)
-                if plistNeedsWrite {
-                    try RuleHelpers.writeManagedFile(
+            if let plist = expectedPlist, (plistNeedsWrite || needsBootstrap) {
+                if !context.fs.isDirectory(atPath: privateTmpDir) {
+                    try context.fs.createDirectory(atPath: privateTmpDir, posixPermissions: 0o700)
+                    records.append(RevertRecord(
                         ruleID: metadata.id,
-                        path: agentPath,
-                        content: plist,
-                        summary: "Restore or remove sccache LaunchAgent plist",
-                        context: context,
-                        records: &records
-                    )
+                        kind: .removeDirectoryIfEmpty,
+                        summary: "Remove \(privateTmpDir) if empty",
+                        payload: ["path": privateTmpDir]
+                    ))
                 }
+                let existed = context.fs.fileExists(atPath: agentPath)
+                var agentPayload: [String: String] = [
+                    "path": agentPath,
+                    "label": Self.sccacheAgentLabel,
+                    "existed": existed ? "true" : "false",
+                    "priorLoaded": agentLoaded ? "true" : "false",
+                    "fileChanged": plistNeedsWrite ? "true" : "false",
+                    "manageFile": "true",
+                ]
+                if plistNeedsWrite {
+                    if existed {
+                        try RuleHelpers.ensureBackupDirectory(context: context)
+                        let backupPath = "\(context.backupDirectory)/\(Self.sccacheAgentLabel).plist.bak"
+                        let priorData = try context.fs.readData(atPath: agentPath)
+                        try context.fs.writeData(priorData, toPath: backupPath)
+                        agentPayload["backupPath"] = backupPath
+                        agentPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: priorData)
+                    }
+                    try context.fs.writeString(plist, toPath: agentPath)
+                    let postData = (try? context.fs.readData(atPath: agentPath)) ?? Data(plist.utf8)
+                    agentPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
+                }
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .launchAgentRemove,
+                    summary: plistNeedsWrite ? "Unload and restore or remove \(agentPath)" : "Unload LaunchAgent \(Self.sccacheAgentLabel)",
+                    payload: agentPayload
+                ))
+                try? context.persistRecords(records)
+
                 if needsBootstrap {
                     _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.sccacheAgentLabel)"])
                     let boot = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", agentPath])
-                    if plistNeedsWrite {
-                        records.append(RevertRecord(
-                            ruleID: metadata.id,
-                            kind: .launchAgentRemove,
-                            summary: "Unload and remove \(agentPath)",
-                            payload: ["path": agentPath, "label": Self.sccacheAgentLabel]
-                        ))
-                    }
                     guard boot.succeeded else {
                         return ActionOutcome(
                             ruleID: metadata.id,
                             title: metadata.title,
                             status: .failed,
-                            detail: "Wrote \(agentPath) but `launchctl bootstrap` failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)"
+                            detail: "Configured \(agentPath) but `launchctl bootstrap` failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)"
                         )
                     }
                 }
@@ -787,13 +825,21 @@ public enum RustExternalManager {
 
     public static func status(fs: FileSystemProviding, runner: CommandRunner) -> RustExternalStatus {
         let cargoVer = RustCargoConfigRule.detectCargoVersion(runner: runner).map { "\($0.major).\($0.minor).\($0.patch)" }
-        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         let toml = (try? fs.readString(atPath: cargoPath)) ?? ""
         let activeBuildDir = extractBuildDirLine(from: toml)
         let pausedVal = ExternalOffloadManager.loadPausedState(fs: fs)?.cargoBuildDir
 
         var mounted: Bool? = nil
-        if let dir = activeBuildDir ?? pausedVal, dir.hasPrefix("/Volumes/") {
+        let externalPath: String?
+        if let active = activeBuildDir, active.hasPrefix("/Volumes/") {
+            externalPath = active
+        } else if let paused = pausedVal, paused.hasPrefix("/Volumes/") {
+            externalPath = paused
+        } else {
+            externalPath = nil
+        }
+        if let dir = externalPath {
             let comps = dir.split(separator: "/")
             if comps.count >= 2 {
                 let volPath = "/Volumes/\(comps[1])"

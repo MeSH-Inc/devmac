@@ -104,7 +104,7 @@ final class V04OptionalLayersTests: XCTestCase {
         let validPubKey = try String(contentsOfFile: keyBase + ".pub", encoding: .utf8)
 
         var installedDropIn: String? = nil
-        var sshdEffectiveOutput = "passwordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\n"
+        var sshdEffectiveOutput = "pubkeyauthentication yes\npasswordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\n"
 
         let runner = MockCommandRunner { exe, args in
             if exe == "/bin/launchctl", args == ["print", "system/com.openssh.sshd"] {
@@ -209,8 +209,11 @@ final class V04OptionalLayersTests: XCTestCase {
             if exe == "/usr/sbin/sysctl", args == ["-n", "iogpu.wired_limit_mb"] {
                 return CommandResult(exitCode: 0, stdout: "0\n", stderr: "")
             }
-            if exe == "/usr/bin/sudo", args.contains("/usr/bin/install"), args.count >= 9 {
-                installedData = try? fs.readData(atPath: args[8])
+            if exe == "/usr/bin/sudo", args.contains("/usr/bin/install"), args.count >= 10 {
+                if let srcData = try? fs.readData(atPath: args[8]) {
+                    installedData = srcData
+                    try? fs.writeData(srcData, toPath: args[9])
+                }
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if exe == "/usr/bin/sudo", args.contains("/usr/sbin/sysctl") {

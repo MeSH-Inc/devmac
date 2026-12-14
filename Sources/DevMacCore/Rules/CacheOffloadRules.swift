@@ -90,17 +90,25 @@ public struct MultiStackCacheOffloadRule: SettingRule {
 
         let (body, activeRoot) = renderBody(context: context)
         let goBin = context.runner.which("go")
+        let goState: PersistedGoEnvMapResult? = goBin.map { RuleHelpers.inspectPersistedGoEnv(goBin: $0, runner: context.runner, fs: context.fs) }
         var cmds = ["Write mount-aware cache env block to \(context.shellEnvFile) (root: \(activeRoot))"]
-        if goBin != nil {
+        if case .values(_, let map) = goState,
+           (map["GOCACHE"] != "\(activeRoot)/go/build" || map["GOMODCACHE"] != "\(activeRoot)/go/mod") {
             cmds.append("go env -w GOCACHE=\"\(activeRoot)/go/build\" GOMODCACHE=\"\(activeRoot)/go/mod\"")
         }
 
         if dryRun {
+            let goNote: String
+            if case .disabled = goState {
+                goNote = " (GOENV=off: shell exports only, skipping `go env -w`)"
+            } else {
+                goNote = ""
+            }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would route Go, uv (APFS clone), pip, npm, bun, Playwright & Homebrew caches to \(activeRoot) with automatic local fallback (pnpm hardlink store preserved).",
+                detail: "Would route Go, uv (APFS clone), pip, npm, bun, Playwright & Homebrew caches to \(activeRoot) with automatic local fallback (pnpm hardlink store preserved)\(goNote).",
                 commands: cmds
             )
         }
@@ -108,7 +116,16 @@ public struct MultiStackCacheOffloadRule: SettingRule {
         do {
             for item in Self.cacheExports {
                 if let sub = item.subpath {
-                    try context.fs.createDirectory(atPath: "\(activeRoot)/\(sub)")
+                    let dir = "\(activeRoot)/\(sub)"
+                    if !context.fs.isDirectory(atPath: dir) {
+                        try context.fs.createDirectory(atPath: dir)
+                        records.append(RevertRecord(
+                            ruleID: metadata.id,
+                            kind: .removeDirectoryIfEmpty,
+                            summary: "Remove \(dir) if empty",
+                            payload: ["path": dir]
+                        ))
+                    }
                 }
             }
             if !RuleHelpers.shellEnvSectionMatches(section: "caches", expectedBody: body, preFormatted: true, context: context) {
@@ -124,18 +141,19 @@ public struct MultiStackCacheOffloadRule: SettingRule {
             }
 
             var goDisabledNote = ""
-            if let goBin {
-                switch RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: context.runner, fs: context.fs) {
+            if let goBin, let goState {
+                switch goState {
                 case .unreadable(let err):
                     return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Refusing to mutate Go env: \(err)")
                 case .disabled:
                     goDisabledNote = " (GOENV=off: skipped `go env -w`)"
                 case .values(let goEnvPath, let map):
+                    let goEnv = RuleHelpers.goCommandEnvironment(goEnvOverride: goEnvPath)
                     for (key, sub) in [("GOCACHE", "go/build"), ("GOMODCACHE", "go/mod")] {
                         let prior = map[key]
                         let target = "\(activeRoot)/\(sub)"
                         if prior != target {
-                            let res = context.runner.run(goBin, ["env", "-w", "\(key)=\(target)"])
+                            let res = context.runner.run(goBin, arguments: ["env", "-w", "\(key)=\(target)"], environment: goEnv, timeoutSeconds: 15)
                             if res.succeeded {
                                 records.append(RevertRecord(
                                     ruleID: metadata.id,
@@ -247,7 +265,16 @@ public struct CMakeCompilerLauncherRule: SettingRule {
         }
         do {
             if launcher.name == "ccache" {
-                try context.fs.createDirectory(atPath: "\(extCacheRoot ?? localCacheRoot)/ccache")
+                let ccacheDir = "\(extCacheRoot ?? localCacheRoot)/ccache"
+                if !context.fs.isDirectory(atPath: ccacheDir) {
+                    try context.fs.createDirectory(atPath: ccacheDir)
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .removeDirectoryIfEmpty,
+                        summary: "Remove \(ccacheDir) if empty",
+                        payload: ["path": ccacheDir]
+                    ))
+                }
             }
             _ = try RuleHelpers.upsertShellEnvSection(
                 ruleID: metadata.id,

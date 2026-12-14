@@ -165,7 +165,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .agentBudget:
             return "Cross-toolchain multi-agent thread caps (Go/OMP/Make/CMake/uv), Worktrees.noindex root & maxproc/zombie-browser audit"
         case .netDev:
-            return "Localhost socket tuning (somaxconn=4096, wider ephemeral ports), ~/.ssh/config.d multiplexing + Keychain & .local mDNS audit"
+            return "Localhost socket tuning (somaxconn=4096, wider ephemeral ports), ~/.config/devmac/ssh_mux.conf multiplexing + Keychain & .local mDNS audit"
         case .gitPro:
             return "Background `git maintenance`, histogram diffs, zdiff3 conflict markers, rerere, fetch.prune & osxkeychain/SSH-signing audit"
         case .desktopQoL:
@@ -173,7 +173,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .quietCLI:
             return "Cross-ecosystem CLI telemetry & update-nag suppression (DO_NOT_TRACK=1, Next/Turbo/Expo/dotnet/pip/npm)"
         case .storageGC:
-            return "Weekly strictly disposable cache pruning LaunchAgent (uv/pnpm/cargo-sweep) logging to ~/.config/devmac/logs/gc.log"
+            return "Weekly strictly disposable cache pruning LaunchAgent (uv/pnpm store) logging to ~/.config/devmac/logs/gc.log"
         }
     }
 
@@ -212,7 +212,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .quietCLI:
             return "Exports ~12 opt-out env vars and hides CLI update banners."
         case .storageGC:
-            return "Weekly LaunchAgent prunes strictly disposable caches (uv, pnpm store, cargo-sweep); never removes brew formulas, simulators, or source files."
+            return "Weekly LaunchAgent prunes strictly disposable caches (uv, pnpm store); never removes brew formulas, simulators, or source files."
         }
     }
 

@@ -175,7 +175,14 @@ public struct GitMaintenanceRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All \(detected.count) workspace repo(s) already registered.")
         }
         let hadSchedule = hasExistingMaintenanceSchedule(fs: context.fs)
-        let cmds = (hadSchedule ? [] : ["git maintenance start"]) + pending.prefix(5).map { "git -C \"\($0)\" maintenance register" }
+        var cmds: [String] = []
+        for (idx, repo) in pending.prefix(5).enumerated() {
+            if !hadSchedule && idx == 0 {
+                cmds.append("git -C \"\(repo)\" maintenance start")
+            } else {
+                cmds.append("git -C \"\(repo)\" maintenance register")
+            }
+        }
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -192,14 +199,62 @@ public struct GitMaintenanceRule: SettingRule {
         var priorStrategies: [String] = []
         var failures: [String] = []
         var startedNewSchedule = false
+        var scheduleRepo: String? = nil
         var scheduleReady = hadSchedule
+        var seenCommonDirs = Set<String>()
+        var recordIndex: Int? = nil
+
+        func updateMaintenanceRecord() {
+            var payload: [String: String] = [
+                "repos": added.joined(separator: "\n"),
+                "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
+                "priorMaintenanceStrategy": priorStrategies.joined(separator: "\n"),
+                "stopSchedule": startedNewSchedule ? "true" : "false",
+            ]
+            if let scheduleRepo {
+                payload["scheduleRepo"] = scheduleRepo
+            }
+            let rec = RevertRecord(
+                ruleID: metadata.id,
+                kind: .gitMaintenanceUnregister,
+                summary: "Unregister \(added.count) repo(s) from git maintenance and restore maintenance.auto/strategy",
+                payload: payload
+            )
+            if let idx = recordIndex {
+                records[idx] = rec
+            } else {
+                recordIndex = records.count
+                records.append(rec)
+            }
+            try? context.persistRecords(records)
+        }
 
         for repo in pending {
-            // Snapshot repo-local `maintenance.auto` AND `maintenance.strategy` before `maintenance start|register` mutates them.
-            let priorAutoRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
-            let priorAuto = priorAutoRes.succeeded ? priorAutoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "__ABSENT__"
-            let priorStratRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
-            let priorStrat = priorStratRes.succeeded ? priorStratRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "__ABSENT__"
+            // Resolve git-common-dir so linked worktrees sharing one `.git/config` do not snapshot a prior sibling's mutated values.
+            let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+            let commonDirKey: String
+            if commonDirRes.succeeded {
+                let raw = commonDirRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                commonDirKey = raw.isEmpty ? repo : Self.canonicalRepoPath(raw)
+            } else {
+                commonDirKey = repo
+            }
+            let isFirstForCommonDir = !seenCommonDirs.contains(commonDirKey)
+
+            let priorAuto: String
+            let priorStrat: String
+            if isFirstForCommonDir {
+                let priorAutoRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
+                let rawAuto = priorAutoRes.succeeded ? priorAutoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                priorAuto = rawAuto.isEmpty ? "__ABSENT__" : rawAuto
+
+                let priorStratRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
+                let rawStrat = priorStratRes.succeeded ? priorStratRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                priorStrat = rawStrat.isEmpty ? "__ABSENT__" : rawStrat
+            } else {
+                priorAuto = "__SKIP__"
+                priorStrat = "__SKIP__"
+            }
 
             let useStart = !scheduleReady
             let args = useStart
@@ -207,29 +262,32 @@ public struct GitMaintenanceRule: SettingRule {
                 : ["-C", repo, "maintenance", "register"]
             let res = context.runner.run(gitBin, args)
             if res.succeeded {
+                seenCommonDirs.insert(commonDirKey)
                 added.append(repo)
-                priorAutos.append(priorAuto.isEmpty ? "__ABSENT__" : priorAuto)
-                priorStrategies.append(priorStrat.isEmpty ? "__ABSENT__" : priorStrat)
+                priorAutos.append(priorAuto)
+                priorStrategies.append(priorStrat)
                 if useStart {
                     startedNewSchedule = true
                     scheduleReady = true
+                    scheduleRepo = repo
                 }
+                updateMaintenanceRecord()
             } else {
+                // Reconcile any partial local config mutation if `maintenance start|register` failed midway.
+                if isFirstForCommonDir {
+                    if priorAuto == "__ABSENT__" {
+                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
+                    } else {
+                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
+                    }
+                    if priorStrat == "__ABSENT__" {
+                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
+                    } else {
+                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
+                    }
+                }
                 failures.append("\(repo): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
-        }
-        if !added.isEmpty {
-            records.append(RevertRecord(
-                ruleID: metadata.id,
-                kind: .gitMaintenanceUnregister,
-                summary: "Unregister \(added.count) repo(s) from git maintenance and restore maintenance.auto/strategy",
-                payload: [
-                    "repos": added.joined(separator: "\n"),
-                    "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
-                    "priorMaintenanceStrategy": priorStrategies.joined(separator: "\n"),
-                    "stopSchedule": startedNewSchedule ? "true" : "false",
-                ]
-            ))
         }
         if !failures.isEmpty {
             return ActionOutcome(

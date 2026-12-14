@@ -20,23 +20,14 @@ public struct GitMacOSPerfRule: SettingRule {
         ("feature.manyFiles", "true"),
     ]
 
-    private func readGitGlobal(_ key: String, runner: CommandRunner) -> String? {
-        let res = runner.run("/usr/bin/git", ["config", "--global", "--get", key])
+    private func readGitGlobal(_ key: String, gitBin: String, runner: CommandRunner) -> String? {
+        let res = runner.run(gitBin, ["config", "--global", "--get", key])
         guard res.succeeded else { return nil }
         return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func hasRealGit(runner: CommandRunner) -> Bool {
-        guard let gitPath = runner.which("git") else { return false }
-        // On a fresh Mac without Xcode CLT, /usr/bin/git is an Apple shim that triggers a GUI install dialog.
-        if gitPath == "/usr/bin/git" {
-            return XcodeCLTRule.isInstalled(runner: runner)
-        }
-        return true
-    }
-
     public func audit(context: SettingContext) -> AuditReportItem {
-        guard hasRealGit(runner: context.runner) else {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
             return AuditReportItem(
                 metadata: metadata,
                 status: .notApplicable,
@@ -45,7 +36,7 @@ public struct GitMacOSPerfRule: SettingRule {
         }
         var missing: [String] = []
         for entry in keys {
-            if readGitGlobal(entry.key, runner: context.runner)?.lowercased() != entry.value {
+            if readGitGlobal(entry.key, gitBin: gitBin, runner: context.runner)?.lowercased() != entry.value {
                 missing.append("\(entry.key)=\(entry.value)")
             }
         }
@@ -61,12 +52,12 @@ public struct GitMacOSPerfRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        guard hasRealGit(runner: context.runner) else {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "git / Xcode Command Line Tools not installed yet (`xcode-select --install`).")
         }
         var pending: [(key: String, value: String, prior: String?)] = []
         for entry in keys {
-            let prior = readGitGlobal(entry.key, runner: context.runner)
+            let prior = readGitGlobal(entry.key, gitBin: gitBin, runner: context.runner)
             if prior?.lowercased() != entry.value {
                 pending.append((entry.key, entry.value, prior))
             }
@@ -79,7 +70,7 @@ public struct GitMacOSPerfRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would set \(pending.count) global git performance settings.", commands: cmds)
         }
         for entry in pending {
-            let res = context.runner.run("/usr/bin/git", ["config", "--global", entry.key, entry.value])
+            let res = context.runner.run(gitBin, ["config", "--global", entry.key, entry.value])
             guard res.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr)
             }

@@ -43,7 +43,12 @@ public struct MaxFilesLimitRule: SettingRule {
         """
     }
 
-    private func currentLaunchdLimits(runner: CommandRunner) -> (soft: String, hard: String, softInt: Int?)? {
+    private static func parseLimitNumeric(_ raw: String) -> Int? {
+        if raw.lowercased() == "unlimited" { return Int.max }
+        return Int(raw)
+    }
+
+    private func currentLaunchdLimits(runner: CommandRunner) -> (soft: String, hard: String, softInt: Int?, hardInt: Int?)? {
         let res = runner.run("/bin/launchctl", ["limit", "maxfiles"])
         guard res.succeeded else { return nil }
         let tokens = res.stdout.split(whereSeparator: { $0.isWhitespace })
@@ -51,11 +56,7 @@ public struct MaxFilesLimitRule: SettingRule {
         guard tokens.count >= 3 else { return nil }
         let soft = String(tokens[1])
         let hard = String(tokens[2])
-        return (soft, hard, Int(soft))
-    }
-
-    private func currentLaunchdSoftLimit(runner: CommandRunner) -> Int? {
-        currentLaunchdLimits(runner: runner)?.softInt
+        return (soft, hard, Self.parseLimitNumeric(soft), Self.parseLimitNumeric(hard))
     }
 
     private func shellAlreadyRaisesUlimit(context: SettingContext) -> Bool {
@@ -73,39 +74,115 @@ public struct MaxFilesLimitRule: SettingRule {
         return false
     }
 
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let soft = currentLaunchdSoftLimit(runner: context.runner)
-        let daemonExists = context.fs.fileExists(atPath: Self.launchDaemonPath)
-        let shellSet = shellAlreadyRaisesUlimit(context: context)
+    private struct MaxFilesState {
+        let limits: (soft: String, hard: String, softInt: Int?, hardInt: Int?)?
+        let daemonExists: Bool
+        let daemonMatches: Bool
+        let daemonLoaded: Bool
+        let shellSet: Bool
 
-        if let s = soft, s >= Self.softLimit, shellSet {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "launchd maxfiles soft limit is \(s) and shell ulimit -n \(Self.softLimit) is configured.")
+        var liveSoftOK: Bool { (limits?.softInt ?? -1) >= MaxFilesLimitRule.softLimit }
+        var liveHardOK: Bool { (limits?.hardInt ?? -1) >= MaxFilesLimitRule.hardLimit }
+        var liveOK: Bool { liveSoftOK && liveHardOK }
+        var hasExternalStrongerLimit: Bool {
+            !daemonExists && (limits?.softInt ?? -1) > MaxFilesLimitRule.softLimit && liveHardOK
         }
-        let softDesc = soft.map(String.init) ?? "unknown"
+        var daemonPersistentReady: Bool {
+            hasExternalStrongerLimit || (daemonMatches && daemonLoaded)
+        }
+        var fullyConfigured: Bool {
+            liveOK && daemonPersistentReady && shellSet
+        }
+    }
+
+    private func inspectState(context: SettingContext) -> MaxFilesState {
+        let limits = currentLaunchdLimits(runner: context.runner)
+        let daemonExists = context.fs.fileExists(atPath: Self.launchDaemonPath)
+        let daemonMatches: Bool
+        if daemonExists, let content = try? context.fs.readString(atPath: Self.launchDaemonPath) {
+            daemonMatches = content.trimmingCharacters(in: .whitespacesAndNewlines) == Self.plistContent().trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            daemonMatches = false
+        }
+        let daemonLoaded = context.runner.run("/bin/launchctl", ["print", "system/\(Self.launchDaemonLabel)"]).succeeded
+        let shellSet = shellAlreadyRaisesUlimit(context: context)
+        return MaxFilesState(
+            limits: limits,
+            daemonExists: daemonExists,
+            daemonMatches: daemonMatches,
+            daemonLoaded: daemonLoaded,
+            shellSet: shellSet
+        )
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let state = inspectState(context: context)
+        guard let limits = state.limits, limits.softInt != nil, limits.hardInt != nil else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Could not read current launchd maxfiles limits via `launchctl limit maxfiles`; unable to verify or determine safe rollback state.",
+                remediation: "Inspect `launchctl limit maxfiles` manually."
+            )
+        }
+
+        if state.fullyConfigured {
+            let persistenceDesc = state.hasExternalStrongerLimit
+                ? "stronger preexisting launchd limit preserved"
+                : "boot-persistent LaunchDaemon active"
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "launchd maxfiles is \(limits.soft)/\(limits.hard) (\(persistenceDesc)) and shell ulimit -n \(Self.softLimit) is configured."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "launchd maxfiles soft limit is \(softDesc) (daemon installed: \(daemonExists ? "yes" : "no"), shell ulimit: \(shellSet ? "yes" : "no")).",
-            remediation: "Install \(Self.launchDaemonPath) and set `ulimit -n \(Self.softLimit)` in your shell config."
+            detail: "launchd maxfiles is \(limits.soft)/\(limits.hard) (daemon matches: \(state.daemonMatches ? "yes" : "no"), daemon loaded: \(state.daemonLoaded ? "yes" : "no"), shell ulimit: \(state.shellSet ? "yes" : "no")).",
+            remediation: "Install/load \(Self.launchDaemonPath) and set `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile)."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let auditItem = audit(context: context)
-        if auditItem.status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
+        let state = inspectState(context: context)
+        if state.fullyConfigured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "launchd maxfiles and shell ulimit already configured.")
         }
-        let needsShellEdit = !shellAlreadyRaisesUlimit(context: context)
+
+        let needsShellEdit = !state.shellSet
+        let needsDaemonWrite = !state.hasExternalStrongerLimit && !state.daemonMatches
+        let needsDaemonBootstrap = !state.hasExternalStrongerLimit && (needsDaemonWrite || !state.daemonLoaded)
+        let needsLiveRaise = !state.liveOK
+        let needsSudoWork = needsDaemonWrite || needsDaemonBootstrap || needsLiveRaise
+
+        if needsSudoWork && context.allowSudo && (state.limits == nil || state.limits?.softInt == nil || state.limits?.hardInt == nil) {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not read exact current launchd maxfiles limits via `launchctl limit maxfiles`; refusing to mutate limits without exact rollback values."
+            )
+        }
+
         var cmds: [String] = []
         if needsShellEdit {
-            cmds.append("Write ulimit -n \(Self.softLimit) to ~/.config/devmac/env.zsh")
+            cmds.append("Write ulimit -n \(Self.softLimit) to \(context.shellEnvFile)")
         }
         if context.allowSudo {
-            cmds.append("sudo install -m 0644 \(Self.launchDaemonPath)")
-            cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
+            if needsDaemonWrite {
+                cmds.append("sudo install -m 0644 \(Self.launchDaemonPath)")
+            }
+            if needsDaemonBootstrap {
+                cmds.append("sudo launchctl bootstrap system \(Self.launchDaemonPath)")
+            }
+            if needsLiveRaise {
+                cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
+            }
         }
+
         if dryRun {
-            if !context.allowSudo && !needsShellEdit {
+            if needsSudoWork && !context.allowSudo && !needsShellEdit {
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
@@ -113,9 +190,14 @@ public struct MaxFilesLimitRule: SettingRule {
                     detail: "Shell ulimit already configured; skipped system LaunchDaemon because --no-sudo was specified."
                 )
             }
-            let detail = context.allowSudo
-                ? ("Would raise launchd maxfiles to \(Self.softLimit)/\(Self.hardLimit)" + (needsShellEdit ? " and configure shell ulimit -n \(Self.softLimit)." : " (shell ulimit already configured)."))
-                : "Would configure shell `ulimit -n \(Self.softLimit)` (skipping system LaunchDaemon because --no-sudo was specified)."
+            let detail: String
+            if !needsSudoWork {
+                detail = "Would configure shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (preserving stronger preexisting launchd limits)."
+            } else if context.allowSudo {
+                detail = "Would ensure boot-persistent maxfiles LaunchDaemon (\(Self.softLimit)/\(Self.hardLimit))" + (needsShellEdit ? " and configure shell ulimit -n \(Self.softLimit)." : " (shell ulimit already configured).")
+            } else {
+                detail = "Would configure shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (skipping system LaunchDaemon because --no-sudo was specified)."
+            }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
@@ -124,6 +206,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 commands: cmds
             )
         }
+
         if needsShellEdit {
             do {
                 _ = try RuleHelpers.upsertShellEnvSection(
@@ -134,9 +217,20 @@ public struct MaxFilesLimitRule: SettingRule {
                     dryRun: false,
                     records: &records
                 )
+                try? context.persistRecords(records)
             } catch {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
             }
+        }
+
+        if !needsSudoWork {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .applied,
+                detail: "Configured shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (preserved stronger preexisting launchd limits).",
+                commands: cmds
+            )
         }
 
         if !context.allowSudo {
@@ -145,8 +239,8 @@ public struct MaxFilesLimitRule: SettingRule {
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .applied,
-                    detail: "Configured shell `ulimit -n \(Self.softLimit)` (skipped system LaunchDaemon because --no-sudo was specified).",
-                    commands: ["Write ulimit -n \(Self.softLimit) to ~/.config/devmac/env.zsh"]
+                    detail: "Configured shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (skipped system LaunchDaemon because --no-sudo was specified).",
+                    commands: ["Write ulimit -n \(Self.softLimit) to \(context.shellEnvFile)"]
                 )
             }
             return ActionOutcome(
@@ -157,51 +251,73 @@ public struct MaxFilesLimitRule: SettingRule {
             )
         }
 
+        guard let priorLimits = state.limits else {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not read exact current launchd maxfiles limits; refusing to mutate without exact rollback values."
+            )
+        }
+
         do {
-            let priorLimits = currentLaunchdLimits(runner: context.runner)
-            let existed = context.fs.fileExists(atPath: Self.launchDaemonPath)
-            let priorLoaded = context.runner.run("/bin/launchctl", ["print", "system/\(Self.launchDaemonLabel)"]).succeeded
+            let existed = state.daemonExists
+            let priorLoaded = state.daemonLoaded
+            let finalPlist = Self.plistContent() + "\n"
             var payload: [String: String] = [
                 "path": Self.launchDaemonPath,
                 "label": Self.launchDaemonLabel,
                 "existed": existed ? "true" : "false",
                 "priorLoaded": priorLoaded ? "true" : "false",
+                "fileChanged": needsDaemonWrite ? "true" : "false",
             ]
-            if let priorLimits {
+            if needsLiveRaise {
                 payload["restoreMaxfiles"] = "\(priorLimits.soft) \(priorLimits.hard)"
             }
-            if existed {
-                let backupPath = "\(context.backupDirectory)/\(Self.launchDaemonLabel).plist.bak"
-                let data = try context.fs.readData(atPath: Self.launchDaemonPath)
-                try context.fs.writeData(data, toPath: backupPath)
-                payload["backupPath"] = backupPath
+            if needsDaemonWrite {
+                if existed {
+                    try RuleHelpers.ensureBackupDirectory(context: context)
+                    let backupPath = "\(context.backupDirectory)/\(Self.launchDaemonLabel).plist.bak"
+                    let data = try context.fs.readData(atPath: Self.launchDaemonPath)
+                    try context.fs.writeData(data, toPath: backupPath)
+                    payload["backupPath"] = backupPath
+                    payload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
+                }
+                let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "maxfiles", content: finalPlist, context: context)
+                defer { try? context.fs.removeItem(atPath: tempPath) }
+                let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
+                guard install.succeeded else {
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
+                }
+                payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(finalPlist.utf8))
             }
-            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "maxfiles", content: Self.plistContent() + "\n", context: context)
-            defer { try? context.fs.removeItem(atPath: tempPath) }
-            let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
-            guard install.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
-            }
+
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .launchDaemonRemove,
                 summary: "Restore or remove \(Self.launchDaemonPath)",
                 payload: payload
             ))
-            _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
-            let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
-            guard boot.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Installed \(Self.launchDaemonPath) but `launchctl bootstrap` failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)")
+            try? context.persistRecords(records)
+
+            if needsDaemonBootstrap {
+                _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
+                let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
+                guard boot.succeeded else {
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Installed \(Self.launchDaemonPath) but `launchctl bootstrap` failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)")
+                }
             }
-            let lim = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(Self.softLimit)", "\(Self.hardLimit)"])
-            guard lim.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Bootstrapped LaunchDaemon but `launchctl limit maxfiles` failed: \(lim.stderr.isEmpty ? lim.stdout : lim.stderr)")
+            if needsLiveRaise {
+                let lim = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(Self.softLimit)", "\(Self.hardLimit)"])
+                guard lim.succeeded else {
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Bootstrapped LaunchDaemon but `launchctl limit maxfiles` failed: \(lim.stderr.isEmpty ? lim.stdout : lim.stderr)")
+                }
             }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Raised launchd maxfiles to \(Self.softLimit)/\(Self.hardLimit) with boot-persistent LaunchDaemon and shell ulimit.",
+                detail: "Ensured launchd maxfiles (\(Self.softLimit)/\(Self.hardLimit)) with boot-persistent LaunchDaemon and shell ulimit.",
                 commands: cmds
             )
         } catch {

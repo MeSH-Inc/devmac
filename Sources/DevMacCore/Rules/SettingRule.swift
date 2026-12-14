@@ -39,6 +39,12 @@ public enum PersistedGoEnvMapResult: Sendable, Equatable {
     case unreadable(String)
 }
 
+public enum TMExclusionProbe: Sendable, Equatable {
+    case excluded
+    case included
+    case unknown(String)
+}
+
 public struct SettingContext: Sendable {
     public let fs: FileSystemProviding
     public let runner: CommandRunner
@@ -54,6 +60,7 @@ public struct SettingContext: Sendable {
     public let noShellRC: Bool
     public let enabledModules: Set<OptInModule>
     public let backupDirectory: String
+    public let checkpointRecords: (@Sendable ([RevertRecord]) throws -> Void)?
 
     public init(
         fs: FileSystemProviding,
@@ -69,7 +76,8 @@ public struct SettingContext: Sendable {
         allowSudo: Bool = true,
         noShellRC: Bool = false,
         enabledModules: Set<OptInModule> = [],
-        backupDirectory: String = ""
+        backupDirectory: String = "",
+        checkpointRecords: (@Sendable ([RevertRecord]) throws -> Void)? = nil
     ) {
         self.fs = fs
         self.runner = runner
@@ -107,6 +115,12 @@ public struct SettingContext: Sendable {
         }
         self.enabledModules = modules
         self.backupDirectory = backupDirectory
+        self.checkpointRecords = checkpointRecords
+    }
+
+    /// Persists in-progress receipt records mid-rule when wired by `DevMacEngine.apply`.
+    public func persistRecords(_ records: [RevertRecord]) throws {
+        try checkpointRecords?(records)
     }
 
     public var detectedShell: DetectedShell {
@@ -131,9 +145,19 @@ public struct SettingContext: Sendable {
 
     public var shellRCFile: String? {
         switch detectedShell {
-        case .zsh: return fs.expandTilde("~/.zshrc")
-        case .bash: return fs.expandTilde("~/.bash_profile")
-        case .fish: return nil
+        case .zsh:
+            return fs.expandTilde("~/.zshrc")
+        case .bash:
+            // Respect Bash login-shell precedence so creating ~/.bash_profile never shadows an existing ~/.bash_login or ~/.profile!
+            for candidate in ["~/.bash_profile", "~/.bash_login", "~/.profile"] {
+                let expanded = fs.expandTilde(candidate)
+                if fs.fileExists(atPath: expanded) || fs.isSymlink(atPath: expanded) {
+                    return expanded
+                }
+            }
+            return fs.expandTilde("~/.bash_profile")
+        case .fish:
+            return nil
         }
     }
 
@@ -142,7 +166,7 @@ public struct SettingContext: Sendable {
     }
 
     public var cargoConfigFile: String {
-        fs.expandTilde("~/.cargo/config.toml")
+        RuleHelpers.resolveCargoConfigPath(fs: fs)
     }
 
     public var localBuildRoot: String {
@@ -300,6 +324,70 @@ public enum RuleHelpers {
         return path
     }
 
+    /// Resolves the effective Cargo configuration path honoring `CARGO_HOME` and Cargo's legacy
+    /// extensionless `config` precedence (`<CARGO_HOME>/config` wins over `config.toml` when present).
+    public static func resolveCargoConfigPath(fs: FileSystemProviding) -> String {
+        let cargoHome: String
+        if let envHome = fs.environmentVariable("CARGO_HOME"), !envHome.isEmpty {
+            cargoHome = normalizeMountPath(fs.expandTilde(envHome))
+        } else {
+            cargoHome = fs.expandTilde("~/.cargo")
+        }
+        let legacyConfig = "\(cargoHome)/config"
+        if fs.fileExists(atPath: legacyConfig) || fs.isSymlink(atPath: legacyConfig) {
+            return legacyConfig
+        }
+        return "\(cargoHome)/config.toml"
+    }
+
+    /// Environment for `go env` commands that pins `GOTOOLCHAIN=local` so read-only `status`/`audit`
+    /// never trigger automatic Go toolchain downloads.
+    public static func goCommandEnvironment(goEnvOverride: String? = nil) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["GOTOOLCHAIN"] = "local"
+        if let goEnvOverride, !goEnvOverride.isEmpty {
+            env["GOENV"] = goEnvOverride
+        }
+        return env
+    }
+
+    /// Tri-state probe for `tmutil isexcluded <path>` (never treats errors or `[UNKNOWN]` as `[Included]`).
+    public static func probeTimeMachineExclusion(_ path: String, runner: CommandRunner) -> TMExclusionProbe {
+        let res = runner.run("/usr/bin/tmutil", ["isexcluded", path])
+        guard res.succeeded else {
+            let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .unknown(err.isEmpty ? "tmutil isexcluded exited \(res.exitCode)" : err)
+        }
+        if res.stdout.contains("[Excluded]") { return .excluded }
+        if res.stdout.contains("[Included]") { return .included }
+        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .unknown(out.isEmpty ? "unrecognized tmutil output" : out)
+    }
+
+    public static func ensureBackupDirectory(context: SettingContext) throws {
+        guard !context.backupDirectory.isEmpty else { return }
+        if !context.fs.isDirectory(atPath: context.backupDirectory) {
+            try context.fs.createDirectory(atPath: context.backupDirectory)
+        }
+    }
+
+    private static func parseSectionHashes(_ raw: String?) -> [String: String] {
+        guard let raw, !raw.isEmpty else { return [:] }
+        var map: [String: String] = [:]
+        for line in raw.components(separatedBy: .newlines) where !line.isEmpty {
+            if let eq = line.firstIndex(of: "=") {
+                let k = String(line[..<eq])
+                let v = String(line[line.index(after: eq)...])
+                map[k] = v
+            }
+        }
+        return map
+    }
+
+    private static func encodeSectionHashes(_ map: [String: String]) -> String {
+        map.keys.sorted().map { "\($0)=\(map[$0]!)" }.joined(separator: "\n")
+    }
+
     public static func snapshotFileForRevert(
         ruleID: String,
         path: String,
@@ -329,6 +417,7 @@ public enum RuleHelpers {
             payload["managedSection"] = managedSection
         }
         if existed {
+            try ensureBackupDirectory(context: context)
             let safeName = path
                 .replacingOccurrences(of: "/", with: "__")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
@@ -336,6 +425,7 @@ public enum RuleHelpers {
             let data = try context.fs.readData(atPath: path)
             try context.fs.writeData(data, toPath: backupPath)
             payload["backupPath"] = backupPath
+            payload["backupSHA256"] = sha256Hex(of: data)
         }
         records.append(RevertRecord(
             ruleID: ruleID,
@@ -359,7 +449,9 @@ public enum RuleHelpers {
         records[idx].payload["postApplySHA256"] = sha256Hex(of: data)
     }
 
-    /// Writes a user file with pre-write backup AND post-write SHA-256 fingerprint recorded in `records`.
+    /// Writes a user file atomically with pre-write backup AND post-write SHA-256 fingerprint.
+    /// Commits the revert record ONLY AFTER `writeString` succeeds so failed writes never leave
+    /// incomplete unfinalized records in the receipt.
     public static func writeManagedFile(
         ruleID: String,
         path: String,
@@ -370,16 +462,68 @@ public enum RuleHelpers {
         context: SettingContext,
         records: inout [RevertRecord]
     ) throws {
-        try snapshotFileForRevert(
-            ruleID: ruleID,
-            path: path,
-            context: context,
-            records: &records,
-            summary: summary,
-            managedSection: managedSection
-        )
+        let existingRecordIdx = records.firstIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path })
+        let existedBefore = context.fs.fileExists(atPath: path)
+        var stagedBackupPath: String? = nil
+        var stagedBackupSHA: String? = nil
+
+        if existingRecordIdx == nil && existedBefore {
+            try ensureBackupDirectory(context: context)
+            let safeName = path
+                .replacingOccurrences(of: "/", with: "__")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+            let backupPath = "\(context.backupDirectory)/\(safeName).bak"
+            let priorData = try context.fs.readData(atPath: path)
+            try context.fs.writeData(priorData, toPath: backupPath)
+            stagedBackupPath = backupPath
+            stagedBackupSHA = sha256Hex(of: priorData)
+        }
+
+        let intendedData = Data(content.utf8)
+
+        // Perform the actual write BEFORE mutating `records`!
         try context.fs.writeString(content, toPath: path, posixPermissions: posixPermissions)
-        finalizeFileSnapshot(path: path, context: context, records: &records)
+
+        let postData = (try? context.fs.readData(atPath: path)) ?? intendedData
+        let postSHA = sha256Hex(of: postData)
+
+        if let idx = existingRecordIdx {
+            records[idx].payload["postApplySHA256"] = postSHA
+            if let managedSection {
+                var sections = (records[idx].payload["managedSection"] ?? "")
+                    .split(separator: ",")
+                    .map(String.init)
+                if !sections.contains(managedSection) {
+                    sections.append(managedSection)
+                    records[idx].payload["managedSection"] = sections.joined(separator: ",")
+                }
+                if let body = ManagedBlock.extract(section: managedSection, from: content) {
+                    var hashes = parseSectionHashes(records[idx].payload["managedSectionHashes"])
+                    hashes[managedSection] = sha256Hex(of: Data(body.utf8))
+                    records[idx].payload["managedSectionHashes"] = encodeSectionHashes(hashes)
+                }
+            }
+        } else {
+            var payload: [String: String] = [
+                "path": path,
+                "existed": existedBefore ? "true" : "false",
+                "postApplySHA256": postSHA,
+            ]
+            if let stagedBackupPath { payload["backupPath"] = stagedBackupPath }
+            if let stagedBackupSHA { payload["backupSHA256"] = stagedBackupSHA }
+            if let managedSection {
+                payload["managedSection"] = managedSection
+                if let body = ManagedBlock.extract(section: managedSection, from: content) {
+                    payload["managedSectionHashes"] = encodeSectionHashes([managedSection: sha256Hex(of: Data(body.utf8))])
+                }
+            }
+            records.append(RevertRecord(
+                ruleID: ruleID,
+                kind: .restoreFile,
+                summary: summary,
+                payload: payload
+            ))
+        }
     }
 
     /// Converts simple POSIX `export KEY="VALUE"` lines into fish `set -gx KEY "VALUE"` when shell == .fish.
@@ -503,7 +647,7 @@ public enum RuleHelpers {
         let existingEnv = try readExistingUTF8OrNil(atPath: envFile, fs: context.fs) ?? """
         # Managed by devmac — safe to inspect, reverted via `devmac revert`
         """
-        let updatedEnv = ManagedBlock.upsert(section: section, body: formattedBody, in: existingEnv)
+        let updatedEnv = try ManagedBlock.safeUpsert(section: section, body: formattedBody, in: existingEnv)
         let envChanged = updatedEnv != existingEnv || !context.fs.fileExists(atPath: envFile)
 
         var rcChanged = false
@@ -515,7 +659,7 @@ public enum RuleHelpers {
             # Load devmac developer environment settings
             [ -f "\(envRel)" ] && . "\(envRel)"
             """
-            updatedRC = ManagedBlock.upsert(section: "shell", body: hookBody, in: existingRC)
+            updatedRC = try ManagedBlock.safeUpsert(section: "shell", body: hookBody, in: existingRC)
             rcChanged = updatedRC != existingRC || !context.fs.fileExists(atPath: rcFile)
         }
 
@@ -600,19 +744,8 @@ public enum RuleHelpers {
         return false
     }
 
-    /// Reads ONLY persisted per-user Go configuration from `go env GOENV` (never shell-inherited env values).
-    public static func inspectPersistedGoEnv(goBin: String, runner: CommandRunner, fs: FileSystemProviding) -> PersistedGoEnvMapResult {
-        if let envGoEnv = fs.environmentVariable("GOENV"), envGoEnv.lowercased() == "off" {
-            return .disabled
-        }
-        let goEnvPathRes = runner.run(goBin, ["env", "GOENV"])
-        guard goEnvPathRes.succeeded else {
-            return .unreadable("Could not resolve GOENV path via `go env GOENV`")
-        }
-        let goEnvPath = goEnvPathRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if goEnvPath.isEmpty || goEnvPath.lowercased() == "off" {
-            return .disabled
-        }
+    /// Reads a specific Go `GOENV` file strictly (never falls back to another GOENV path).
+    public static func readGoEnvFile(atPath goEnvPath: String, fs: FileSystemProviding) -> PersistedGoEnvMapResult {
         guard fs.fileExists(atPath: goEnvPath) else {
             return .values(goEnvPath: goEnvPath, map: [:])
         }
@@ -631,6 +764,23 @@ public enum RuleHelpers {
             map[k] = v
         }
         return .values(goEnvPath: goEnvPath, map: map)
+    }
+
+    /// Reads ONLY persisted per-user Go configuration from `go env GOENV` (never shell-inherited env values,
+    /// and with `GOTOOLCHAIN=local` so read-only probes never trigger automatic Go toolchain downloads).
+    public static func inspectPersistedGoEnv(goBin: String, runner: CommandRunner, fs: FileSystemProviding) -> PersistedGoEnvMapResult {
+        if let envGoEnv = fs.environmentVariable("GOENV"), envGoEnv.lowercased() == "off" {
+            return .disabled
+        }
+        let goEnvPathRes = runner.run(goBin, arguments: ["env", "GOENV"], environment: goCommandEnvironment(), timeoutSeconds: 15)
+        guard goEnvPathRes.succeeded else {
+            return .unreadable("Could not resolve GOENV path via `go env GOENV`")
+        }
+        let goEnvPath = goEnvPathRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if goEnvPath.isEmpty || goEnvPath.lowercased() == "off" {
+            return .disabled
+        }
+        return readGoEnvFile(atPath: goEnvPath, fs: fs)
     }
 
     /// Reads a single key from persisted `go env GOENV` configuration.
@@ -669,13 +819,21 @@ public enum RuleHelpers {
         if res.succeeded {
             let val = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             let typeRes = runner.run("/usr/bin/defaults", ["read-type", domain, key])
+            guard typeRes.succeeded else {
+                let err = typeRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .unreadable("Could not determine plist type for \(domain) \(key): \(err.isEmpty ? "exit \(typeRes.exitCode)" : err)")
+            }
+            let typeOut = typeRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             var detectedType: String? = nil
-            if typeRes.succeeded {
-                let lower = typeRes.stdout.lowercased()
+            if !typeOut.isEmpty {
+                let lower = typeOut.lowercased()
                 if lower.contains("boolean") { detectedType = "bool" }
                 else if lower.contains("integer") { detectedType = "int" }
                 else if lower.contains("float") || lower.contains("real") { detectedType = "float" }
                 else if lower.contains("string") { detectedType = "string" }
+                else {
+                    return .unreadable("Unsupported plist type '\(typeOut)' for \(domain) \(key)")
+                }
             }
             return .present(value: val, plistType: detectedType)
         }

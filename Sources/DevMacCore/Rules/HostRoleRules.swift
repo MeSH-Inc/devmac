@@ -218,6 +218,17 @@ public struct HighPowerModeRule: SettingRule {
             summary: "Restore AC pmset powermode",
             payload: ["scope": "-c", "powermode": prior]
         ))
+        if let postAC = PMSetParser.parseCustomAC(runner: context.runner),
+           let postMode = postAC["powermode"],
+           postMode != "2" {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .warning,
+                detail: "`pmset -c powermode 2` exited 0, but `pmset -g custom` still reports AC powermode='\(postMode)' (hardware or policy may have rejected High Power Mode).",
+                commands: [cmd]
+            )
+        }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled High Power Mode on AC (powermode=2).", commands: [cmd])
     }
 }
@@ -474,8 +485,13 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             && existing.contains("PermitRootLogin no")
     }
 
-    /// Inspects effective `sshd -T -C ...` config to verify an earlier directive isn't overriding our drop-in.
-    private static func verifyEffectiveSSHDHardening(context: SettingContext, useSudo: Bool) -> SSHVerification {
+    private enum SSHDQueryResult {
+        case values([String: String])
+        case unavailable(String)
+    }
+
+    /// Parses effective `sshd -T -C ...` key/value pairs for the current user.
+    private static func queryEffectiveSSHDConfig(context: SettingContext, useSudo: Bool) -> SSHDQueryResult {
         let args = ["-T", "-C", "user=\(context.fs.currentUser),host=localhost,addr=127.0.0.1"]
         let res = useSudo
             ? context.runner.runSudo("/usr/sbin/sshd", args)
@@ -491,13 +507,28 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                 map[String(parts[0]).lowercased()] = String(parts[1]).trimmingCharacters(in: .whitespaces).lowercased()
             }
         }
-        let pwOff = map["passwordauthentication"] == "no"
-        let kbdOff = map["kbdinteractiveauthentication"] == "no"
-        let rootOff = map["permitrootlogin"] == "no"
-        if pwOff && kbdOff && rootOff {
-            return .confirmed
+        return .values(map)
+    }
+
+    /// Inspects effective `sshd -T -C ...` config to verify an earlier directive isn't overriding our drop-in
+    /// AND that public-key authentication remains positively enabled (`pubkeyauthentication yes`).
+    private static func verifyEffectiveSSHDHardening(context: SettingContext, useSudo: Bool) -> SSHVerification {
+        switch queryEffectiveSSHDConfig(context: context, useSudo: useSudo) {
+        case .unavailable(let reason):
+            return .unavailable(reason)
+        case .values(let map):
+            let pubkeyOn = map["pubkeyauthentication"] == "yes"
+            let pwOff = map["passwordauthentication"] == "no"
+            let kbdOff = map["kbdinteractiveauthentication"] == "no"
+            let rootOff = map["permitrootlogin"] == "no"
+            if pubkeyOn && pwOff && kbdOff && rootOff {
+                return .confirmed
+            }
+            if !pubkeyOn {
+                return .mismatched("Effective `sshd -T` reports pubkeyauthentication=\(map["pubkeyauthentication"] ?? "?") (must be `yes` before disabling password authentication to prevent remote lockout).")
+            }
+            return .mismatched("Effective `sshd -T` still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ or /etc/ssh/sshd_config may take precedence).")
         }
-        return .mismatched("Effective `sshd -T` still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ or /etc/ssh/sshd_config may take precedence).")
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
@@ -593,54 +624,129 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         }
 
         do {
+            // Pre-flight check BEFORE writing drop-in: positively confirm `pubkeyauthentication yes` in effective sshd config!
+            switch Self.queryEffectiveSSHDConfig(context: context, useSudo: true) {
+            case .unavailable(let reason):
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Pre-flight `sudo sshd -T` verification failed (\(reason)); refusing to disable password authentication without confirming PubkeyAuthentication is enabled."
+                )
+            case .values(let preMap):
+                guard preMap["pubkeyauthentication"] == "yes" else {
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Pre-flight `sudo sshd -T` reports pubkeyauthentication=\(preMap["pubkeyauthentication"] ?? "?"); refusing to install \(Self.dropInPath) because disabling passwords without PubkeyAuthentication=yes would lock out SSH logins."
+                    )
+                }
+            }
+
             let existed = context.fs.fileExists(atPath: Self.dropInPath)
+            let finalDropIn = Self.dropInContent() + "\n"
+            var backupPath: String? = nil
+            var backupData: Data? = nil
             var revertPayload: [String: String] = [
                 "path": Self.dropInPath,
                 "existed": existed ? "true" : "false",
                 "mode": "0644",
             ]
             if existed {
-                let backupPath = "\(context.backupDirectory)/etc__ssh__sshd_config.d__100-devmac.conf.bak"
+                try RuleHelpers.ensureBackupDirectory(context: context)
+                let bPath = "\(context.backupDirectory)/etc__ssh__sshd_config.d__100-devmac.conf.bak"
                 let data = try context.fs.readData(atPath: Self.dropInPath)
-                try context.fs.writeData(data, toPath: backupPath)
-                revertPayload["backupPath"] = backupPath
+                try context.fs.writeData(data, toPath: bPath)
+                backupPath = bPath
+                backupData = data
+                revertPayload["backupPath"] = bPath
+                revertPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
             }
-            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sshd-dropin", content: Self.dropInContent() + "\n", context: context)
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sshd-dropin", content: finalDropIn, context: context)
             defer { try? context.fs.removeItem(atPath: tempPath) }
 
             let res = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.dropInPath])
             guard res.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
             }
-            records.append(RevertRecord(
-                ruleID: metadata.id,
-                kind: .sudoFileRestore,
-                summary: "Restore or remove \(Self.dropInPath)",
-                payload: revertPayload
-            ))
+            revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(finalDropIn.utf8))
+
+            func rollbackInstalledDropIn() -> String? {
+                if existed, let data = backupData {
+                    do {
+                        let staged = try RuleHelpers.writePrivateTempData(prefix: "sshd-rollback", data: data, fs: context.fs)
+                        defer { try? context.fs.removeRegularFile(atPath: staged) }
+                        let restore = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", staged, Self.dropInPath])
+                        return restore.succeeded ? nil : (restore.stderr.isEmpty ? restore.stdout : restore.stderr)
+                    } catch {
+                        return error.localizedDescription
+                    }
+                } else {
+                    let rm = context.runner.runSudo("/bin/rm", ["-f", Self.dropInPath])
+                    return rm.succeeded ? nil : (rm.stderr.isEmpty ? rm.stdout : rm.stderr)
+                }
+            }
+
             switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: true) {
             case .confirmed:
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .sudoFileRestore,
+                    summary: "Restore or remove \(Self.dropInPath)",
+                    payload: revertPayload
+                ))
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .applied,
-                    detail: "Installed update-safe SSH key-only hardening drop-in at \(Self.dropInPath) and verified via `sudo sshd -T`.",
+                    detail: "Installed update-safe SSH key-only hardening drop-in at \(Self.dropInPath) and verified via `sudo sshd -T` (test key login in a second shell before disconnecting).",
                     commands: [cmd]
                 )
             case .mismatched(let msg):
+                if let rbErr = rollbackInstalledDropIn() {
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .sudoFileRestore,
+                        summary: "Restore or remove \(Self.dropInPath)",
+                        payload: revertPayload
+                    ))
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Post-install `sudo sshd -T` verification failed (\(msg)), and automatic rollback also failed (\(rbErr)). Backup at \(backupPath ?? "none").",
+                        commands: [cmd]
+                    )
+                }
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
-                    status: .warning,
-                    detail: "Installed \(Self.dropInPath), but an earlier SSH config directive shadows it: \(msg)",
+                    status: .failed,
+                    detail: "Post-install `sudo sshd -T` verification failed (\(msg)); automatically rolled back \(Self.dropInPath) to preserve existing SSH configuration.",
                     commands: [cmd]
                 )
             case .unavailable(let reason):
+                if let rbErr = rollbackInstalledDropIn() {
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .sudoFileRestore,
+                        summary: "Restore or remove \(Self.dropInPath)",
+                        payload: revertPayload
+                    ))
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Post-install `sudo sshd -T` verification was unavailable (\(reason)), and automatic rollback also failed (\(rbErr)).",
+                        commands: [cmd]
+                    )
+                }
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
-                    status: .warning,
-                    detail: "Installed \(Self.dropInPath), but effective `sudo sshd -T` verification could not run: \(reason)",
+                    status: .failed,
+                    detail: "Post-install `sudo sshd -T` verification was unavailable (\(reason)); automatically rolled back \(Self.dropInPath) to avoid leaving an unverified SSH configuration.",
                     commands: [cmd]
                 )
             }
