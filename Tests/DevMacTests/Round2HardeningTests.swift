@@ -104,7 +104,8 @@ final class Round2HardeningTests: XCTestCase {
         XCTAssertTrue(fs.fileExists(atPath: "\(devBuild)/keep.txt"))
         // Directory that replaced a created file MUST NOT be recursively deleted!
         XCTAssertTrue(fs.fileExists(atPath: "\(dropInPath)/precious.txt"))
-        XCTAssertTrue(rev.outcomes.contains(where: { $0.status == .failed && $0.detail.contains("directory") }))
+        XCTAssertTrue(rev.outcomes.contains(where: { $0.status == .warning && $0.revertDisposition == .conflict && $0.detail.contains("directory") }))
+        XCTAssertThrowsError(try fs.removeRegularFile(atPath: dropInPath), "unlink(2) defense-in-depth must refuse directories")
     }
 
     func testSymlinkedDotfilePreservesSymlinkAcrossApplyAndRevert() throws {
@@ -206,7 +207,11 @@ final class Round2HardeningTests: XCTestCase {
             backupDirectory: "/tmp/b2",
             records: [
                 RevertRecord(ruleID: "security.devtools-security", kind: .devToolsSecurityRestore, summary: "Restore DevToolsSecurity", payload: ["priorEnabled": "false"]),
-                RevertRecord(ruleID: "test.file", kind: .restoreFile, summary: "Remove test file", payload: ["path": createdFile, "existed": "false"]),
+                RevertRecord(ruleID: "test.file", kind: .restoreFile, summary: "Remove test file", payload: [
+                    "path": createdFile,
+                    "existed": "false",
+                    "postApplySHA256": RuleHelpers.sha256Hex(of: Data("hello".utf8)),
+                ]),
             ]
         )
         let mixedPath = try store.save(mixed)
@@ -253,6 +258,7 @@ final class Round2HardeningTests: XCTestCase {
                 return CommandResult(exitCode: 0, stdout: currentPlist, stderr: "")
             }
             if exe == "/usr/bin/which" { return CommandResult(exitCode: 1, stdout: "", stderr: "") }
+            if exe == "/usr/bin/defaults", args.first == "read" { return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist") }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
@@ -318,7 +324,7 @@ final class Round2HardeningTests: XCTestCase {
                 return CommandResult(exitCode: 0, stdout: dtsEnabled ? "Developer mode is currently enabled.\n" : "Developer mode is currently disabled.\n", stderr: "")
             }
             if exe == "/usr/sbin/dseditgroup" {
-                return CommandResult(exitCode: 0, stdout: inDevGroup ? "yes \(fs.currentUser) is a member of _developer\n" : "no \(fs.currentUser) is NOT a member of _developer\n", stderr: "")
+                return CommandResult(exitCode: inDevGroup ? 0 : 67, stdout: inDevGroup ? "yes \(fs.currentUser) is a member of _developer\n" : "no \(fs.currentUser) is NOT a member of _developer\n", stderr: "")
             }
             if exe == "/bin/launchctl", args == ["limit", "maxfiles"] {
                 return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "")
@@ -417,7 +423,7 @@ final class Round2HardeningTests: XCTestCase {
                 return CommandResult(exitCode: 0, stdout: "Developer mode is currently disabled.\n", stderr: "")
             }
             if exe == "/usr/sbin/dseditgroup" {
-                return CommandResult(exitCode: 0, stdout: "no user is NOT a member of _developer\n", stderr: "")
+                return CommandResult(exitCode: 67, stdout: "no user is NOT a member of _developer\n", stderr: "")
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }

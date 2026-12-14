@@ -197,6 +197,8 @@ public struct GitMaintenanceRule: SettingRule {
         var added: [String] = []
         var priorAutos: [String] = []
         var priorStrategies: [String] = []
+        var commonDirSnapshots: [String: (auto: String, strategy: String)] = [:]
+        var repoCommonDirs: [(repo: String, commonDir: String)] = []
         var failures: [String] = []
         var startedNewSchedule = false
         var scheduleRepo: String? = nil
@@ -204,11 +206,18 @@ public struct GitMaintenanceRule: SettingRule {
         var seenCommonDirs = Set<String>()
         var recordIndex: Int? = nil
 
-        func updateMaintenanceRecord() {
+        func updateMaintenanceRecord() throws {
+            let snapLines = commonDirSnapshots.keys.sorted().map { k in
+                let s = commonDirSnapshots[k]!
+                return "\(k)\t\(s.auto)\t\(s.strategy)"
+            }
+            let mapLines = repoCommonDirs.map { "\($0.repo)\t\($0.commonDir)" }
             var payload: [String: String] = [
                 "repos": added.joined(separator: "\n"),
                 "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
                 "priorMaintenanceStrategy": priorStrategies.joined(separator: "\n"),
+                "commonDirSnapshots": snapLines.joined(separator: "\n"),
+                "repoCommonDirs": mapLines.joined(separator: "\n"),
                 "stopSchedule": startedNewSchedule ? "true" : "false",
             ]
             if let scheduleRepo {
@@ -226,68 +235,102 @@ public struct GitMaintenanceRule: SettingRule {
                 recordIndex = records.count
                 records.append(rec)
             }
-            try? context.persistRecords(records)
+            try context.persistRecords(records)
         }
 
-        for repo in pending {
-            // Resolve git-common-dir so linked worktrees sharing one `.git/config` do not snapshot a prior sibling's mutated values.
-            let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-            let commonDirKey: String
-            if commonDirRes.succeeded {
-                let raw = commonDirRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                commonDirKey = raw.isEmpty ? repo : Self.canonicalRepoPath(raw)
-            } else {
-                commonDirKey = repo
-            }
-            let isFirstForCommonDir = !seenCommonDirs.contains(commonDirKey)
-
-            let priorAuto: String
-            let priorStrat: String
-            if isFirstForCommonDir {
-                let priorAutoRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
-                let rawAuto = priorAutoRes.succeeded ? priorAutoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                priorAuto = rawAuto.isEmpty ? "__ABSENT__" : rawAuto
-
-                let priorStratRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
-                let rawStrat = priorStratRes.succeeded ? priorStratRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                priorStrat = rawStrat.isEmpty ? "__ABSENT__" : rawStrat
-            } else {
-                priorAuto = "__SKIP__"
-                priorStrat = "__SKIP__"
-            }
-
-            let useStart = !scheduleReady
-            let args = useStart
-                ? ["-C", repo, "maintenance", "start"]
-                : ["-C", repo, "maintenance", "register"]
-            let res = context.runner.run(gitBin, args)
-            if res.succeeded {
-                seenCommonDirs.insert(commonDirKey)
-                added.append(repo)
-                priorAutos.append(priorAuto)
-                priorStrategies.append(priorStrat)
-                if useStart {
-                    startedNewSchedule = true
-                    scheduleReady = true
-                    scheduleRepo = repo
+        do {
+            for repo in pending {
+                let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+                let commonDirKey: String
+                if commonDirRes.succeeded {
+                    let raw = commonDirRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                    commonDirKey = raw.isEmpty ? repo : Self.canonicalRepoPath(raw)
+                } else {
+                    commonDirKey = repo
                 }
-                updateMaintenanceRecord()
-            } else {
-                // Reconcile any partial local config mutation if `maintenance start|register` failed midway.
+                let isFirstForCommonDir = !seenCommonDirs.contains(commonDirKey)
+
+                let priorAuto: String
+                let priorStrat: String
                 if isFirstForCommonDir {
-                    if priorAuto == "__ABSENT__" {
-                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
-                    } else {
-                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
-                    }
-                    if priorStrat == "__ABSENT__" {
-                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
-                    } else {
-                        _ = context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
-                    }
+                    let priorAutoRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
+                    let rawAuto = priorAutoRes.succeeded ? priorAutoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                    priorAuto = rawAuto.isEmpty ? "__ABSENT__" : rawAuto
+
+                    let priorStratRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
+                    let rawStrat = priorStratRes.succeeded ? priorStratRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                    priorStrat = rawStrat.isEmpty ? "__ABSENT__" : rawStrat
+                } else {
+                    priorAuto = "__SKIP__"
+                    priorStrat = "__SKIP__"
                 }
-                failures.append("\(repo): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
+
+                let useStart = !scheduleReady
+                let args = useStart
+                    ? ["-C", repo, "maintenance", "start"]
+                    : ["-C", repo, "maintenance", "register"]
+                let res = context.runner.run(gitBin, args)
+                if res.succeeded {
+                    seenCommonDirs.insert(commonDirKey)
+                    if isFirstForCommonDir {
+                        commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat)
+                    }
+                    repoCommonDirs.append((repo, commonDirKey))
+                    added.append(repo)
+                    priorAutos.append(priorAuto)
+                    priorStrategies.append(priorStrat)
+                    if useStart {
+                        startedNewSchedule = true
+                        scheduleReady = true
+                        scheduleRepo = repo
+                    }
+                    try updateMaintenanceRecord()
+                } else {
+                    // Re-inspect whether `git maintenance start` partially installed the scheduler or registered the repo before failing!
+                    let postRegistered = registeredRepos(gitBin: gitBin, runner: context.runner).contains(repo)
+                    let postScheduleInstalled = useStart && !hadSchedule && hasExistingMaintenanceSchedule(fs: context.fs)
+                    if postRegistered || postScheduleInstalled {
+                        if postRegistered {
+                            seenCommonDirs.insert(commonDirKey)
+                            if isFirstForCommonDir { commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat) }
+                            repoCommonDirs.append((repo, commonDirKey))
+                            added.append(repo)
+                            priorAutos.append(priorAuto)
+                            priorStrategies.append(priorStrat)
+                        }
+                        if postScheduleInstalled {
+                            startedNewSchedule = true
+                            scheduleReady = true
+                            scheduleRepo = scheduleRepo ?? repo
+                        }
+                        try updateMaintenanceRecord()
+                    } else if isFirstForCommonDir {
+                        // Cleanly reconcile any partial local config mutation when neither schedule nor global registration stuck.
+                        let autoRestore: CommandResult = (priorAuto == "__ABSENT__")
+                            ? context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
+                            : context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
+                        if !autoRestore.succeeded && autoRestore.exitCode != 5 {
+                            failures.append("\(repo): failed reconciling maintenance.auto after error")
+                        }
+                        let stratRestore: CommandResult = (priorStrat == "__ABSENT__")
+                            ? context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
+                            : context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
+                        if !stratRestore.succeeded && stratRestore.exitCode != 5 {
+                            failures.append("\(repo): failed reconciling maintenance.strategy after error")
+                        }
+                    }
+                    failures.append("\(repo): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
             }
+        } catch {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Stopped git maintenance registration after receipt checkpoint error: \(error.localizedDescription)",
+                commands: cmds,
+                suggestedItems: added
+            )
         }
         if !failures.isEmpty {
             return ActionOutcome(

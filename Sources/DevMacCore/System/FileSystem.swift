@@ -15,7 +15,7 @@ public protocol FileSystemProviding: Sendable {
     func readString(atPath path: String) throws -> String
     func readData(atPath path: String) throws -> Data
     func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws
-    func writeData(_ data: Data, toPath path: String) throws
+    func writeData(_ data: Data, toPath path: String, posixPermissions: Int?) throws
     func createDirectory(atPath path: String, posixPermissions: Int?) throws
     func removeItem(atPath path: String) throws
     /// Removes a regular file or symlink non-recursively via `unlink(2)`. Refuses to remove directories.
@@ -46,8 +46,28 @@ public extension FileSystemProviding {
         try writeString(content, toPath: path, posixPermissions: nil)
     }
 
+    func writeData(_ data: Data, toPath path: String) throws {
+        try writeData(data, toPath: path, posixPermissions: nil)
+    }
+
     func createDirectory(atPath path: String) throws {
         try createDirectory(atPath: path, posixPermissions: nil)
+    }
+
+    /// Walks up to 16 symlink hops (including dangling symlinks) to return the effective target path.
+    func resolveSymlinkTarget(atPath path: String) -> String {
+        var current = URL(fileURLWithPath: path)
+        for _ in 0..<16 {
+            guard let dest = symlinkDestination(atPath: current.path) else {
+                break
+            }
+            if dest.hasPrefix("/") {
+                current = URL(fileURLWithPath: dest).standardizedFileURL
+            } else {
+                current = current.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
+            }
+        }
+        return current.path
     }
 }
 
@@ -89,11 +109,9 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     public func posixPermissions(atPath path: String) -> Int? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let perms = attrs[.posixPermissions] as? NSNumber else {
-            return nil
-        }
-        return perms.intValue & 0o777
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return Int(st.st_mode) & 0o777
     }
 
     public func isWritable(atPath path: String) -> Bool {
@@ -125,25 +143,37 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
         return current
     }
 
-    public func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {
-        let url = resolveWriteTarget(path)
+    private func atomicWriteData(_ data: Data, to url: URL, posixPermissions: Int?) throws {
         let parent = url.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: parent.path) {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        try content.write(to: url, atomically: true, encoding: .utf8)
-        if let perms = posixPermissions {
-            try FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: url.path)
+        guard let perms = posixPermissions else {
+            try data.write(to: url, options: .atomic)
+            return
+        }
+        // Stage content + POSIX mode on a sibling temp file BEFORE atomic rename(2) so partial failure never leaves half-mutated state.
+        let tmp = parent.appendingPathComponent(".devmac-tmp-\(UUID().uuidString)")
+        do {
+            try data.write(to: tmp, options: [])
+            try FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: tmp.path)
+            if rename(tmp.path, url.path) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            _ = unlink(tmp.path)
+            throw error
         }
     }
 
-    public func writeData(_ data: Data, toPath path: String) throws {
+    public func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {
         let url = resolveWriteTarget(path)
-        let parent = url.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: parent.path) {
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        }
-        try data.write(to: url, options: .atomic)
+        try atomicWriteData(Data(content.utf8), to: url, posixPermissions: posixPermissions)
+    }
+
+    public func writeData(_ data: Data, toPath path: String, posixPermissions: Int?) throws {
+        let url = resolveWriteTarget(path)
+        try atomicWriteData(data, to: url, posixPermissions: posixPermissions)
     }
 
     public func createDirectory(atPath path: String, posixPermissions: Int?) throws {

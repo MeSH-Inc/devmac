@@ -18,14 +18,14 @@ public struct NetSocketTuningRule: SettingRule {
 
     public init() {}
 
-    public static func plistContent() throws -> String {
+    public static func plistContent(somaxconn: Int = targetSomaxconn, portrangeFirst: Int = targetPortrangeFirst) throws -> String {
         try RuleHelpers.encodeXMLPlist([
             "Label": launchDaemonLabel,
             "ProgramArguments": [
                 "/usr/sbin/sysctl",
                 "-w",
-                "kern.ipc.somaxconn=\(targetSomaxconn)",
-                "net.inet.ip.portrange.first=\(targetPortrangeFirst)",
+                "kern.ipc.somaxconn=\(somaxconn)",
+                "net.inet.ip.portrange.first=\(portrangeFirst)",
             ],
             "RunAtLoad": true,
             "ServiceIPC": false,
@@ -35,9 +35,11 @@ public struct NetSocketTuningRule: SettingRule {
     public func audit(context: SettingContext) -> AuditReportItem {
         let somax = RuleHelpers.readSysctl("kern.ipc.somaxconn", runner: context.runner).flatMap(Int.init)
         let firstPort = RuleHelpers.readSysctl("net.inet.ip.portrange.first", runner: context.runner).flatMap(Int.init)
+        let effectiveSomax = max(Self.targetSomaxconn, somax ?? Self.targetSomaxconn)
+        let effectivePort = min(Self.targetPortrangeFirst, firstPort ?? Self.targetPortrangeFirst)
         let plistText = try? context.fs.readString(atPath: Self.launchDaemonPath)
-        let daemonMatches = plistText?.contains("kern.ipc.somaxconn=\(Self.targetSomaxconn)") == true
-            && plistText?.contains("net.inet.ip.portrange.first=\(Self.targetPortrangeFirst)") == true
+        let daemonMatches = plistText?.contains("kern.ipc.somaxconn=\(effectiveSomax)") == true
+            && plistText?.contains("net.inet.ip.portrange.first=\(effectivePort)") == true
 
         if let s = somax, s >= Self.targetSomaxconn,
            let p = firstPort, p <= Self.targetPortrangeFirst,
@@ -52,7 +54,7 @@ public struct NetSocketTuningRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "Socket defaults are somaxconn=\(somax.map(String.init) ?? "?") (macOS default 128), portrange.first=\(firstPort.map(String.init) ?? "?") (default 49152), daemon=\(daemonMatches ? "yes" : "no").",
-            remediation: "Install \(Self.launchDaemonPath) and raise kern.ipc.somaxconn=\(Self.targetSomaxconn), net.inet.ip.portrange.first=\(Self.targetPortrangeFirst)."
+            remediation: "Install \(Self.launchDaemonPath) and raise kern.ipc.somaxconn=\(effectiveSomax), net.inet.ip.portrange.first=\(effectivePort)."
         )
     }
 
@@ -64,9 +66,9 @@ public struct NetSocketTuningRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         guard let priorSomax = RuleHelpers.readSysctl("kern.ipc.somaxconn", runner: context.runner),
-              Int(priorSomax) != nil,
+              let priorSomaxInt = Int(priorSomax),
               let priorPort = RuleHelpers.readSysctl("net.inet.ip.portrange.first", runner: context.runner),
-              Int(priorPort) != nil else {
+              let priorPortInt = Int(priorPort) else {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
@@ -74,17 +76,20 @@ public struct NetSocketTuningRule: SettingRule {
                 detail: "Could not read exact current values of kern.ipc.somaxconn and net.inet.ip.portrange.first via sysctl; refusing to mutate without exact rollback values."
             )
         }
+        // Preserve any stronger preexisting values (never lower somaxconn or narrow portrange.first!).
+        let effectiveSomax = max(Self.targetSomaxconn, priorSomaxInt)
+        let effectivePort = min(Self.targetPortrangeFirst, priorPortInt)
         let cmds = [
             "sudo install -m 0644 \(Self.launchDaemonPath)",
             "sudo launchctl bootstrap system \(Self.launchDaemonPath)",
-            "sudo sysctl -w kern.ipc.somaxconn=\(Self.targetSomaxconn) net.inet.ip.portrange.first=\(Self.targetPortrangeFirst)",
+            "sudo sysctl -w kern.ipc.somaxconn=\(effectiveSomax) net.inet.ip.portrange.first=\(effectivePort)",
         ]
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would raise kern.ipc.somaxconn to \(Self.targetSomaxconn) and net.inet.ip.portrange.first to \(Self.targetPortrangeFirst) with boot-persistent LaunchDaemon.",
+                detail: "Would ensure kern.ipc.somaxconn=\(effectiveSomax) and net.inet.ip.portrange.first=\(effectivePort) with boot-persistent LaunchDaemon.",
                 commands: cmds
             )
         }
@@ -96,6 +101,8 @@ public struct NetSocketTuningRule: SettingRule {
                 "label": Self.launchDaemonLabel,
                 "existed": existed ? "true" : "false",
                 "priorLoaded": priorLoaded ? "true" : "false",
+                "fileChanged": "true",
+                "bootstrapPerformed": "true",
                 "restoreSysctl": "kern.ipc.somaxconn=\(priorSomax)\nnet.inet.ip.portrange.first=\(priorPort)",
             ]
             if existed {
@@ -107,7 +114,7 @@ public struct NetSocketTuningRule: SettingRule {
                 revertPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
             }
 
-            let plistXML = try Self.plistContent()
+            let plistXML = try Self.plistContent(somaxconn: effectiveSomax, portrangeFirst: effectivePort)
             let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "net-sysctl", content: plistXML, context: context)
             defer { try? context.fs.removeItem(atPath: tempPath) }
 
@@ -116,14 +123,14 @@ public struct NetSocketTuningRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
             }
             revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
-            // Append revert record immediately after install succeeds so bootstrap/sysctl failure still has a valid receipt!
+            // Append revert record and checkpoint immediately after install succeeds!
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .launchDaemonRemove,
                 summary: existed ? "Restore prior \(Self.launchDaemonPath) and socket sysctls" : "Unload \(Self.launchDaemonPath) and restore socket sysctls",
                 payload: revertPayload
             ))
-            try? context.persistRecords(records)
+            try context.persistRecords(records)
 
             _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
@@ -132,8 +139,8 @@ public struct NetSocketTuningRule: SettingRule {
             }
             let live = context.runner.runSudo("/usr/sbin/sysctl", [
                 "-w",
-                "kern.ipc.somaxconn=\(Self.targetSomaxconn)",
-                "net.inet.ip.portrange.first=\(Self.targetPortrangeFirst)",
+                "kern.ipc.somaxconn=\(effectiveSomax)",
+                "net.inet.ip.portrange.first=\(effectivePort)",
             ])
             guard live.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "sysctl failed: \(live.stderr.isEmpty ? live.stdout : live.stderr)")
@@ -142,7 +149,7 @@ public struct NetSocketTuningRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Raised kern.ipc.somaxconn=\(Self.targetSomaxconn) and net.inet.ip.portrange.first=\(Self.targetPortrangeFirst).",
+                detail: "Configured kern.ipc.somaxconn=\(effectiveSomax) and net.inet.ip.portrange.first=\(effectivePort).",
                 commands: cmds
             )
         } catch {

@@ -129,11 +129,11 @@ public struct StorageGCAgentRule: SettingRule {
                     path: scriptPath,
                     content: expectedScript,
                     posixPermissions: 0o755,
+                    extraPayload: ["dependsOnRuleAgent": "true"],
                     summary: "Restore or remove \(scriptPath)",
                     context: context,
                     records: &records
                 )
-                try? context.persistRecords(records)
             }
 
             let uid = getuid()
@@ -150,6 +150,7 @@ public struct StorageGCAgentRule: SettingRule {
                     "existed": existed ? "true" : "false",
                     "priorLoaded": priorLoaded ? "true" : "false",
                     "fileChanged": plistChanged ? "true" : "false",
+                    "bootstrapPerformed": needsBootstrap ? "true" : "false",
                     "manageFile": "true",
                 ]
                 if plistChanged {
@@ -171,7 +172,7 @@ public struct StorageGCAgentRule: SettingRule {
                     summary: plistChanged ? "Unload and restore or remove \(plistPath)" : "Unload LaunchAgent \(Self.agentLabel)",
                     payload: agentPayload
                 ))
-                try? context.persistRecords(records)
+                try context.persistRecords(records)
 
                 _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.agentLabel)"])
                 let boot = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
@@ -204,16 +205,18 @@ public struct DiskCategoryUsage: Codable, Sendable, Equatable {
     public let path: String
     public let sizeKiB: Int64
     public let cleanupHint: String
+    public let isPartial: Bool
 
     public var sizeGiB: Double {
         Double(sizeKiB) / (1024.0 * 1024.0)
     }
 
-    public init(label: String, path: String, sizeKiB: Int64, cleanupHint: String) {
+    public init(label: String, path: String, sizeKiB: Int64, cleanupHint: String, isPartial: Bool = false) {
         self.label = label
         self.path = path
         self.sizeKiB = sizeKiB
         self.cleanupHint = cleanupHint
+        self.isPartial = isPartial
     }
 }
 
@@ -257,7 +260,7 @@ public enum DiskAuditEngine {
         ("Hugging Face cache", "~/.cache/huggingface", "Offload hub weights via `devmac apply --local-ai --ext-volume` (counted inside ~/.cache total)"),
     ]
 
-    public static func measureDirectoryKiB(atPath path: String, runner: CommandRunner) -> Int64? {
+    public static func measureDirectoryKiBWithStatus(atPath path: String, runner: CommandRunner) -> (kib: Int64, isPartial: Bool)? {
         // Large build/cache trees routinely take >15s for `du -Hsk`; never enforce the default 15s cap here.
         // `-H` follows top-level symlinked cache roots without traversing nested symlinks.
         // Even when `du` exits 1 due to partial `Permission denied` on TCC-protected subfolders, stdout still prints the scanned total.
@@ -266,10 +269,14 @@ public enum DiskAuditEngine {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if let firstToken = trimmed.split(whereSeparator: { $0.isWhitespace }).first,
                let kib = Int64(firstToken) {
-                return kib
+                return (kib, !res.succeeded)
             }
         }
         return nil
+    }
+
+    public static func measureDirectoryKiB(atPath path: String, runner: CommandRunner) -> Int64? {
+        measureDirectoryKiBWithStatus(atPath: path, runner: runner)?.kib
     }
 
     public static func run(fs: FileSystemProviding, runner: CommandRunner) -> DiskAuditReport {
@@ -294,13 +301,14 @@ public enum DiskAuditEngine {
             guard fs.isDirectory(atPath: expanded) else { continue }
             let canonical = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
             guard seenCanonical.insert(canonical).inserted else { continue }
-            if let kib = measureDirectoryKiB(atPath: expanded, runner: runner), kib > 0 {
+            if let measured = measureDirectoryKiBWithStatus(atPath: expanded, runner: runner), measured.kib > 0 {
                 canonicalByPath[expanded] = canonical
                 categories.append(DiskCategoryUsage(
                     label: target.label,
                     path: expanded,
-                    sizeKiB: kib,
-                    cleanupHint: target.hint
+                    sizeKiB: measured.kib,
+                    cleanupHint: target.hint,
+                    isPartial: measured.isPartial
                 ))
             }
         }

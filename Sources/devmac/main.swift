@@ -76,6 +76,7 @@ func runMain() -> Int32 {
             role: inv.role,
             preset: inv.preset,
             externalVolumePath: inv.externalVolumePath,
+            expectedExternalVolumeUUID: inv.expectedExternalVolumeUUID,
             gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
             rustOptions: inv.rustOptions,
             openGuidedPanes: false,
@@ -88,14 +89,16 @@ func runMain() -> Int32 {
             fs: fs,
             runner: runner,
             configuredExternalVolume: inv.externalVolumePath,
-            useSavedManifest: parsedInvocation.useSavedManifest && parsedInvocation.configPath == nil
+            manifestPath: parsedInvocation.configPath,
+            useSavedManifest: parsedInvocation.useSavedManifest
         )
         let bootVol = VolumeInspector.inspectVolume(atPath: "/", runner: runner, fs: fs)
         let snapRes = runner.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"])
-        let snapCount = snapRes.succeeded
+        let snapCount: Int? = snapRes.succeeded
             ? snapRes.stdout.components(separatedBy: .newlines).filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("com.apple.TimeMachine.") }.count
-            : 0
-        let activeReceipts = ReceiptStore(fs: fs).listReceipts().filter { !$0.receipt.isReverted }
+            : nil
+        let (allReceipts, receiptDecodeErrors) = ReceiptStore(fs: fs).listReceiptsWithErrors()
+        let activeReceipts = allReceipts.filter { !$0.receipt.isReverted }
 
         let snapshot = HostStatusSnapshot(
             hardware: hardware,
@@ -109,14 +112,16 @@ func runMain() -> Int32 {
             lowHeadroomWarning: (bootVol?.totalGiB ?? 0) > 0 && (bootVol?.freePercent ?? 100) < 15.0,
             localSnapshotCount: snapCount,
             activeReceiptCount: activeReceipts.count,
-            latestReceiptID: activeReceipts.first?.receipt.id
+            latestReceiptID: activeReceipts.first?.receipt.id,
+            receiptErrors: receiptDecodeErrors.map { "\($0.path): \($0.message)" }
         )
         if inv.jsonOutput {
             TerminalUI.printJSON(snapshot)
         } else {
             TerminalUI.printStatus(snapshot)
         }
-        return auditSummary.errorCount > 0 ? 1 : 0
+        let hasStateError = auditSummary.errorCount > 0 || extStatus.stateWarning != nil || !receiptDecodeErrors.isEmpty
+        return hasStateError ? 1 : 0
 
     case .list:
         let rules = RuleRegistry.selectRules(
@@ -150,7 +155,8 @@ func runMain() -> Int32 {
                 fs: fs,
                 runner: runner,
                 configuredExternalVolume: parsedInvocation.externalVolumePath,
-                useSavedManifest: parsedInvocation.useSavedManifest && parsedInvocation.configPath == nil
+                manifestPath: parsedInvocation.configPath,
+                useSavedManifest: parsedInvocation.useSavedManifest
             )
             if parsedInvocation.jsonOutput {
                 TerminalUI.printJSON(st)
@@ -160,7 +166,13 @@ func runMain() -> Int32 {
             return st.stateWarning == nil ? 0 : 1
         case "pause":
             do {
-                let res = try ExternalOffloadManager.pause(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
+                let res = try ExternalOffloadManager.pause(
+                    fs: fs,
+                    runner: runner,
+                    dryRun: parsedInvocation.dryRun,
+                    manifestPath: parsedInvocation.configPath,
+                    useSavedManifest: parsedInvocation.useSavedManifest
+                )
                 if parsedInvocation.jsonOutput {
                     TerminalUI.printJSON(res)
                 } else {
@@ -278,7 +290,7 @@ func runMain() -> Int32 {
             } else {
                 TerminalUI.printRustStatus(st)
             }
-            return 0
+            return st.stateWarning == nil ? 0 : 1
         case "pause":
             do {
                 let res = try RustExternalManager.pauseExternalBuildDir(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
@@ -366,6 +378,7 @@ func runMain() -> Int32 {
             role: inv.role,
             preset: inv.preset,
             externalVolumePath: inv.externalVolumePath,
+            expectedExternalVolumeUUID: inv.expectedExternalVolumeUUID,
             gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
             rustOptions: inv.rustOptions,
             openGuidedPanes: inv.openPanes,
@@ -476,11 +489,11 @@ func runMain() -> Int32 {
         let target: StoredReceipt
         do {
             if let path = parsedInvocation.receiptPath {
-                let receipt = try store.load(fromPath: path)
-                if receipt.isReverted {
-                    throw ReceiptStoreError.alreadyReverted(receipt.id)
+                let canonical = try store.loadCanonical(fromPath: path)
+                if canonical.receipt.isReverted {
+                    throw ReceiptStoreError.alreadyReverted(canonical.receipt.id)
                 }
-                target = StoredReceipt(path: path, receipt: receipt)
+                target = canonical
             } else {
                 target = try store.loadLatestUnreverted()
             }

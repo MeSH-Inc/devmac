@@ -64,6 +64,18 @@ public struct ReceiptStore: Sendable {
         return fallbackPath
     }
 
+    /// Loads an explicit receipt path, preferring the canonical dated receipt in `receipts/<id>.json`
+    /// when it exists so a stale `latest-receipt.json` copy can never replay already-completed records!
+    public func loadCanonical(fromPath path: String) throws -> StoredReceipt {
+        let initial = try load(fromPath: path)
+        let dated = receiptPath(forID: initial.id)
+        if dated != path && fs.fileExists(atPath: dated) {
+            let canonical = try load(fromPath: dated)
+            return StoredReceipt(path: dated, receipt: canonical)
+        }
+        return StoredReceipt(path: path, receipt: initial)
+    }
+
     public func save(_ receipt: StateReceipt) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -155,12 +167,13 @@ public struct ReceiptStore: Sendable {
             try fs.writeData(updatedData, toPath: receiptPath)
         }
 
-        // Advance latest-receipt.json to the next most-recent unreverted receipt, or remove it if none remain.
+        // Advance latest-receipt.json to the next most-recent unreverted receipt.
+        // Only remove latest-receipt.json when the reverted receipt has a canonical dated copy (never delete the sole copy of a legacy latest-only receipt!).
         let remaining = listReceipts().filter { !$0.receipt.isReverted }
         if let nextActive = remaining.first {
             let nextData = try encoder.encode(nextActive.receipt)
             try fs.writeData(nextData, toPath: latestReceiptPath)
-        } else {
+        } else if target != latestReceiptPath {
             try fs.removeRegularFile(atPath: latestReceiptPath)
         }
     }

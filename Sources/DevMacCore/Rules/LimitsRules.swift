@@ -217,7 +217,6 @@ public struct MaxFilesLimitRule: SettingRule {
                     dryRun: false,
                     records: &records
                 )
-                try? context.persistRecords(records)
             } catch {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
             }
@@ -270,6 +269,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 "existed": existed ? "true" : "false",
                 "priorLoaded": priorLoaded ? "true" : "false",
                 "fileChanged": needsDaemonWrite ? "true" : "false",
+                "bootstrapPerformed": needsDaemonBootstrap ? "true" : "false",
             ]
             if needsLiveRaise {
                 payload["restoreMaxfiles"] = "\(priorLimits.soft) \(priorLimits.hard)"
@@ -298,7 +298,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 summary: "Restore or remove \(Self.launchDaemonPath)",
                 payload: payload
             ))
-            try? context.persistRecords(records)
+            try context.persistRecords(records)
 
             if needsDaemonBootstrap {
                 _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])

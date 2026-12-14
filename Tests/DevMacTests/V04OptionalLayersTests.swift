@@ -409,6 +409,10 @@ final class V04OptionalLayersTests: XCTestCase {
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
             }
+            if exe == "/usr/bin/defaults", args.first == "read-type", args.count >= 3 {
+                if defaultsStore["\(args[1])::\(args[2])"] != nil { return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "") }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist")
+            }
             if exe == "/usr/bin/defaults", args.first == "read", args.count >= 3 {
                 if let v = defaultsStore["\(args[1])::\(args[2])"] { return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "") }
                 return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist")

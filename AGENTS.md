@@ -38,7 +38,7 @@ Default to `standard` or `agentic` — both base profiles make zero Gatekeeper/s
   - `--high-power`: supported Apple Silicon Max/Ultra/M4 Pro Macs running sustained loads (`pmset -c powermode 2`; louder fans).
   - `--disable-boot-spotlight`: **only** headless/SSH-only CI or build boxes (explicitly warn it breaks Cmd+Space app launch, Finder, Mail, and System Settings search).
 - **Layer 2 · Toolchains & Shared APFS Offload:**
-  - `--ext-volume /Volumes/<APFS>`: shared external APFS SSD for `--rust`, `--xcode`, `--caches`, `--local-ai`, `--jvm-mobile`, and `--agent-budget` worktrees. Env-based caches auto-fallback to `~/DevBuild.noindex` on unplug; persistent bindings switch via `devmac ext pause` / `devmac ext resume`.
+  - `--ext-volume /Volumes/<APFS>`: shared external APFS SSD for `--rust`, `--xcode`, `--caches`, `--local-ai`, `--jvm-mobile`, and `--agent-budget` worktrees. Env-based caches auto-fallback to `~/DevBuild.noindex` in new shells (or after reloading the shell env script) when unplugged; persistent bindings switch via `devmac ext pause` / `devmac ext resume`.
   - `--containers`: container VM disk Time Machine exclusions + VirtioFS/RAM/`DOCKER_HOST` audit + BuildKit env.
   - `--local-ai`: Apple Silicon `iogpu.wired_limit_mb` (defaults to `min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs; skipped on `<=16 GiB` unless `--gpu-wired-gb` is explicit), model offload, and Ollama flash-attention/q8_0 KV cache.
 - **Layer 3 · Craft, Ergonomics & System Tuning:**
@@ -55,7 +55,7 @@ Note: `devmac` intentionally does **not** set `HOMEBREW_CASK_OPTS="--no-quaranti
 - **Declarative dotfiles (Nix, Chezmoi, GNU Stow, modular `conf.d`):** pass `--no-shell-rc` so `devmac` does not edit `~/.zshrc` or `~/.bash_profile`.
 - **Existing `~/.cargo/config.toml`:** if `rust.cargo-config` reports `[WARN]` for colliding TOML tables (`[build]`, `[env]`, etc.), do **not** pass `--force-cargo-merge` without explicit approval. Let `devmac` write `~/.config/devmac/cargo-recommended.toml`, then show the diff and merge only what the user wants.
 - **External drives:** accept only volumes reported as writable APFS with at least 10 GiB free. Never route Cargo targets, DerivedData, caches, or Git repos onto ExFAT, FAT32, NTFS, or read-only Time Machine destinations.
-- **Travel ergonomics:** mention `devmac ext status`, `devmac ext pause`, and `devmac ext resume` for MacBook users who unplug their external APFS SSD while travelling.
+- **Travel ergonomics:** mention `devmac ext status`, `devmac ext pause`, and `devmac ext resume` for MacBook users who unplug their external APFS SSD while travelling (and remind them to run `devmac ext resume` before `devmac revert` so paused edits don't show up as manual-edit conflicts).
 
 ### 3. Preview with `--dry-run`, then obtain approval
 

@@ -53,6 +53,8 @@ public struct SettingContext: Sendable {
     public let role: HostRole
     public let preset: Preset?
     public let externalVolumePath: String?
+    /// Expected external volume UUID from saved manifest (blocks silent rebinding if another drive shares the mount point).
+    public let expectedExternalVolumeUUID: String?
     public let gpuWiredLimitGiB: Int?
     public let rustOptions: RustOptions
     public let openGuidedPanes: Bool
@@ -70,6 +72,7 @@ public struct SettingContext: Sendable {
         role: HostRole = .laptop,
         preset: Preset? = nil,
         externalVolumePath: String? = nil,
+        expectedExternalVolumeUUID: String? = nil,
         gpuWiredLimitGiB: Int? = nil,
         rustOptions: RustOptions = RustOptions(),
         openGuidedPanes: Bool = false,
@@ -89,9 +92,13 @@ public struct SettingContext: Sendable {
         let rawExt = externalVolumePath ?? rustOptions.externalVolumePath
         let resolvedExt = rawExt.map { RuleHelpers.normalizeMountPath($0) }
         self.externalVolumePath = resolvedExt
+        self.expectedExternalVolumeUUID = expectedExternalVolumeUUID
         self.gpuWiredLimitGiB = gpuWiredLimitGiB
 
         var mergedRust = rustOptions
+        if enabledModules.contains(.rust) {
+            mergedRust.enabled = true
+        }
         if mergedRust.externalVolumePath == nil, let resolvedExt {
             mergedRust.externalVolumePath = resolvedExt
         } else if let rExt = mergedRust.externalVolumePath {
@@ -449,7 +456,8 @@ public enum RuleHelpers {
         records[idx].payload["postApplySHA256"] = sha256Hex(of: data)
     }
 
-    /// Writes a user file atomically with pre-write backup AND post-write SHA-256 fingerprint.
+    /// Writes a user file atomically with pre-write backup, dangling-symlink tracking, mode preservation,
+    /// non-managed content change tracking, post-write SHA-256 fingerprint, AND mandatory receipt checkpointing.
     /// Commits the revert record ONLY AFTER `writeString` succeeds so failed writes never leave
     /// incomplete unfinalized records in the receipt.
     public static func writeManagedFile(
@@ -458,14 +466,20 @@ public enum RuleHelpers {
         content: String,
         posixPermissions: Int? = nil,
         managedSection: String? = nil,
+        nonManagedContentChanged: Bool = false,
+        extraPayload: [String: String] = [:],
         summary: String,
         context: SettingContext,
         records: inout [RevertRecord]
     ) throws {
         let existingRecordIdx = records.firstIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path })
+        let wasSymlink = context.fs.isSymlink(atPath: path)
         let existedBefore = context.fs.fileExists(atPath: path)
+        let resolvedTargetPath = wasSymlink ? context.fs.resolveSymlinkTarget(atPath: path) : path
+        let priorPerms = existedBefore ? context.fs.posixPermissions(atPath: resolvedTargetPath) : nil
         var stagedBackupPath: String? = nil
         var stagedBackupSHA: String? = nil
+        var priorText: String? = nil
 
         if existingRecordIdx == nil && existedBefore {
             try ensureBackupDirectory(context: context)
@@ -477,6 +491,21 @@ public enum RuleHelpers {
             try context.fs.writeData(priorData, toPath: backupPath)
             stagedBackupPath = backupPath
             stagedBackupSHA = sha256Hex(of: priorData)
+            priorText = String(data: priorData, encoding: .utf8)
+        } else if existedBefore {
+            priorText = try? context.fs.readString(atPath: path)
+        }
+
+        // Automatically detect if non-managed content outside the managed section changed (e.g., `--force-cargo-merge`!).
+        var detectedNonManagedChange = nonManagedContentChanged
+        if !detectedNonManagedChange, let managedSection, let priorText {
+            let priorOutside = ManagedBlock.remove(section: managedSection, from: priorText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let newOutside = ManagedBlock.remove(section: managedSection, from: content)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if priorOutside != newOutside {
+                detectedNonManagedChange = true
+            }
         }
 
         let intendedData = Data(content.utf8)
@@ -489,6 +518,12 @@ public enum RuleHelpers {
 
         if let idx = existingRecordIdx {
             records[idx].payload["postApplySHA256"] = postSHA
+            if detectedNonManagedChange {
+                records[idx].payload["nonManagedContentChanged"] = "true"
+            }
+            for (k, v) in extraPayload {
+                records[idx].payload[k] = v
+            }
             if let managedSection {
                 var sections = (records[idx].payload["managedSection"] ?? "")
                     .split(separator: ",")
@@ -509,6 +544,16 @@ public enum RuleHelpers {
                 "existed": existedBefore ? "true" : "false",
                 "postApplySHA256": postSHA,
             ]
+            if wasSymlink && !existedBefore {
+                payload["wasDanglingSymlink"] = "true"
+                payload["resolvedTargetPath"] = resolvedTargetPath
+            }
+            if let mode = priorPerms ?? posixPermissions {
+                payload["posixPermissions"] = String(format: "%04o", mode)
+            }
+            if detectedNonManagedChange {
+                payload["nonManagedContentChanged"] = "true"
+            }
             if let stagedBackupPath { payload["backupPath"] = stagedBackupPath }
             if let stagedBackupSHA { payload["backupSHA256"] = stagedBackupSHA }
             if let managedSection {
@@ -517,6 +562,9 @@ public enum RuleHelpers {
                     payload["managedSectionHashes"] = encodeSectionHashes([managedSection: sha256Hex(of: Data(body.utf8))])
                 }
             }
+            for (k, v) in extraPayload {
+                payload[k] = v
+            }
             records.append(RevertRecord(
                 ruleID: ruleID,
                 kind: .restoreFile,
@@ -524,6 +572,7 @@ public enum RuleHelpers {
                 payload: payload
             ))
         }
+        try context.persistRecords(records)
     }
 
     /// Converts simple POSIX `export KEY="VALUE"` lines into fish `set -gx KEY "VALUE"` when shell == .fish.
@@ -714,30 +763,87 @@ public enum RuleHelpers {
         return false
     }
 
+    /// Parses shell assignment lines (`export VAR=VAL`, `VAR=VAL`, or fish `set -gx VAR VAL`)
+    /// so unrelated lines containing the value substring cannot produce false positives.
+    public static func shellTextDefinesEnv(varName: String, expectedValue: String, in text: String) -> Bool {
+        func unquote(_ raw: String) -> String {
+            var s = raw.trimmingCharacters(in: .whitespaces)
+            if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")), s.count >= 2 {
+                s = String(s.dropFirst().dropLast())
+            } else if let hash = s.firstIndex(of: "#") {
+                s = String(s[..<hash]).trimmingCharacters(in: .whitespaces)
+            }
+            return s
+        }
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+
+            // Fish: `set -gx VAR VAL` / `set -x VAR VAL`
+            if line.hasPrefix("set ") {
+                let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                var idx = 1
+                var hasExportFlag = false
+                while idx < tokens.count && tokens[idx].hasPrefix("-") {
+                    if tokens[idx].contains("x") { hasExportFlag = true }
+                    idx += 1
+                }
+                if hasExportFlag, idx + 1 < tokens.count, tokens[idx] == varName {
+                    let val = unquote(tokens[(idx + 1)...].joined(separator: " "))
+                    if val == expectedValue { return true }
+                }
+                continue
+            }
+
+            // POSIX: optional `export ` followed by `VAR=VAL`
+            var candidate = line
+            if candidate.hasPrefix("export ") {
+                candidate = String(candidate.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            if let eq = candidate.firstIndex(of: "=") {
+                let lhs = String(candidate[..<eq]).trimmingCharacters(in: .whitespaces)
+                if lhs == varName {
+                    let rhs = unquote(String(candidate[candidate.index(after: eq)...]))
+                    if rhs == expectedValue { return true }
+                }
+            }
+        }
+        return false
+    }
+
     public static func isEnvConfigured(
         varName: String,
         expectedSubstring: String,
         section: String,
         context: SettingContext
     ) -> Bool {
-        if let live = context.fs.environmentVariable(varName), live.contains(expectedSubstring) {
+        if let live = context.fs.environmentVariable(varName), live == expectedSubstring {
             return true
         }
-        if shellEnvContains(section: section, expectedSubstring: varName, context: context),
-           shellEnvContains(section: section, expectedSubstring: expectedSubstring, context: context) {
-            return true
+        if let env = try? context.fs.readString(atPath: context.shellEnvFile),
+           let sectionBody = ManagedBlock.extract(section: section, from: env),
+           shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: sectionBody) {
+            if context.noShellRC || context.shellRCFile == nil {
+                return true
+            }
+            if let rcFile = context.shellRCFile,
+               let rc = try? context.fs.readString(atPath: rcFile),
+               ManagedBlock.contains(section: "shell", in: rc) {
+                return true
+            }
         }
         let zshConfD = context.fs.expandTilde("~/.config/zsh/conf.d")
         for file in context.fs.listDirectory(atPath: zshConfD) where file.hasSuffix(".zsh") {
             if let text = try? context.fs.readString(atPath: "\(zshConfD)/\(file)"),
-               text.contains(varName) && text.contains(expectedSubstring) {
+               shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: text) {
                 return true
             }
         }
         let fishConfD = context.fs.expandTilde("~/.config/fish/conf.d")
         for file in context.fs.listDirectory(atPath: fishConfD) where file.hasSuffix(".fish") {
             if let text = try? context.fs.readString(atPath: "\(fishConfD)/\(file)"),
-               text.contains(varName) && text.contains(expectedSubstring) {
+               shellTextDefinesEnv(varName: varName, expectedValue: expectedSubstring, in: text) {
                 return true
             }
         }
@@ -824,24 +930,26 @@ public enum RuleHelpers {
                 return .unreadable("Could not determine plist type for \(domain) \(key): \(err.isEmpty ? "exit \(typeRes.exitCode)" : err)")
             }
             let typeOut = typeRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            var detectedType: String? = nil
-            if !typeOut.isEmpty {
-                let lower = typeOut.lowercased()
-                if lower.contains("boolean") { detectedType = "bool" }
-                else if lower.contains("integer") { detectedType = "int" }
-                else if lower.contains("float") || lower.contains("real") { detectedType = "float" }
-                else if lower.contains("string") { detectedType = "string" }
-                else {
-                    return .unreadable("Unsupported plist type '\(typeOut)' for \(domain) \(key)")
-                }
+            guard !typeOut.isEmpty else {
+                return .unreadable("`defaults read-type \(domain) \(key)` returned empty type output")
+            }
+            let lower = typeOut.lowercased()
+            let detectedType: String
+            if lower.contains("boolean") { detectedType = "bool" }
+            else if lower.contains("integer") { detectedType = "int" }
+            else if lower.contains("float") || lower.contains("real") { detectedType = "float" }
+            else if lower.contains("string") { detectedType = "string" }
+            else {
+                return .unreadable("Unsupported plist type '\(typeOut)' for \(domain) \(key)")
             }
             return .present(value: val, plistType: detectedType)
         }
         let err = res.stderr.lowercased()
-        if err.contains("does not exist") || err.contains("not found") || err.contains("missing") || err.isEmpty {
+        if err.contains("does not exist") || err.contains("not found") || err.contains("missing") {
             return .absent
         }
-        return .unreadable(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+        let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .unreadable(detail.isEmpty ? "`defaults read \(domain) \(key)` failed with exit \(res.exitCode) and no error details" : detail)
     }
 
     public static func readDefault(domain: String, key: String, runner: CommandRunner) -> String? {
@@ -900,6 +1008,11 @@ public enum RuleHelpers {
                 summary: "Restore defaults \(domain) \(key)",
                 payload: payload
             ))
+            do {
+                try context.persistRecords(records)
+            } catch {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "Wrote default \(domain) \(key) but failed persisting receipt checkpoint: \(error.localizedDescription)")
+            }
         }
         return res
     }

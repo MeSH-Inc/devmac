@@ -34,7 +34,15 @@ enum InteractiveWizard {
             return 2
         }
         TerminalUI.printBanner(hardware: hardware)
-        print("Auto-detect-first setup wizard. Every change is previewed in dry-run, recorded in a revert receipt, and saved to ~/.config/devmac/profile.json.")
+        let introSuffix: String
+        if dryRunOnly {
+            introSuffix = "Running in --dry-run preview mode (no changes or manifest will be written)."
+        } else if saveManifest {
+            introSuffix = "Every change is previewed in dry-run, recorded in a revert receipt, and saved to ~/.config/devmac/profile.json."
+        } else {
+            introSuffix = "Every change is previewed in dry-run and recorded in a revert receipt (--no-save-manifest / --no-manifest active)."
+        }
+        print("Auto-detect-first setup wizard. \(introSuffix)")
         print("")
 
         // Upfront auto-detection of hardware, volumes, and Layer 2 toolchains

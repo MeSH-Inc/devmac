@@ -39,7 +39,7 @@ final class EngineApplyRevertTests: XCTestCase {
             if exe == "/usr/bin/tmutil", args.first == "isexcluded" { return CommandResult(exitCode: 0, stdout: "[Included] path\n", stderr: "") }
             if exe == "/bin/launchctl", args == ["limit", "maxfiles"] { return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "") }
             if exe == "/usr/sbin/DevToolsSecurity" { return CommandResult(exitCode: 0, stdout: "Developer mode is currently disabled.\n", stderr: "") }
-            if exe == "/usr/sbin/dseditgroup" { return CommandResult(exitCode: 0, stdout: "no testdev is NOT a member of _developer\n", stderr: "") }
+            if exe == "/usr/sbin/dseditgroup" { return CommandResult(exitCode: 67, stdout: "no testdev is NOT a member of _developer\n", stderr: "") }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
@@ -548,11 +548,14 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertTrue(fishFile.contains("set -gx HOMEBREW_NO_AUTO_UPDATE 1"))
         XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.zshrc")))
 
-        // Live env var should satisfy audit even without devmac shell file
+        // Live env var should satisfy audit only when ALL 3 required Homebrew vars are set!
         let fs2 = try SandboxFileSystem()
         defer { fs2.cleanup() }
         fs2.envVars["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         let ctx2 = SettingContext(fs: fs2, runner: runner, hardware: sampleHardware, profile: .agentic)
+        XCTAssertEqual(HomebrewAgentEnvRule().audit(context: ctx2).status, .needsAction)
+        fs2.envVars["HOMEBREW_NO_ANALYTICS"] = "1"
+        fs2.envVars["HOMEBREW_NO_ENV_HINTS"] = "1"
         XCTAssertEqual(HomebrewAgentEnvRule().audit(context: ctx2).status, .configured)
     }
 
@@ -622,6 +625,7 @@ final class EngineApplyRevertTests: XCTestCase {
                 return CommandResult(exitCode: 0, stdout: apfsPlist, stderr: "")
             }
             if exe == "/usr/bin/which" { return CommandResult(exitCode: 1, stdout: "", stderr: "") }
+            if exe == "/usr/bin/defaults", args.first == "read" { return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist") }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
         let paused = try RustExternalManager.pauseExternalBuildDir(fs: fs, runner: extRunner, dryRun: false)

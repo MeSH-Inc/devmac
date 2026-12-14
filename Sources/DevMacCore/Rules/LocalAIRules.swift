@@ -139,7 +139,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 summary: existed ? "Restore prior \(Self.launchDaemonPath) and iogpu.wired_limit_mb=\(prior)" : "Unload \(Self.launchDaemonPath) and restore iogpu.wired_limit_mb=\(prior)",
                 payload: revertPayload
             ))
-            try? context.persistRecords(records)
+            try context.persistRecords(records)
 
             _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])

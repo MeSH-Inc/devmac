@@ -94,14 +94,16 @@ public struct DevToolsSecurityRule: SettingRule {
 
     private func probeDeveloperGroup(context: SettingContext) -> TriState {
         let grp = context.runner.run("/usr/sbin/dseditgroup", ["-o", "checkmember", "-m", context.fs.currentUser, "_developer"])
-        guard grp.succeeded else {
-            let err = grp.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .unknown(err.isEmpty ? "dseditgroup checkmember exited \(grp.exitCode)" : err)
-        }
         let lower = grp.stdout.lowercased()
-        if lower.contains("yes ") { return .enabled }
-        if lower.contains("no ") { return .disabled }
-        return .unknown("unrecognized dseditgroup output: '\(grp.stdout.trimmingCharacters(in: .whitespacesAndNewlines))'")
+        // On macOS, `dseditgroup -o checkmember` exits 0 for "yes ..." and exits 67 (EX_NOUSER / non-member) for "no ..."!
+        if grp.succeeded && lower.contains("yes ") { return .enabled }
+        if (grp.exitCode == 0 || grp.exitCode == 67) && lower.contains("no ") { return .disabled }
+        let err = grp.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let out = grp.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !grp.succeeded {
+            return .unknown(err.isEmpty ? "dseditgroup checkmember exited \(grp.exitCode)\(out.isEmpty ? "" : ": \(out)")" : err)
+        }
+        return .unknown("unrecognized dseditgroup output: '\(out)'")
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
@@ -180,7 +182,11 @@ public struct DevToolsSecurityRule: SettingRule {
                 summary: "Restore DevToolsSecurity to disabled",
                 payload: ["priorEnabled": "false"]
             ))
-            try? context.persistRecords(records)
+            do {
+                try context.persistRecords(records)
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Enabled DevToolsSecurity but failed persisting receipt checkpoint: \(error.localizedDescription)")
+            }
         }
         if needsGroupAdd {
             let r2 = context.runner.runSudo("/usr/sbin/dseditgroup", ["-o", "edit", "-a", context.fs.currentUser, "-t", "user", "_developer"])
@@ -193,6 +199,11 @@ public struct DevToolsSecurityRule: SettingRule {
                 summary: "Remove \(context.fs.currentUser) from _developer group",
                 payload: ["user": context.fs.currentUser, "group": "_developer"]
             ))
+            do {
+                try context.persistRecords(records)
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Added \(context.fs.currentUser) to _developer but failed persisting receipt checkpoint: \(error.localizedDescription)")
+            }
         }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled DevToolsSecurity and verified _developer group membership.", commands: cmds)
     }

@@ -12,9 +12,10 @@ struct HostStatusSnapshot: Codable, Sendable {
     let bootVolumeTotalGiB: Int
     let bootVolumeFreePercent: Double
     let lowHeadroomWarning: Bool
-    let localSnapshotCount: Int
+    let localSnapshotCount: Int?
     let activeReceiptCount: Int
     let latestReceiptID: String?
+    let receiptErrors: [String]
 }
 
 enum TerminalUI {
@@ -141,11 +142,18 @@ enum TerminalUI {
             let headroomBadge = snap.lowHeadroomWarning ? red("LOW HEADROOM (<15%)") : green("HEALTHY")
             print("  Boot APFS:  \(snap.bootVolumeFreeGiB) GiB free / \(snap.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(headroomBadge)]")
         }
-        print("  Snapshots:  \(snap.localSnapshotCount) local Time Machine APFS snapshot(s) on /")
+        if let snapCount = snap.localSnapshotCount {
+            print("  Snapshots:  \(snapCount) local Time Machine APFS snapshot(s) on /")
+        } else {
+            print("  Snapshots:  \(yellow("UNKNOWN")) (could not query `tmutil listlocalsnapshots /`)")
+        }
         if let latest = snap.latestReceiptID {
             print("  Receipts:   \(snap.activeReceiptCount) active (latest: \(bold(latest)))")
         } else {
             print("  Receipts:   \(dim("0 active receipts"))")
+        }
+        if !snap.receiptErrors.isEmpty {
+            print("  \(red("Corrupt:"))    \(red("\(snap.receiptErrors.count) unreadable receipt(s) — run `devmac receipts` to inspect"))")
         }
     }
 
@@ -279,6 +287,9 @@ enum TerminalUI {
         print("  Cargo version:       \(st.cargoVersion ?? "not found")")
         print("  Cargo config:        \(st.cargoConfigPath)")
         print("  Active build-dir:    \(st.activeBuildDir ?? dim("(default per-workspace target/ or symlink)"))")
+        if let warn = st.stateWarning {
+            print("  \(red("Warning:"))             \(red(warn))")
+        }
         if let paused = st.pausedExternalBuildDir {
             print("  Paused external dir: \(yellow(paused)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
         }
@@ -322,7 +333,8 @@ enum TerminalUI {
         for cat in report.categories {
             let sizeStr = formatBytesFromKiB(cat.sizeKiB).padding(toLength: 11, withPad: " ", startingAt: 0)
             let styledSize = cat.sizeGiB >= 10.0 ? yellow(sizeStr) : cyan(sizeStr)
-            print("    \(styledSize) \(bold(cat.label.padding(toLength: 26, withPad: " ", startingAt: 0))) \(dim(cat.path))")
+            let partialTag = cat.isPartial ? yellow(" (partial)") : ""
+            print("    \(styledSize) \(bold(cat.label.padding(toLength: 26, withPad: " ", startingAt: 0))) \(dim(cat.path))\(partialTag)")
             print("                \(dim("Hint: \(cat.cleanupHint)"))")
         }
         print("")

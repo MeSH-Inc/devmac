@@ -45,6 +45,17 @@ public enum ActionStatus: String, Codable, Sendable {
     case reverted
 }
 
+public enum RevertDisposition: String, Codable, Sendable {
+    case reverted
+    case alreadyClean = "already-clean"
+    case wouldRevert = "would-revert"
+    case preservedNonEmptyDirectory = "preserved-non-empty-dir"
+    case deferredSudo = "deferred-sudo"
+    case deferredUnmountedVolume = "deferred-unmounted-volume"
+    case conflict
+    case failed
+}
+
 public struct ActionOutcome: Codable, Sendable, Equatable {
     public let ruleID: String
     public let title: String
@@ -53,6 +64,7 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
     public let commands: [String]
     public let guidedURLs: [String]
     public let suggestedItems: [String]
+    public let revertDisposition: RevertDisposition?
 
     public init(
         ruleID: String,
@@ -61,7 +73,8 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         detail: String,
         commands: [String] = [],
         guidedURLs: [String] = [],
-        suggestedItems: [String] = []
+        suggestedItems: [String] = [],
+        revertDisposition: RevertDisposition? = nil
     ) {
         self.ruleID = ruleID
         self.title = title
@@ -70,5 +83,6 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         self.commands = commands
         self.guidedURLs = guidedURLs
         self.suggestedItems = suggestedItems
+        self.revertDisposition = revertDisposition
     }
 }

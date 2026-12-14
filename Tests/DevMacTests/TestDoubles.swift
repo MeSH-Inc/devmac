@@ -119,11 +119,9 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     func posixPermissions(atPath path: String) -> Int? {
-        guard let attrs = try? fm.attributesOfItem(atPath: mapPath(path)),
-              let perms = attrs[.posixPermissions] as? NSNumber else {
-            return nil
-        }
-        return perms.intValue & 0o777
+        var st = stat()
+        guard stat(mapPath(path), &st) == 0 else { return nil }
+        return Int(st.st_mode) & 0o777
     }
 
     func isWritable(atPath path: String) -> Bool {
@@ -165,13 +163,16 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         }
     }
 
-    func writeData(_ data: Data, toPath path: String) throws {
+    func writeData(_ data: Data, toPath path: String, posixPermissions: Int?) throws {
         if failWritesAtPaths.contains(path) {
             throw NSError(domain: "DevMacTests", code: 5, userInfo: [NSLocalizedDescriptionKey: "Simulated write failure at \(path)"])
         }
         let url = resolveWriteTarget(path)
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
+        if let perms = posixPermissions {
+            try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: url.path)
+        }
     }
 
     func createDirectory(atPath path: String, posixPermissions: Int?) throws {

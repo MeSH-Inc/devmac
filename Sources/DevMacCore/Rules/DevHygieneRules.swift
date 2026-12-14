@@ -80,6 +80,11 @@ public struct GitMacOSPerfRule: SettingRule {
                 summary: "Restore git config --global \(entry.key)",
                 payload: ["key": entry.key, "prior": entry.prior ?? "__ABSENT__"]
             ))
+            do {
+                try context.persistRecords(records)
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Set git \(entry.key) but failed persisting receipt checkpoint: \(error.localizedDescription)")
+            }
         }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled \(pending.count) Git macOS performance settings.", commands: cmds)
     }
@@ -99,13 +104,20 @@ public struct HomebrewAgentEnvRule: SettingRule {
     public init() {}
 
     public func audit(context: SettingContext) -> AuditReportItem {
-        if RuleHelpers.isEnvConfigured(varName: "HOMEBREW_NO_AUTO_UPDATE", expectedSubstring: "1", section: "homebrew", context: context) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent-friendly Homebrew env vars (HOMEBREW_NO_AUTO_UPDATE=1) are active.")
+        let autoOff = RuleHelpers.isEnvConfigured(varName: "HOMEBREW_NO_AUTO_UPDATE", expectedSubstring: "1", section: "homebrew", context: context)
+        let analyticsOff = RuleHelpers.isEnvConfigured(varName: "HOMEBREW_NO_ANALYTICS", expectedSubstring: "1", section: "homebrew", context: context)
+        let hintsOff = RuleHelpers.isEnvConfigured(varName: "HOMEBREW_NO_ENV_HINTS", expectedSubstring: "1", section: "homebrew", context: context)
+        if autoOff && analyticsOff && hintsOff {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "All 3 agent-friendly Homebrew env vars (HOMEBREW_NO_AUTO_UPDATE, HOMEBREW_NO_ANALYTICS, HOMEBREW_NO_ENV_HINTS) are active.")
         }
+        var missing: [String] = []
+        if !autoOff { missing.append("HOMEBREW_NO_AUTO_UPDATE=1") }
+        if !analyticsOff { missing.append("HOMEBREW_NO_ANALYTICS=1") }
+        if !hintsOff { missing.append("HOMEBREW_NO_ENV_HINTS=1") }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "HOMEBREW_NO_AUTO_UPDATE=1 is not configured.",
+            detail: "Missing Homebrew agent env var(s): \(missing.joined(separator: ", ")).",
             remediation: "Run `devmac apply --profile agentic`."
         )
     }
@@ -173,9 +185,11 @@ public struct QuietCLIEnvRule: SettingRule {
     """
 
     public func audit(context: SettingContext) -> AuditReportItem {
-        let configured = RuleHelpers.isEnvConfigured(varName: "DO_NOT_TRACK", expectedSubstring: "1", section: "quiet-cli", context: context)
-            && RuleHelpers.shellEnvContains(section: "quiet-cli", expectedSubstring: "NPM_CONFIG_UPDATE_NOTIFIER", context: context)
-        if configured {
+        let exactSection = RuleHelpers.shellEnvSectionMatches(section: "quiet-cli", expectedBody: Self.quietExports, preFormatted: false, context: context)
+        let externalCore = RuleHelpers.isEnvConfigured(varName: "DO_NOT_TRACK", expectedSubstring: "1", section: "quiet-cli", context: context)
+            && RuleHelpers.isEnvConfigured(varName: "NEXT_TELEMETRY_DISABLED", expectedSubstring: "1", section: "quiet-cli", context: context)
+            && RuleHelpers.isEnvConfigured(varName: "NPM_CONFIG_UPDATE_NOTIFIER", expectedSubstring: "false", section: "quiet-cli", context: context)
+        if exactSection || externalCore {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Cross-ecosystem CLI telemetry & update-nag suppression is active.")
         }
         return AuditReportItem(

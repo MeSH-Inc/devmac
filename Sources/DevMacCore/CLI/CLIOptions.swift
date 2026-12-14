@@ -36,6 +36,8 @@ public struct CLIInvocation: Sendable, Equatable {
     public var saveManifest: Bool
     public var saveManifestExplicitlySet: Bool
     public var externalVolumePath: String?
+    /// Expected external volume UUID inherited from the saved manifest (prevents silent rebinding when a different drive shares the same mount name).
+    public var expectedExternalVolumeUUID: String?
     public var gpuWiredLimitGiB: Int?
     public var dryRun: Bool
     public var explicitApply: Bool
@@ -44,6 +46,7 @@ public struct CLIInvocation: Sendable, Equatable {
     public var allowSudo: Bool
     public var allowRoot: Bool
     public var noShellRC: Bool
+    public var noShellRCExplicitlySet: Bool
     public var strictExit: Bool
     public var revertAll: Bool
     public var listAll: Bool
@@ -99,6 +102,7 @@ public struct CLIInvocation: Sendable, Equatable {
         saveManifest: Bool = true,
         saveManifestExplicitlySet: Bool = false,
         externalVolumePath: String? = nil,
+        expectedExternalVolumeUUID: String? = nil,
         gpuWiredLimitGiB: Int? = nil,
         dryRun: Bool = false,
         explicitApply: Bool = false,
@@ -107,6 +111,7 @@ public struct CLIInvocation: Sendable, Equatable {
         allowSudo: Bool = true,
         allowRoot: Bool = false,
         noShellRC: Bool = false,
+        noShellRCExplicitlySet: Bool = false,
         strictExit: Bool = false,
         revertAll: Bool = false,
         listAll: Bool = false,
@@ -136,6 +141,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.saveManifestExplicitlySet = saveManifestExplicitlySet
         let normalizedExt = externalVolumePath.map { RuleHelpers.normalizeMountPath($0) }
         self.externalVolumePath = normalizedExt
+        self.expectedExternalVolumeUUID = expectedExternalVolumeUUID
         self.gpuWiredLimitGiB = gpuWiredLimitGiB
         self.dryRun = dryRun
         self.explicitApply = explicitApply
@@ -144,6 +150,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.allowSudo = allowSudo
         self.allowRoot = allowRoot
         self.noShellRC = noShellRC
+        self.noShellRCExplicitlySet = noShellRCExplicitlySet
         self.strictExit = strictExit
         self.revertAll = revertAll
         self.listAll = listAll
@@ -187,6 +194,7 @@ public struct CLIInvocation: Sendable, Equatable {
 
         if copy.externalVolumePath == nil {
             copy.externalVolumePath = manifest.externalVolumePath.map { RuleHelpers.normalizeMountPath($0) }
+            copy.expectedExternalVolumeUUID = manifest.externalVolumeUUID
         }
         if copy.gpuWiredLimitGiB == nil {
             copy.gpuWiredLimitGiB = manifest.gpuWiredLimitGiB
@@ -205,10 +213,10 @@ public struct CLIInvocation: Sendable, Equatable {
         mergedRust.externalVolumePath = copy.externalVolumePath
         copy.rustOptions = mergedRust
 
-        copy.skipIDs.formUnion(manifest.skipIDs)
-        // Explicit `--only <id>` always overrides saved manifest `skipIDs` for that run!
-        copy.skipIDs.subtract(copy.onlyIDs)
-        if !copy.noShellRC {
+        // Explicit `--only <id>` overrides ONLY inherited manifest `skipIDs`, NEVER an explicit CLI `--skip <id>`!
+        let inheritedSkips = Set(manifest.skipIDs).subtracting(copy.onlyIDs)
+        copy.skipIDs.formUnion(inheritedSkips)
+        if !copy.noShellRCExplicitlySet {
             copy.noShellRC = manifest.noShellRC
         }
         return copy
@@ -432,6 +440,10 @@ public enum CLIParser {
                 inv.allowRoot = true
             case "--no-shell-rc":
                 inv.noShellRC = true
+                inv.noShellRCExplicitlySet = true
+            case "--shell-rc":
+                inv.noShellRC = false
+                inv.noShellRCExplicitlySet = true
             case "--strict":
                 inv.strictExit = true
             case "--all":
@@ -737,6 +749,7 @@ public enum ShellCompletions {
                     '--no-sudo[Skip sudo rules]' \\
                     '--allow-root[Override guard against running as root]' \\
                     '--no-shell-rc[Do not touch ~/.zshrc or ~/.bash_profile]' \\
+                    '--shell-rc[Re-enable shell RC wiring when overriding saved noShellRC=true]' \\
                     '--open-panes[Open System Settings panes]' \\
                     '--copy[Copy detected Spotlight paths to clipboard]' \\
                     '--reveal[Reveal detected Spotlight paths in Finder]' \\
@@ -818,7 +831,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --force-cargo-merge --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --force-cargo-merge --json" -- "$cur") )
                   ;;
               esac
             }

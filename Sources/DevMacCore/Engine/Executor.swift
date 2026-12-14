@@ -35,25 +35,23 @@ public struct RevertSummary: Codable, Sendable {
     public let outcomes: [ActionOutcome]
 
     public var failedCount: Int {
-        outcomes.filter { $0.status == .failed }.count
+        outcomes.filter { $0.revertDisposition == .failed || ($0.revertDisposition == nil && $0.status == .failed) }.count
     }
 
     public var conflictCount: Int {
-        outcomes.filter { $0.status == .warning }.count
+        outcomes.filter { $0.revertDisposition == .conflict || ($0.revertDisposition == nil && $0.status == .warning) }.count
     }
 
     public var deferredSudoCount: Int {
-        outcomes.filter { $0.status == .skipped && $0.detail.contains("--no-sudo") }.count
+        outcomes.filter { $0.revertDisposition == .deferredSudo }.count
     }
 
     public var deferredUnmountedCount: Int {
-        outcomes.filter { $0.status == .skipped && $0.detail.contains("unmounted") }.count
+        outcomes.filter { $0.revertDisposition == .deferredUnmountedVolume }.count
     }
 
     public var preservedDirectoryCount: Int {
-        outcomes.filter {
-            $0.status == .skipped && ($0.detail.contains("Preserved non-empty") || $0.detail.contains("Would preserve non-empty"))
-        }.count
+        outcomes.filter { $0.revertDisposition == .preservedNonEmptyDirectory }.count
     }
 
     public var hasFailuresOrConflicts: Bool {
@@ -71,6 +69,38 @@ public struct RevertSummary: Codable, Sendable {
         self.receiptID = receiptID
         self.outcomes = outcomes
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case dryRun
+        case receiptID
+        case outcomes
+        case failedCount
+        case conflictCount
+        case deferredSudoCount
+        case deferredUnmountedCount
+        case preservedDirectoryCount
+        case isComplete
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.dryRun = try c.decode(Bool.self, forKey: .dryRun)
+        self.receiptID = try c.decode(String.self, forKey: .receiptID)
+        self.outcomes = try c.decode([ActionOutcome].self, forKey: .outcomes)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(dryRun, forKey: .dryRun)
+        try c.encode(receiptID, forKey: .receiptID)
+        try c.encode(outcomes, forKey: .outcomes)
+        try c.encode(failedCount, forKey: .failedCount)
+        try c.encode(conflictCount, forKey: .conflictCount)
+        try c.encode(deferredSudoCount, forKey: .deferredSudoCount)
+        try c.encode(deferredUnmountedCount, forKey: .deferredUnmountedCount)
+        try c.encode(preservedDirectoryCount, forKey: .preservedDirectoryCount)
+        try c.encode(isComplete, forKey: .isComplete)
+    }
 }
 
 private final class LockedReceiptPath: @unchecked Sendable {
@@ -87,6 +117,23 @@ private final class LockedReceiptPath: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return path
+    }
+}
+
+private final class LockedErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var error: Error? = nil
+
+    func set(_ err: Error) {
+        lock.lock()
+        if error == nil { error = err }
+        lock.unlock()
+    }
+
+    func get() -> Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return error
     }
 }
 
@@ -178,6 +225,7 @@ public enum DevMacEngine {
         let createdISO = ISO8601DateFormatter().string(from: Date())
 
         let receiptPathBox = LockedReceiptPath()
+        let checkpointErrorBox = LockedErrorBox()
         let persistClosure: (@Sendable ([RevertRecord]) throws -> Void)?
         if dryRun {
             persistClosure = nil
@@ -198,8 +246,13 @@ public enum DevMacEngine {
                     backupDirectory: backupDir,
                     records: currentRecords
                 )
-                let saved = try store.save(receipt)
-                receiptPathBox.set(saved)
+                do {
+                    let saved = try store.save(receipt)
+                    receiptPathBox.set(saved)
+                } catch {
+                    checkpointErrorBox.set(error)
+                    throw error
+                }
             }
         }
 
@@ -211,6 +264,7 @@ public enum DevMacEngine {
             role: baseContext.role,
             preset: baseContext.preset,
             externalVolumePath: baseContext.externalVolumePath,
+            expectedExternalVolumeUUID: baseContext.expectedExternalVolumeUUID,
             gpuWiredLimitGiB: baseContext.gpuWiredLimitGiB,
             rustOptions: baseContext.rustOptions,
             openGuidedPanes: baseContext.openGuidedPanes,
@@ -231,8 +285,19 @@ public enum DevMacEngine {
         var externalVolumeRejection: String? = nil
         if let ext = context.externalVolumePath,
            rules.contains(where: { Self.externalVolumeDependentRuleIDs.contains($0.metadata.id) }) {
-            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+            switch VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+            case .rejected(let reason, _):
                 externalVolumeRejection = reason
+            case .valid(let info):
+                if let expectedUUID = context.expectedExternalVolumeUUID, !expectedUUID.isEmpty {
+                    if let liveUUID = info.volumeUUID, !liveUUID.isEmpty {
+                        if liveUUID != expectedUUID {
+                            externalVolumeRejection = "Mounted volume at '\(ext)' has UUID \(liveUUID), which does not match saved manifest UUID \(expectedUUID); refusing silent rebinding (pass `--ext-volume \"\(ext)\"` explicitly to bind this new drive)."
+                        }
+                    } else {
+                        externalVolumeRejection = "Could not read live UUID for '\(ext)' (expected saved manifest UUID \(expectedUUID)); pass `--ext-volume \"\(ext)\"` explicitly to rebind."
+                    }
+                }
             }
         }
 
@@ -282,7 +347,12 @@ public enum DevMacEngine {
             let outcome = rule.apply(context: context, dryRun: dryRun, records: &records)
             outcomes.append(outcome)
 
-            // Incrementally persist the receipt after every mutating rule (and mid-rule via `context.persistRecords`).
+            // If ANY mid-rule durable checkpoint failed, immediately halt apply before touching any further rules!
+            if let cpErr = checkpointErrorBox.get() {
+                throw cpErr
+            }
+
+            // Incrementally persist the receipt after every mutating rule.
             if !dryRun && records != prevRecords {
                 try context.persistRecords(records)
             }
@@ -331,7 +401,19 @@ public enum DevMacEngine {
         allowSudo: Bool,
         dryRun: Bool
     ) -> RevertSummary {
+        let store = ReceiptStore(fs: fs)
         var receipt = originalReceipt
+        var effectivePath = receiptPath
+
+        // Resolve canonical dated receipt when a caller passes `latest-receipt.json` (or an older copy) so completed indices are never replayed!
+        if let path = receiptPath {
+            let dated = store.receiptPath(forID: originalReceipt.id)
+            if dated != path && fs.fileExists(atPath: dated), let canonical = try? store.load(fromPath: dated) {
+                receipt = canonical
+                effectivePath = dated
+            }
+        }
+
         var completed = Set(receipt.completedRecordIndices)
 
         let sudoRevertKinds: Set<RevertActionKind> = [
@@ -355,15 +437,16 @@ public enum DevMacEngine {
                             ruleID: "sudo.auth",
                             title: "Administrator authentication (sudo -v)",
                             status: .failed,
-                            detail: "Interactive sudo authentication failed or was cancelled. Re-run with `--no-sudo` to revert user-level items only."
+                            detail: "Interactive sudo authentication failed or was cancelled. Re-run with `--no-sudo` to revert user-level items only.",
+                            revertDisposition: .failed
                         ),
                     ]
                 )
             }
         }
 
-        let store = ReceiptStore(fs: fs)
         var outcomes: [ActionOutcome] = []
+        var unresolvedAgentRuleIDs = Set<String>()
 
         // Revert in reverse order, skipping indices already checkpointed in a prior partial revert.
         for idx in receipt.records.indices.reversed() {
@@ -374,6 +457,7 @@ public enum DevMacEngine {
             let outcome = revertSingle(
                 record: record,
                 allRecords: receipt.records,
+                unresolvedAgentRuleIDs: unresolvedAgentRuleIDs,
                 fs: fs,
                 runner: runner,
                 allowSudo: allowSudo,
@@ -381,11 +465,18 @@ public enum DevMacEngine {
             )
             outcomes.append(outcome)
 
-            let isPreservedNonEmptyDir = outcome.status == .skipped && outcome.detail.contains("Preserved non-empty")
-            if !dryRun && (outcome.status == .reverted || outcome.status == .alreadyConfigured || isPreservedNonEmptyDir) {
+            let recordDone = outcome.status == .reverted
+                || outcome.status == .alreadyConfigured
+                || outcome.revertDisposition == .preservedNonEmptyDirectory
+
+            if record.kind == .launchAgentRemove && !recordDone && outcome.status != .wouldApply {
+                unresolvedAgentRuleIDs.insert(record.ruleID)
+            }
+
+            if !dryRun && recordDone {
                 completed.insert(idx)
                 receipt.completedRecordIndices = completed.sorted()
-                if let path = receiptPath {
+                if let path = effectivePath {
                     do {
                         try store.saveCheckpoint(receipt, toPath: path)
                     } catch {
@@ -393,7 +484,8 @@ public enum DevMacEngine {
                             ruleID: "receipt.checkpoint",
                             title: "Persist revert checkpoint (\(receipt.id))",
                             status: .failed,
-                            detail: "Stopped rollback because saving checkpoint to \(path) failed: \(error.localizedDescription)"
+                            detail: "Stopped rollback because saving checkpoint to \(path) failed: \(error.localizedDescription)",
+                            revertDisposition: .failed
                         ))
                         break
                     }
@@ -402,7 +494,7 @@ public enum DevMacEngine {
         }
 
         let interimSummary = RevertSummary(dryRun: dryRun, receiptID: receipt.id, outcomes: outcomes)
-        if !dryRun && interimSummary.isComplete, let path = receiptPath {
+        if !dryRun && interimSummary.isComplete, let path = effectivePath {
             do {
                 try store.markReverted(receiptPath: path, completedIndices: completed.sorted())
             } catch {
@@ -410,7 +502,8 @@ public enum DevMacEngine {
                     ruleID: "receipt.mark-reverted",
                     title: "Update receipt state (\(receipt.id))",
                     status: .failed,
-                    detail: "All records reverted, but failed to update receipt file \(path): \(error.localizedDescription)"
+                    detail: "All records reverted, but failed to update receipt file \(path): \(error.localizedDescription)",
+                    revertDisposition: .failed
                 ))
             }
         }
@@ -418,43 +511,129 @@ public enum DevMacEngine {
         return RevertSummary(dryRun: dryRun, receiptID: receipt.id, outcomes: outcomes)
     }
 
-    private static func sudoInstallFromBackup(
-        backupPath: String,
-        expectedBackupSHA256: String? = nil,
+    // MARK: - Shared Read-Only Validation Helpers
+
+    private enum TargetFingerprintState {
+        case targetAbsent
+        case targetIsDirectory
+        case danglingSymlink
+        case matchesPostApply
+        case matchesBackupAlready
+        case missingExpectedFingerprint(String)
+        case modifiedAfterApply
+        case unreadable(String)
+    }
+
+    /// Strict post-apply fingerprint inspection shared by dry-run & live revert across user files,
+    /// privileged files, LaunchDaemons, and LaunchAgents.
+    /// Never treats a legacy receipt lacking `postApplySHA256` as unmodified when the live target exists!
+    private static func inspectTargetFingerprint(
+        path: String,
+        expectedPostSHA: String?,
+        expectedBackupSHA: String?,
+        backupPath: String?,
+        existed: Bool,
+        fs: FileSystemProviding
+    ) -> TargetFingerprintState {
+        guard fs.fileExists(atPath: path) || fs.isSymlink(atPath: path) else {
+            return .targetAbsent
+        }
+        if fs.isDirectory(atPath: path) {
+            return .targetIsDirectory
+        }
+        // Dangling symlink (symlink exists, target absent) — treat as conflict rather than absent so we never follow and overwrite!
+        if !fs.fileExists(atPath: path) {
+            return .danglingSymlink
+        }
+        guard let currentData = try? fs.readData(atPath: path) else {
+            return .unreadable("Existing target '\(path)' is unreadable; refusing to overwrite or delete.")
+        }
+        let currentSHA = RuleHelpers.sha256Hex(of: currentData)
+
+        if let expectedPostSHA, !expectedPostSHA.isEmpty {
+            if currentSHA == expectedPostSHA {
+                return .matchesPostApply
+            }
+            if existed {
+                if let expectedBackupSHA, !expectedBackupSHA.isEmpty, currentSHA == expectedBackupSHA {
+                    return .matchesBackupAlready
+                }
+                if let bp = backupPath, let bakData = try? fs.readData(atPath: bp),
+                   RuleHelpers.sha256Hex(of: bakData) == currentSHA {
+                    return .matchesBackupAlready
+                }
+            }
+            return .modifiedAfterApply
+        }
+
+        // Genuine legacy v0.3.0 receipt lacking `postApplySHA256`:
+        // Only safe if preexisting target already matches its saved backup byte-for-byte!
+        if existed, let bp = backupPath, let bakData = try? fs.readData(atPath: bp),
+           RuleHelpers.sha256Hex(of: bakData) == currentSHA {
+            return .matchesBackupAlready
+        }
+        return .missingExpectedFingerprint(
+            "Legacy receipt lacks postApplySHA256 fingerprint for \(path); refusing to overwrite or delete existing file without verifying post-apply edits (inspect backup at \(backupPath ?? "none"))."
+        )
+    }
+
+    private enum BackupLoadResult {
+        case verified(Data)
+        case failed(String)
+    }
+
+    private static func loadVerifiedBackup(
+        backupPath: String?,
+        expectedBackupSHA256: String?,
         targetPath: String,
-        mode: String,
-        fs: FileSystemProviding,
-        runner: CommandRunner
-    ) -> String? {
-        guard fs.fileExists(atPath: backupPath) else {
-            return "Backup file missing at \(backupPath); refusing to modify or delete existing \(targetPath)."
+        fs: FileSystemProviding
+    ) -> BackupLoadResult {
+        guard let backupPath, !backupPath.isEmpty, fs.fileExists(atPath: backupPath) else {
+            return .failed("Backup file missing at \(backupPath ?? "none"); refusing to modify or delete \(targetPath).")
         }
         do {
             let data = try fs.readData(atPath: backupPath)
             if let expected = expectedBackupSHA256, !expected.isEmpty {
                 let actual = RuleHelpers.sha256Hex(of: data)
                 guard actual == expected else {
-                    return "Backup integrity mismatch at \(backupPath) (expected SHA-256 \(expected.prefix(12))..., got \(actual.prefix(12))...); refusing privileged install to \(targetPath)."
+                    return .failed("Backup integrity mismatch at \(backupPath) (expected SHA-256 \(expected.prefix(12))..., got \(actual.prefix(12))...); refusing to overwrite \(targetPath).")
                 }
             }
+            return .verified(data)
+        } catch {
+            return .failed("Could not read backup at \(backupPath): \(error.localizedDescription)")
+        }
+    }
+
+    private static func sudoInstallData(
+        _ data: Data,
+        targetPath: String,
+        mode: String,
+        fs: FileSystemProviding,
+        runner: CommandRunner
+    ) -> String? {
+        do {
             let staged = try RuleHelpers.writePrivateTempData(prefix: "revert", data: data, fs: fs)
             defer { try? fs.removeRegularFile(atPath: staged) }
             let res = runner.runSudo("/usr/bin/install", ["-m", mode, "-o", "root", "-g", "wheel", staged, targetPath])
-            if res.succeeded {
-                return nil
-            }
+            if res.succeeded { return nil }
             return res.stderr.isEmpty ? res.stdout : res.stderr
         } catch {
             return error.localizedDescription
         }
     }
 
-    /// Checks whether a file was modified after apply compared to its recorded `postApplySHA256`.
-    private static func isTargetModifiedAfterApply(path: String, expectedSHA: String?, fs: FileSystemProviding) -> Bool {
-        guard let expectedSHA, !expectedSHA.isEmpty, fs.fileExists(atPath: path) else { return false }
-        if fs.isDirectory(atPath: path) { return true }
-        guard let currentData = try? fs.readData(atPath: path) else { return true }
-        return RuleHelpers.sha256Hex(of: currentData) != expectedSHA
+    /// Runs `launchctl bootout <target>` and verifies the service is actually unloaded (`launchctl print` fails).
+    private static func verifiedBootout(target: String, useSudo: Bool, runner: CommandRunner) -> String? {
+        let res = useSudo
+            ? runner.runSudo("/bin/launchctl", ["bootout", target])
+            : runner.run("/bin/launchctl", ["bootout", target])
+        if res.succeeded { return nil }
+        // `launchctl bootout` returns nonzero when service is already unloaded; confirm via `launchctl print`!
+        let check = runner.run("/bin/launchctl", ["print", target])
+        if !check.succeeded { return nil }
+        let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "launchctl bootout \(target) failed and service is still loaded (\(err.isEmpty ? "exit \(res.exitCode)" : err))"
     }
 
     private static func parseSectionHashes(_ raw: String?) -> [String: String] {
@@ -468,6 +647,11 @@ public enum DevMacEngine {
         return map
     }
 
+    private static func parseOctalMode(_ raw: String?) -> Int? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return Int(raw, radix: 8)
+    }
+
     private static func volumeRoot(from path: String) -> String? {
         guard path.hasPrefix("/Volumes/") else { return nil }
         let comps = path.split(separator: "/")
@@ -478,6 +662,7 @@ public enum DevMacEngine {
     private static func revertSingle(
         record: RevertRecord,
         allRecords: [RevertRecord],
+        unresolvedAgentRuleIDs: Set<String>,
         fs: FileSystemProviding,
         runner: CommandRunner,
         allowSudo: Bool,
@@ -486,185 +671,252 @@ public enum DevMacEngine {
         switch record.kind {
         case .restoreFile:
             guard let path = record.payload["path"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing path in receipt.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing path in receipt.", revertDisposition: .failed)
             }
-            let existed = record.payload["existed"] == "true"
-            let expectedSHA = record.payload["postApplySHA256"]
-            let managedSection = record.payload["managedSection"]
+            // Preserve scripts/assets that belong to a LaunchAgent preserved due to conflict or failure!
+            if record.payload["dependsOnRuleAgent"] == "true" && unresolvedAgentRuleIDs.contains(record.ruleID) {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Preserved \(path) because its associated LaunchAgent (\(record.ruleID)) remained active or unresolved.",
+                    revertDisposition: .conflict
+                )
+            }
 
-            // Check for post-apply user edits before blindly overwriting or deleting!
-            var postApplyModified = false
-            if let expectedSHA, !expectedSHA.isEmpty, fs.fileExists(atPath: path) {
-                if fs.isDirectory(atPath: path) {
+            let existed = record.payload["existed"] == "true"
+            let wasDanglingSymlink = record.payload["wasDanglingSymlink"] == "true"
+            let effectiveTargetPath = (wasDanglingSymlink && !existed)
+                ? (record.payload["resolvedTargetPath"] ?? path)
+                : path
+            let expectedSHA = record.payload["postApplySHA256"]
+            let backupPath = record.payload["backupPath"]
+            let expectedBackupSHA = record.payload["backupSHA256"]
+            let managedSection = record.payload["managedSection"]
+            let nonManagedChanged = record.payload["nonManagedContentChanged"] == "true"
+            let restoreMode = parseOctalMode(record.payload["posixPermissions"])
+
+            let fp = inspectTargetFingerprint(
+                path: effectiveTargetPath,
+                expectedPostSHA: expectedSHA,
+                expectedBackupSHA: expectedBackupSHA,
+                backupPath: backupPath,
+                existed: existed,
+                fs: fs
+            )
+
+            switch fp {
+            case .targetIsDirectory:
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Conflict: '\(effectiveTargetPath)' is now a directory rather than the file created/edited by devmac; refusing to delete or overwrite.",
+                    revertDisposition: .conflict
+                )
+            case .danglingSymlink:
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Conflict: '\(effectiveTargetPath)' is now a dangling symlink; refusing to overwrite or unlink.",
+                    revertDisposition: .conflict
+                )
+            case .unreadable(let msg):
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
+            case .missingExpectedFingerprint(let msg):
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
+            case .matchesBackupAlready:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(path) already matches pre-apply backup.", revertDisposition: .alreadyClean)
+            case .targetAbsent where !existed:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(effectiveTargetPath) is already absent.", revertDisposition: .alreadyClean)
+
+            case .modifiedAfterApply:
+                // Force-merged or non-managed destructive changes cannot safely strip only a managed block!
+                if nonManagedChanged {
                     return ActionOutcome(
                         ruleID: record.ruleID,
                         title: record.summary,
                         status: .warning,
-                        detail: "Conflict: '\(path)' is now a directory rather than the file created/edited by devmac; refusing to delete or overwrite."
+                        detail: "Conflict: \(path) had non-managed sections altered during apply (e.g., --force-cargo-merge) and was modified again after apply; refusing partial strip to avoid losing prior user tables (inspect backup at \(backupPath ?? "none")).",
+                        revertDisposition: .conflict
                     )
                 }
-                if let currentData = try? fs.readData(atPath: path) {
-                    postApplyModified = (RuleHelpers.sha256Hex(of: currentData) != expectedSHA)
-                } else {
-                    postApplyModified = true
+                guard let secList = managedSection, !secList.isEmpty else {
+                    return ActionOutcome(
+                        ruleID: record.ruleID,
+                        title: record.summary,
+                        status: .warning,
+                        detail: "Conflict: \(path) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(backupPath ?? "none")).",
+                        revertDisposition: .conflict
+                    )
                 }
-            }
 
-            if dryRun {
-                if postApplyModified {
-                    if let sec = managedSection {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "File \(path) was modified after apply; would strip only devmac:\(sec) managed block while preserving your edits.")
+                // Strictly verify backup integrity BEFORE attempting managed-section merge when `existed == true`!
+                var verifiedBackupText: String? = nil
+                if existed {
+                    switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                    case .failed(let err):
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    case .verified(let bakData):
+                        guard let decoded = String(data: bakData, encoding: .utf8) else {
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup at \(backupPath ?? "none") is not valid UTF-8; refusing managed merge on \(path).", revertDisposition: .failed)
+                        }
+                        verifiedBackupText = decoded
                     }
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(path) was edited after apply; would skip overwrite to preserve your changes.")
                 }
-                let action = existed ? "restore original bytes to \(path)" : "remove created file \(path)"
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).")
-            }
 
-            do {
-                if postApplyModified {
-                    // Use the saved pre-apply backup as a merge base for managed-block files:
-                    // - If the user manually edited INSIDE a managed block or corrupted markers -> conflict warning.
-                    // - If the pre-apply backup already had that section -> restore the prior section body (preserving earlier receipts!).
-                    // - If the section was newly introduced -> remove only that section while preserving user edits outside it.
-                    if let secList = managedSection,
-                       let currentText = try? fs.readString(atPath: path) {
-                        let sections = secList.split(separator: ",").map(String.init)
-                        let expectedHashes = parseSectionHashes(record.payload["managedSectionHashes"])
-                        let backupText: String? = existed ? record.payload["backupPath"].flatMap { try? fs.readString(atPath: $0) } : nil
+                guard let currentText = try? fs.readString(atPath: effectiveTargetPath) else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(effectiveTargetPath) is modified and not valid UTF-8; preserved your changes.", revertDisposition: .conflict)
+                }
 
-                        var canMergeCleanly = true
-                        var touchedSections: [String] = []
-                        var conflictReason: String? = nil
-                        for sec in sections {
-                            do {
-                                try ManagedBlock.validate(section: sec, in: currentText)
-                            } catch {
-                                canMergeCleanly = false
-                                conflictReason = error.localizedDescription
-                                break
-                            }
-                            if let currentBody = ManagedBlock.extract(section: sec, from: currentText) {
-                                if let expectedBodyHash = expectedHashes[sec],
-                                   RuleHelpers.sha256Hex(of: Data(currentBody.utf8)) != expectedBodyHash {
-                                    canMergeCleanly = false
-                                    conflictReason = "devmac:\(sec) block itself was manually edited after apply"
-                                    break
-                                }
-                                touchedSections.append(sec)
-                            }
+                let sections = secList.split(separator: ",").map(String.init)
+                let expectedHashes = parseSectionHashes(record.payload["managedSectionHashes"])
+                var touchedSections: [String] = []
+
+                for sec in sections {
+                    do {
+                        try ManagedBlock.validate(section: sec, in: currentText)
+                        if let bakText = verifiedBackupText {
+                            try ManagedBlock.validate(section: sec, in: bakText)
                         }
-
-                        if canMergeCleanly && !touchedSections.isEmpty {
-                            var cleaned = currentText
-                            var restoredPrior: [String] = []
-                            var removedNew: [String] = []
-                            for sec in touchedSections {
-                                if let backupText, let priorBody = ManagedBlock.extract(section: sec, from: backupText) {
-                                    cleaned = try ManagedBlock.safeUpsert(section: sec, body: priorBody, in: cleaned)
-                                    restoredPrior.append(sec)
-                                } else {
-                                    cleaned = try ManagedBlock.safeRemove(section: sec, from: cleaned)
-                                    removedNew.append(sec)
-                                }
-                            }
-                            try fs.writeString(cleaned, toPath: path)
-                            var parts: [String] = []
-                            if !restoredPrior.isEmpty { parts.append("restored prior devmac:\(restoredPrior.joined(separator: ","))") }
-                            if !removedNew.isEmpty { parts.append("removed devmac:\(removedNew.joined(separator: ","))") }
-                            return ActionOutcome(
-                                ruleID: record.ruleID,
-                                title: record.summary,
-                                status: .reverted,
-                                detail: "Updated \(path) (\(parts.joined(separator: "; "))) while preserving your post-apply edits."
-                            )
-                        }
-                        if let conflictReason {
+                    } catch {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict on \(path): \(error.localizedDescription) — preserved your changes.", revertDisposition: .conflict)
+                    }
+                    if let currentBody = ManagedBlock.extract(section: sec, from: currentText) {
+                        if let expectedBodyHash = expectedHashes[sec],
+                           RuleHelpers.sha256Hex(of: Data(currentBody.utf8)) != expectedBodyHash {
                             return ActionOutcome(
                                 ruleID: record.ruleID,
                                 title: record.summary,
                                 status: .warning,
-                                detail: "Conflict on \(path): \(conflictReason) — preserved your changes instead of overwriting."
+                                detail: "Conflict on \(path): devmac:\(sec) block itself was manually edited after apply — preserved your changes.",
+                                revertDisposition: .conflict
                             )
                         }
+                        touchedSections.append(sec)
                     }
+                }
+
+                guard !touchedSections.isEmpty else {
                     return ActionOutcome(
                         ruleID: record.ruleID,
                         title: record.summary,
                         status: .warning,
-                        detail: "Conflict: \(path) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(record.payload["backupPath"] ?? "none"))."
+                        detail: "Conflict: \(path) was modified after apply and devmac managed block(s) are no longer present — preserved your changes (backup at \(backupPath ?? "none")).",
+                        revertDisposition: .conflict
                     )
                 }
 
-                if existed {
-                    guard let backupPath = record.payload["backupPath"], fs.fileExists(atPath: backupPath) else {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup file missing for \(path); refused to alter target.")
-                    }
-                    let data = try fs.readData(atPath: backupPath)
-                    if let expectedBackupSHA = record.payload["backupSHA256"], !expectedBackupSHA.isEmpty {
-                        guard RuleHelpers.sha256Hex(of: data) == expectedBackupSHA else {
-                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup integrity mismatch at \(backupPath); refused to overwrite \(path).")
+                do {
+                    var cleaned = currentText
+                    var restoredPrior: [String] = []
+                    var removedNew: [String] = []
+                    for sec in touchedSections {
+                        if let bakText = verifiedBackupText, let priorBody = ManagedBlock.extract(section: sec, from: bakText) {
+                            cleaned = try ManagedBlock.safeUpsert(section: sec, body: priorBody, in: cleaned)
+                            restoredPrior.append(sec)
+                        } else {
+                            cleaned = try ManagedBlock.safeRemove(section: sec, from: cleaned)
+                            removedNew.append(sec)
                         }
                     }
-                    try fs.writeData(data, toPath: path)
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored \(path) from backup.")
-                } else {
-                    // Non-recursive unlink(2) refuses to delete if target became a directory!
-                    try fs.removeRegularFile(atPath: path)
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Removed \(path).")
+                    var parts: [String] = []
+                    if !restoredPrior.isEmpty { parts.append("restore prior devmac:\(restoredPrior.joined(separator: ","))") }
+                    if !removedNew.isEmpty { parts.append("remove devmac:\(removedNew.joined(separator: ","))") }
+                    let desc = parts.joined(separator: "; ")
+
+                    if dryRun {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "File \(path) has external post-apply edits; would \(desc) while preserving your edits.", revertDisposition: .wouldRevert)
+                    }
+                    try fs.writeString(cleaned, toPath: effectiveTargetPath, posixPermissions: restoreMode)
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Updated \(effectiveTargetPath) (\(desc)) while preserving your post-apply edits.", revertDisposition: .reverted)
+                } catch {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription, revertDisposition: .failed)
                 }
-            } catch {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription)
+
+            case .matchesPostApply, .targetAbsent:
+                if existed {
+                    switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                    case .failed(let err):
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    case .verified(let data):
+                        if dryRun {
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would restore original bytes to \(path).", revertDisposition: .wouldRevert)
+                        }
+                        do {
+                            try fs.writeData(data, toPath: path, posixPermissions: restoreMode)
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored \(path) from backup.", revertDisposition: .reverted)
+                        } catch {
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription, revertDisposition: .failed)
+                        }
+                    }
+                } else {
+                    if dryRun {
+                        let targetDesc = wasDanglingSymlink ? "created symlink target \(effectiveTargetPath) (preserving symlink \(path))" : "created file \(effectiveTargetPath)"
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would remove \(targetDesc).", revertDisposition: .wouldRevert)
+                    }
+                    do {
+                        // Non-recursive unlink(2) refuses directories; for dangling symlinks, removes only the newly created target so user's symlink survives!
+                        try fs.removeRegularFile(atPath: effectiveTargetPath)
+                        let detail = wasDanglingSymlink
+                            ? "Removed created target \(effectiveTargetPath) (preserved original symlink \(path))."
+                            : "Removed \(effectiveTargetPath)."
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: detail, revertDisposition: .reverted)
+                    } catch {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription, revertDisposition: .failed)
+                    }
+                }
             }
 
         case .removeDirectoryIfEmpty:
             guard let path = record.payload["path"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing directory path.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing directory path.", revertDisposition: .failed)
             }
             if let volRoot = volumeRoot(from: path), !fs.isDirectory(atPath: volRoot) {
                 return ActionOutcome(
                     ruleID: record.ruleID,
                     title: record.summary,
                     status: .skipped,
-                    detail: "External volume \(volRoot) is unmounted; deferred directory cleanup for \(path) until reconnected."
+                    detail: "External volume \(volRoot) is unmounted; deferred directory cleanup for \(path) until reconnected.",
+                    revertDisposition: .deferredUnmountedVolume
                 )
             }
             if !fs.isDirectory(atPath: path) {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(path) already absent.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(path) already absent.", revertDisposition: .alreadyClean)
             }
             if dryRun {
                 let children = fs.listDirectory(atPath: path)
                 if !children.isEmpty {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Would preserve non-empty directory \(path) (\(children.count) item(s) inside).")
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Would preserve non-empty directory \(path) (\(children.count) item(s) inside).", revertDisposition: .preservedNonEmptyDirectory)
                 }
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would atomically rmdir empty directory \(path).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would atomically rmdir empty directory \(path).", revertDisposition: .wouldRevert)
             }
             do {
-                // Atomic rmdir(2) — returns false on ENOTEMPTY without ever deleting contents!
                 let removed = try fs.removeEmptyDirectory(atPath: path)
                 if removed {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Removed empty directory \(path).")
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Removed empty directory \(path).", revertDisposition: .reverted)
                 }
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Preserved non-empty directory \(path).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Preserved non-empty directory \(path).", revertDisposition: .preservedNonEmptyDirectory)
             } catch {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription)
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription, revertDisposition: .failed)
             }
 
         case .defaultsRestore:
             guard let domain = record.payload["domain"],
                   let key = record.payload["key"],
                   let prior = record.payload["prior"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete defaults revert payload.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete defaults revert payload.", revertDisposition: .failed)
             }
             let restoreType = record.payload["priorType"] ?? record.payload["type"] ?? "string"
             let useSudo = record.payload["sudo"] == "true"
+            if useSudo && !allowSudo {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
+            }
             let prefix = useSudo ? "sudo " : ""
             if dryRun {
                 let cmd = prior == "__ABSENT__" ? "\(prefix)defaults delete \(domain) \(key)" : "\(prefix)defaults write \(domain) \(key) -\(restoreType) \(prior)"
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
-            }
-            if useSudo && !allowSudo {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd], revertDisposition: .wouldRevert)
             }
             let args: [String]
             if prior == "__ABSENT__" {
@@ -686,31 +938,30 @@ public enum DevMacEngine {
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Restored \(domain) \(key)." : (res.stderr.isEmpty ? res.stdout : res.stderr)
+                detail: res.succeeded ? "Restored \(domain) \(key)." : (res.stderr.isEmpty ? res.stdout : res.stderr),
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
         case .gitGlobalRestore:
             guard let key = record.payload["key"], let prior = record.payload["prior"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete git revert payload.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete git revert payload.", revertDisposition: .failed)
+            }
+            guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot restore \(key).", revertDisposition: .failed)
             }
             if dryRun {
                 let cmd = prior == "__ABSENT__" ? "git config --global --unset \(key)" : "git config --global \(key) \(prior)"
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd], revertDisposition: .wouldRevert)
             }
-            guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot restore \(key).")
-            }
-            let res: CommandResult
-            if prior == "__ABSENT__" {
-                res = runner.run(gitBin, ["config", "--global", "--unset", key])
-            } else {
-                res = runner.run(gitBin, ["config", "--global", key, prior])
-            }
+            let res: CommandResult = (prior == "__ABSENT__")
+                ? runner.run(gitBin, ["config", "--global", "--unset", key])
+                : runner.run(gitBin, ["config", "--global", key, prior])
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Restored git global \(key)." : res.stderr
+                detail: res.succeeded ? "Restored git global \(key)." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
         case .gitMaintenanceUnregister:
@@ -719,25 +970,43 @@ public enum DevMacEngine {
             let priorStrategies = (record.payload["priorMaintenanceStrategy"] ?? "").components(separatedBy: .newlines)
             let stopSchedule = record.payload["stopSchedule"] == "true"
             let scheduleRepo = record.payload["scheduleRepo"]
+
+            // Parse common-dir keyed snapshots (`commonDir\tpriorAuto\tpriorStrategy`) and repo->commonDir map (`repo\tcommonDir`)
+            // so even if the FIRST registered linked worktree is deleted, ANY surviving sibling restores the shared `.git/config`!
+            var commonDirSnapshots: [String: (auto: String, strategy: String)] = [:]
+            for line in (record.payload["commonDirSnapshots"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
+                let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                if parts.count >= 3 {
+                    commonDirSnapshots[parts[0]] = (parts[1], parts[2])
+                }
+            }
+            var repoCommonDirMap: [String: String] = [:]
+            for line in (record.payload["repoCommonDirs"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
+                let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                if parts.count >= 2 {
+                    repoCommonDirMap[parts[0]] = parts[1]
+                }
+            }
+
+            guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot unregister git maintenance.", revertDisposition: .failed)
+            }
             if dryRun {
                 return ActionOutcome(
                     ruleID: record.ruleID,
                     title: record.summary,
                     status: .wouldApply,
-                    detail: "Would unregister \(repos.count) repo(s), restore maintenance.auto & maintenance.strategy" + (stopSchedule ? ", and stop git maintenance schedule if unused." : ".")
+                    detail: "Would unregister \(repos.count) repo(s), restore maintenance.auto & maintenance.strategy" + (stopSchedule ? ", and stop git maintenance schedule if unused." : "."),
+                    revertDisposition: .wouldRevert
                 )
-            }
-            guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot unregister git maintenance.")
             }
             var failures: [String] = []
             var survivingRepo: String? = scheduleRepo.flatMap { fs.isDirectory(atPath: $0) ? $0 : nil }
+            var restoredCommonDirs = Set<String>()
 
-            // Revert in reverse order so shared worktree common-dirs restore the earliest snapshot last.
             for idx in repos.indices.reversed() {
                 let repo = repos[idx]
                 if !fs.isDirectory(atPath: repo) {
-                    // Repo was deleted or moved since apply: remove from global maintenance.repo directly without failing forever!
                     let unsetGlobal = runner.run(gitBin, ["config", "--global", "--fixed-value", "--unset-all", "maintenance.repo", repo])
                     if !unsetGlobal.succeeded && unsetGlobal.exitCode != 5 {
                         failures.append("unset global maintenance.repo for deleted repo \(repo): \(unsetGlobal.stderr)")
@@ -750,48 +1019,73 @@ public enum DevMacEngine {
                 if !unreg.succeeded {
                     failures.append("unregister \(repo): \(unreg.stderr)")
                 }
-                let priorAuto = idx < priorAutos.count ? priorAutos[idx] : "__ABSENT__"
-                if priorAuto != "__SKIP__" {
-                    if priorAuto == "__ABSENT__" || priorAuto.isEmpty {
-                        let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
-                        if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.auto in \(repo)") }
-                    } else {
-                        let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
-                        if !restore.succeeded { failures.append("restore maintenance.auto in \(repo)") }
+
+                // Prefer common-dir keyed restoration (immune to deleting the first linked worktree!), falling back to legacy per-index arrays.
+                if let commonDir = repoCommonDirMap[repo], let snap = commonDirSnapshots[commonDir] {
+                    if restoredCommonDirs.insert(commonDir).inserted {
+                        if snap.auto == "__ABSENT__" || snap.auto.isEmpty {
+                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
+                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.auto in \(repo)") }
+                        } else {
+                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", snap.auto])
+                            if !restore.succeeded { failures.append("restore maintenance.auto in \(repo)") }
+                        }
+                        if snap.strategy == "__ABSENT__" || snap.strategy.isEmpty {
+                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
+                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.strategy in \(repo)") }
+                        } else {
+                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", snap.strategy])
+                            if !restore.succeeded { failures.append("restore maintenance.strategy in \(repo)") }
+                        }
                     }
-                }
-                let priorStrat = idx < priorStrategies.count ? priorStrategies[idx] : "__ABSENT__"
-                if priorStrat != "__SKIP__" {
-                    if priorStrat == "__ABSENT__" || priorStrat.isEmpty {
-                        let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
-                        if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.strategy in \(repo)") }
-                    } else {
-                        let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
-                        if !restore.succeeded { failures.append("restore maintenance.strategy in \(repo)") }
+                } else {
+                    let priorAuto = idx < priorAutos.count ? priorAutos[idx] : "__ABSENT__"
+                    if priorAuto != "__SKIP__" {
+                        if priorAuto == "__ABSENT__" || priorAuto.isEmpty {
+                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
+                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.auto in \(repo)") }
+                        } else {
+                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
+                            if !restore.succeeded { failures.append("restore maintenance.auto in \(repo)") }
+                        }
+                    }
+                    let priorStrat = idx < priorStrategies.count ? priorStrategies[idx] : "__ABSENT__"
+                    if priorStrat != "__SKIP__" {
+                        if priorStrat == "__ABSENT__" || priorStrat.isEmpty {
+                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
+                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.strategy in \(repo)") }
+                        } else {
+                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
+                            if !restore.succeeded { failures.append("restore maintenance.strategy in \(repo)") }
+                        }
                     }
                 }
             }
             if stopSchedule {
-                // Only stop schedule if no unrelated user-registered maintenance repos remain!
                 let remRes = runner.run(gitBin, ["config", "--global", "--get-all", "maintenance.repo"])
                 let remaining = remRes.succeeded
                     ? remRes.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                     : []
                 if remaining.isEmpty {
                     if let repoForStop = survivingRepo {
-                        // `git maintenance stop` requires a Git repo context (RUN_SETUP); always pass `-C <repo>`!
                         let stopRes = runner.run(gitBin, ["-C", repoForStop, "maintenance", "stop"])
                         if !stopRes.succeeded {
                             failures.append("git -C \(repoForStop) maintenance stop: \(stopRes.stderr)")
                         }
                     } else {
-                        // All registered repos were deleted: cleanly bootout & remove Git's launchd plists directly.
                         let agentDir = fs.expandTilde("~/Library/LaunchAgents")
                         let uid = getuid()
                         for file in fs.listDirectory(atPath: agentDir) where file.hasPrefix("org.git-scm.git.") && file.hasSuffix(".plist") {
                             let label = String(file.dropLast(".plist".count))
-                            _ = runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(label)"])
-                            try? fs.removeRegularFile(atPath: "\(agentDir)/\(file)")
+                            if let err = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner) {
+                                failures.append(err)
+                            } else {
+                                do {
+                                    try fs.removeRegularFile(atPath: "\(agentDir)/\(file)")
+                                } catch {
+                                    failures.append("remove \(agentDir)/\(file): \(error.localizedDescription)")
+                                }
+                            }
                         }
                     }
                 }
@@ -802,20 +1096,21 @@ public enum DevMacEngine {
                 status: failures.isEmpty ? .reverted : .failed,
                 detail: failures.isEmpty
                     ? "Unregistered \(repos.count) repo(s) and restored maintenance.auto & maintenance.strategy."
-                    : "Git maintenance revert issues: \(failures.joined(separator: "; "))"
+                    : "Git maintenance revert issues: \(failures.joined(separator: "; "))",
+                revertDisposition: failures.isEmpty ? .reverted : .failed
             )
 
         case .goEnvRestore:
             guard let key = record.payload["key"], let prior = record.payload["prior"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete go env revert payload.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete go env revert payload.", revertDisposition: .failed)
             }
             let goEnvPath = record.payload["goEnvPath"]
+            guard let goBin = runner.which("go") else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "go binary not found on PATH; cannot restore persisted go env \(key).", revertDisposition: .failed)
+            }
             if dryRun {
                 let cmd = prior == "__ABSENT__" ? "go env -u \(key)" : "go env -w \(key)=\(prior)"
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
-            }
-            guard let goBin = runner.which("go") else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "go binary not found on PATH; cannot restore persisted go env \(key).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd], revertDisposition: .wouldRevert)
             }
             let envOverride = RuleHelpers.goCommandEnvironment(goEnvOverride: goEnvPath)
             let args = prior == "__ABSENT__" ? ["env", "-u", key] : ["env", "-w", "\(key)=\(prior)"]
@@ -824,45 +1119,49 @@ public enum DevMacEngine {
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Restored go env \(key)." : (res.stderr.isEmpty ? res.stdout : res.stderr)
+                detail: res.succeeded ? "Restored go env \(key)." : (res.stderr.isEmpty ? res.stdout : res.stderr),
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
         case .mdutilRestore:
             guard let volume = record.payload["volume"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing volume.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing volume.", revertDisposition: .failed)
             }
-            let state = record.payload["priorState"] ?? "on"
-            if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo mdutil -i \(state) \(volume)`.", commands: ["sudo mdutil -i \(state) \"\(volume)\""])
+            if volume.hasPrefix("/Volumes/"), !fs.isDirectory(atPath: volume) {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "External volume \(volume) is unmounted; deferred Spotlight restoration until reconnected.", revertDisposition: .deferredUnmountedVolume)
             }
             guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
             }
             if let expectedUUID = record.payload["volumeUUID"], !expectedUUID.isEmpty {
                 guard let liveInfo = VolumeInspector.inspectVolume(atPath: volume, runner: runner, fs: fs),
                       let liveUUID = liveInfo.volumeUUID else {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Could not verify volume UUID at \(volume) (expected \(expectedUUID)); refusing to run mdutil on unverified disk.")
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Could not verify volume UUID at \(volume) (expected \(expectedUUID)); refusing to run mdutil on unverified disk.", revertDisposition: .failed)
                 }
                 if liveUUID != expectedUUID {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Volume UUID mismatch at \(volume) (expected \(expectedUUID), found \(liveUUID)); refusing to modify wrong disk.")
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Volume UUID mismatch at \(volume) (expected \(expectedUUID), found \(liveUUID)); refusing to modify wrong disk.", revertDisposition: .failed)
                 }
+            }
+            let state = record.payload["priorState"] ?? "on"
+            if dryRun {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo mdutil -i \(state) \(volume)`.", commands: ["sudo mdutil -i \(state) \"\(volume)\""], revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/bin/mdutil", ["-i", state, volume])
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Set Spotlight indexing to '\(state)' on \(volume)." : res.stderr
+                detail: res.succeeded ? "Set Spotlight indexing to '\(state)' on \(volume)." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
         case .tmutilRemoveExclusions:
             let paths = (record.payload["paths"] ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }
             if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would remove Time Machine exclusions from \(paths.count) path(s).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would remove Time Machine exclusions from \(paths.count) path(s).", revertDisposition: .wouldRevert)
             }
             var failed = 0
             for path in paths {
-                // Skip paths that no longer exist on disk so deleted cache folders never wedge revert!
                 guard fs.fileExists(atPath: path) else { continue }
                 let res = runner.run("/usr/bin/tmutil", ["removeexclusion", path])
                 if !res.succeeded { failed += 1 }
@@ -871,210 +1170,251 @@ public enum DevMacEngine {
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: failed == 0 ? .reverted : .failed,
-                detail: failed == 0 ? "Removed Time Machine exclusions from \(paths.count) path(s)." : "Failed on \(failed) of \(paths.count) paths."
+                detail: failed == 0 ? "Removed Time Machine exclusions from \(paths.count) path(s)." : "Failed on \(failed) of \(paths.count) paths.",
+                revertDisposition: failed == 0 ? .reverted : .failed
             )
 
         case .tmutilRemoveVolumeExclusion:
             guard let volume = record.payload["volume"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing volume.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing volume.", revertDisposition: .failed)
             }
-            if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo tmutil removeexclusion -v \(volume)`.")
+            if volume.hasPrefix("/Volumes/"), !fs.isDirectory(atPath: volume) {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "External volume \(volume) is unmounted; deferred Time Machine volume exclusion removal until reconnected.", revertDisposition: .deferredUnmountedVolume)
             }
             guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
             }
             if let expectedUUID = record.payload["volumeUUID"], !expectedUUID.isEmpty {
                 guard let liveInfo = VolumeInspector.inspectVolume(atPath: volume, runner: runner, fs: fs),
                       let liveUUID = liveInfo.volumeUUID else {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Could not verify volume UUID at \(volume) (expected \(expectedUUID)); refusing to modify Time Machine exclusion on unverified disk.")
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Could not verify volume UUID at \(volume) (expected \(expectedUUID)); refusing to modify Time Machine exclusion on unverified disk.", revertDisposition: .failed)
                 }
                 if liveUUID != expectedUUID {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Volume UUID mismatch at \(volume) (expected \(expectedUUID), found \(liveUUID)); refusing to modify wrong disk.")
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Volume UUID mismatch at \(volume) (expected \(expectedUUID), found \(liveUUID)); refusing to modify wrong disk.", revertDisposition: .failed)
                 }
+            }
+            if dryRun {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo tmutil removeexclusion -v \(volume)`.", revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/bin/tmutil", ["removeexclusion", "-v", volume])
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Removed Time Machine volume exclusion on \(volume)." : res.stderr
+                detail: res.succeeded ? "Removed Time Machine volume exclusion on \(volume)." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
         case .devToolsSecurityRestore:
+            guard allowSudo else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
+            }
             let prior = record.payload["priorEnabled"] == "true"
             let flag = prior ? "-enable" : "-disable"
             if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo DevToolsSecurity \(flag)`.")
-            }
-            guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo DevToolsSecurity \(flag)`.", revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/sbin/DevToolsSecurity", [flag])
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Restored DevToolsSecurity (\(flag))." : res.stderr
+                detail: res.succeeded ? "Restored DevToolsSecurity (\(flag))." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
         case .groupMembershipRestore:
             guard let user = record.payload["user"], let group = record.payload["group"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete group membership revert payload.")
-            }
-            if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would remove \(user) from \(group) group.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete group membership revert payload.", revertDisposition: .failed)
             }
             guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
+            }
+            if dryRun {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would remove \(user) from \(group) group.", revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/sbin/dseditgroup", ["-o", "edit", "-d", user, "-t", "user", group])
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Removed \(user) from \(group) group." : res.stderr
+                detail: res.succeeded ? "Removed \(user) from \(group) group." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
             )
 
-        case .sudoLocalRestore:
-            let targetPath = TouchIDSudoRule.sudoLocalPath
-            let existed = record.payload["existed"] == "true"
-            let modified = isTargetModifiedAfterApply(path: targetPath, expectedSHA: record.payload["postApplySHA256"], fs: fs)
-            if modified {
-                return ActionOutcome(
-                    ruleID: record.ruleID,
-                    title: record.summary,
-                    status: .warning,
-                    detail: "Conflict: \(targetPath) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(record.payload["backupPath"] ?? "none"))."
-                )
-            }
-            if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: existed ? "Would restore prior \(targetPath)." : "Would remove \(targetPath).")
+        case .sudoLocalRestore, .sudoFileRestore:
+            let targetPath: String
+            let mode: String
+            if record.kind == .sudoLocalRestore {
+                targetPath = TouchIDSudoRule.sudoLocalPath
+                mode = "0444"
+            } else {
+                guard let p = record.payload["path"] else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing target path.", revertDisposition: .failed)
+                }
+                targetPath = p
+                mode = record.payload["mode"] ?? "0644"
             }
             guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
             }
-            if existed {
-                guard let backup = record.payload["backupPath"] else {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup path missing for pre-existing \(targetPath); refused to delete target.")
-                }
-                if let err = sudoInstallFromBackup(
-                    backupPath: backup,
-                    expectedBackupSHA256: record.payload["backupSHA256"],
-                    targetPath: targetPath,
-                    mode: "0444",
-                    fs: fs,
-                    runner: runner
-                ) {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err)
-                }
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored \(targetPath) from backup via private staging.")
-            } else {
-                let res = runner.runSudo("/bin/rm", ["-f", targetPath])
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Removed \(targetPath)." : res.stderr)
+            let existed = record.payload["existed"] == "true"
+            let backupPath = record.payload["backupPath"]
+            let expectedBackupSHA = record.payload["backupSHA256"]
+
+            let fp = inspectTargetFingerprint(
+                path: targetPath,
+                expectedPostSHA: record.payload["postApplySHA256"],
+                expectedBackupSHA: expectedBackupSHA,
+                backupPath: backupPath,
+                existed: existed,
+                fs: fs
+            )
+            switch fp {
+            case .targetIsDirectory:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(targetPath) is now a directory; refusing to overwrite/delete.", revertDisposition: .conflict)
+            case .danglingSymlink:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(targetPath) is now a dangling symlink; refusing to overwrite/delete.", revertDisposition: .conflict)
+            case .unreadable(let msg), .missingExpectedFingerprint(let msg):
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
+            case .modifiedAfterApply:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(targetPath) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(backupPath ?? "none")).", revertDisposition: .conflict)
+            case .matchesBackupAlready:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(targetPath) already matches pre-apply backup.", revertDisposition: .alreadyClean)
+            case .targetAbsent where !existed:
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(targetPath) is already absent.", revertDisposition: .alreadyClean)
+            case .matchesPostApply, .targetAbsent:
+                break
             }
 
-        case .sudoFileRestore:
-            guard let targetPath = record.payload["path"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing target path.")
-            }
-            let existed = record.payload["existed"] == "true"
-            let mode = record.payload["mode"] ?? "0644"
-            if isTargetModifiedAfterApply(path: targetPath, expectedSHA: record.payload["postApplySHA256"], fs: fs) {
+            if existed {
+                switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: targetPath, fs: fs) {
+                case .failed(let err):
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                case .verified(let data):
+                    if dryRun {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would restore prior \(targetPath).", revertDisposition: .wouldRevert)
+                    }
+                    if let err = sudoInstallData(data, targetPath: targetPath, mode: mode, fs: fs, runner: runner) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    }
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored \(targetPath) from backup via private staging.", revertDisposition: .reverted)
+                }
+            } else {
+                if dryRun {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would remove \(targetPath).", revertDisposition: .wouldRevert)
+                }
+                let res = runner.runSudo("/bin/rm", ["-f", targetPath])
                 return ActionOutcome(
                     ruleID: record.ruleID,
                     title: record.summary,
-                    status: .warning,
-                    detail: "Conflict: \(targetPath) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(record.payload["backupPath"] ?? "none"))."
+                    status: res.succeeded ? .reverted : .failed,
+                    detail: res.succeeded ? "Removed \(targetPath)." : res.stderr,
+                    revertDisposition: res.succeeded ? .reverted : .failed
                 )
-            }
-            if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: existed ? "Would restore prior \(targetPath)." : "Would remove \(targetPath).")
-            }
-            guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
-            }
-            if existed {
-                guard let backup = record.payload["backupPath"] else {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup path missing for pre-existing \(targetPath); refused to delete target.")
-                }
-                if let err = sudoInstallFromBackup(
-                    backupPath: backup,
-                    expectedBackupSHA256: record.payload["backupSHA256"],
-                    targetPath: targetPath,
-                    mode: mode,
-                    fs: fs,
-                    runner: runner
-                ) {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err)
-                }
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored \(targetPath) from backup via private staging.")
-            } else {
-                let res = runner.runSudo("/bin/rm", ["-f", targetPath])
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Removed \(targetPath)." : res.stderr)
             }
 
         case .launchDaemonRemove:
             guard let path = record.payload["path"], let label = record.payload["label"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete LaunchDaemon payload.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete LaunchDaemon payload.", revertDisposition: .failed)
+            }
+            guard allowSudo else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
             }
             let existed = record.payload["existed"] == "true"
             let priorLoaded = record.payload["priorLoaded"] != "false"
             let fileChanged = record.payload["fileChanged"] != "false"
-            if fileChanged && isTargetModifiedAfterApply(path: path, expectedSHA: record.payload["postApplySHA256"], fs: fs) {
-                return ActionOutcome(
-                    ruleID: record.ruleID,
-                    title: record.summary,
-                    status: .warning,
-                    detail: "Conflict: LaunchDaemon \(path) was modified after apply — preserved your changes and left launchd service untouched."
-                )
-            }
-            if dryRun {
-                let action = !fileChanged ? "restore launchd state for \(label)" : (existed ? "restore prior \(path)" : "unload and remove \(path)")
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).")
-            }
-            guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
-            }
-            // Validate backup exists AND passes integrity check BEFORE booting out an active daemon!
-            if fileChanged && existed {
-                guard let backup = record.payload["backupPath"], fs.fileExists(atPath: backup) else {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup missing for pre-existing LaunchDaemon \(path); refused to unload or delete.")
-                }
-                if let expectedBackupSHA = record.payload["backupSHA256"], !expectedBackupSHA.isEmpty {
-                    guard let backupData = try? fs.readData(atPath: backup),
-                          RuleHelpers.sha256Hex(of: backupData) == expectedBackupSHA else {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup integrity mismatch at \(backup); refused to unload or overwrite \(path).")
-                    }
-                }
-            }
-            _ = runner.runSudo("/bin/launchctl", ["bootout", "system/\(label)"])
-            var failures: [String] = []
+            let bootstrapPerformed = record.payload["bootstrapPerformed"] != "false"
+            let backupPath = record.payload["backupPath"]
+            let expectedBackupSHA = record.payload["backupSHA256"]
+
+            var fileAlreadyRestored = !fileChanged
+            var verifiedBackupData: Data? = nil
+
             if fileChanged {
-                if existed, let backup = record.payload["backupPath"] {
-                    if let err = sudoInstallFromBackup(
-                        backupPath: backup,
-                        expectedBackupSHA256: record.payload["backupSHA256"],
-                        targetPath: path,
-                        mode: "0644",
-                        fs: fs,
-                        runner: runner
-                    ) {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err)
+                let fp = inspectTargetFingerprint(
+                    path: path,
+                    expectedPostSHA: record.payload["postApplySHA256"],
+                    expectedBackupSHA: expectedBackupSHA,
+                    backupPath: backupPath,
+                    existed: existed,
+                    fs: fs
+                )
+                switch fp {
+                case .targetIsDirectory:
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchDaemon \(path) is now a directory; left service untouched.", revertDisposition: .conflict)
+                case .danglingSymlink:
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchDaemon \(path) is now a dangling symlink; left service untouched.", revertDisposition: .conflict)
+                case .unreadable(let msg), .missingExpectedFingerprint(let msg):
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
+                case .modifiedAfterApply:
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchDaemon \(path) was modified after apply — preserved your changes and left launchd service untouched.", revertDisposition: .conflict)
+                case .matchesBackupAlready:
+                    fileAlreadyRestored = true
+                case .targetAbsent where !existed:
+                    fileAlreadyRestored = true
+                case .matchesPostApply, .targetAbsent:
+                    if existed {
+                        switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                        case .failed(let err):
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                        case .verified(let data):
+                            verifiedBackupData = data
+                        }
                     }
-                    if priorLoaded {
+                }
+            }
+
+            if dryRun {
+                let action: String
+                if !fileChanged && !bootstrapPerformed {
+                    action = "restore live sysctl/maxfiles limits (keeping \(label) daemon untouched)"
+                } else if !fileChanged {
+                    action = "restore launchd state for \(label)"
+                } else if existed {
+                    action = "restore prior \(path)"
+                } else {
+                    action = "unload and remove \(path)"
+                }
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).", revertDisposition: .wouldRevert)
+            }
+
+            var failures: [String] = []
+            // Only bootout when we actually installed/bootstrapped the daemon (never bootout on live-only limit repair!).
+            let shouldTouchDaemonService = fileChanged || bootstrapPerformed
+            if shouldTouchDaemonService {
+                // Skip bootout if file was already restored on an earlier retry and service needs re-bootstrap.
+                let needsBootout = !fileAlreadyRestored || !(existed && priorLoaded)
+                if needsBootout {
+                    if let bootoutErr = verifiedBootout(target: "system/\(label)", useSudo: true, runner: runner) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: bootoutErr, revertDisposition: .failed)
+                    }
+                }
+
+                if fileChanged && !fileAlreadyRestored {
+                    if existed, let data = verifiedBackupData {
+                        if let err = sudoInstallData(data, targetPath: path, mode: "0644", fs: fs, runner: runner) {
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                        }
+                    } else {
+                        let rm = runner.runSudo("/bin/rm", ["-f", path])
+                        if !rm.succeeded {
+                            failures.append("rm \(path): \(rm.stderr)")
+                        }
+                    }
+                }
+
+                if existed && priorLoaded {
+                    let isCurrentlyLoaded = runner.run("/bin/launchctl", ["print", "system/\(label)"]).succeeded
+                    if !isCurrentlyLoaded {
                         let boot = runner.runSudo("/bin/launchctl", ["bootstrap", "system", path])
                         if !boot.succeeded {
                             failures.append("bootstrap restored daemon: \(boot.stderr)")
                         }
                     }
-                } else {
-                    let rm = runner.runSudo("/bin/rm", ["-f", path])
-                    if !rm.succeeded {
-                        failures.append("rm \(path): \(rm.stderr)")
-                    }
                 }
             }
+
             if let restoreSysctl = record.payload["restoreSysctl"], !restoreSysctl.isEmpty {
                 for line in restoreSysctl.components(separatedBy: .newlines) where !line.isEmpty {
                     let s = runner.runSudo("/usr/sbin/sysctl", ["-w", line])
@@ -1097,97 +1437,140 @@ public enum DevMacEngine {
                 title: record.summary,
                 status: failures.isEmpty ? .reverted : .failed,
                 detail: failures.isEmpty
-                    ? (existed ? "Restored prior LaunchDaemon \(path)." : "Unloaded and removed \(path).")
-                    : "LaunchDaemon revert issues: \(failures.joined(separator: "; "))"
+                    ? (!shouldTouchDaemonService ? "Restored live limits (left loaded daemon \(label) untouched)." : (existed ? "Restored prior LaunchDaemon \(path)." : "Unloaded and removed \(path)."))
+                    : "LaunchDaemon revert issues: \(failures.joined(separator: "; "))",
+                revertDisposition: failures.isEmpty ? .reverted : .failed
             )
 
         case .launchAgentRemove:
             guard let path = record.payload["path"], let label = record.payload["label"] else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete LaunchAgent payload.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete LaunchAgent payload.", revertDisposition: .failed)
             }
-            // Check both self-contained postApplySHA256 AND any paired legacy .restoreFile SHA-256 BEFORE bootout or file removal!
             let pairedRestore = allRecords.first { $0.kind == .restoreFile && $0.payload["path"] == path }
             let expectedSHA = record.payload["postApplySHA256"] ?? pairedRestore?.payload["postApplySHA256"]
             let fileChanged = record.payload["fileChanged"] != "false"
+            let bootstrapPerformed = record.payload["bootstrapPerformed"] != "false"
             let manageFile = record.payload["manageFile"] != "false" && pairedRestore == nil
-            let existed = record.payload["existed"] == "true"
+            let existed = record.payload["existed"] == "true" || pairedRestore?.payload["existed"] == "true"
             let priorLoaded = record.payload["priorLoaded"] == "true"
+            let backupPath = record.payload["backupPath"] ?? pairedRestore?.payload["backupPath"]
+            let expectedBackupSHA = record.payload["backupSHA256"] ?? pairedRestore?.payload["backupSHA256"]
 
-            if fileChanged && isTargetModifiedAfterApply(path: path, expectedSHA: expectedSHA, fs: fs) {
-                return ActionOutcome(
-                    ruleID: record.ruleID,
-                    title: record.summary,
-                    status: .warning,
-                    detail: "Conflict: LaunchAgent plist \(path) was modified after apply — preserved your changes and left launchd service untouched."
+            var fileAlreadyRestored = !fileChanged
+            var verifiedBackupData: Data? = nil
+
+            if fileChanged {
+                let fp = inspectTargetFingerprint(
+                    path: path,
+                    expectedPostSHA: expectedSHA,
+                    expectedBackupSHA: expectedBackupSHA,
+                    backupPath: backupPath,
+                    existed: existed,
+                    fs: fs
                 )
-            }
-            if dryRun {
-                let action = !manageFile ? "unload \(label) (plist handled by paired file restore)" : (!fileChanged ? "unload \(label) (keeping pre-existing plist)" : (existed ? "restore prior \(path)" : "unload and remove \(path)"))
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).")
-            }
-
-            if manageFile && fileChanged && existed {
-                guard let backup = record.payload["backupPath"], fs.fileExists(atPath: backup) else {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup missing for pre-existing LaunchAgent \(path); refused to unload or delete.")
-                }
-                if let expectedBackupSHA = record.payload["backupSHA256"], !expectedBackupSHA.isEmpty {
-                    guard let backupData = try? fs.readData(atPath: backup),
-                          RuleHelpers.sha256Hex(of: backupData) == expectedBackupSHA else {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup integrity mismatch at \(backup); refused to unload or restore \(path).")
+                switch fp {
+                case .targetIsDirectory:
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(path) is now a directory; left service untouched.", revertDisposition: .conflict)
+                case .danglingSymlink:
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(path) is now a dangling symlink; left service untouched.", revertDisposition: .conflict)
+                case .unreadable(let msg), .missingExpectedFingerprint(let msg):
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
+                case .modifiedAfterApply:
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(path) was modified after apply — preserved your changes and left launchd service untouched.", revertDisposition: .conflict)
+                case .matchesBackupAlready:
+                    fileAlreadyRestored = true
+                case .targetAbsent where !existed:
+                    fileAlreadyRestored = true
+                case .matchesPostApply, .targetAbsent:
+                    if manageFile && existed {
+                        switch loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                        case .failed(let err):
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                        case .verified(let data):
+                            verifiedBackupData = data
+                        }
                     }
                 }
+            }
+
+            if dryRun {
+                let action = !manageFile
+                    ? "unload \(label) (plist handled by paired file restore)"
+                    : (!fileChanged ? "unload \(label) (keeping pre-existing plist)" : (existed ? "restore prior \(path)" : "unload and remove \(path)"))
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).", revertDisposition: .wouldRevert)
             }
 
             let uid = getuid()
-            _ = runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(label)"])
+            let target = "gui/\(uid)/\(label)"
+            if fileChanged || bootstrapPerformed {
+                let needsBootout = !fileAlreadyRestored || !(existed && priorLoaded)
+                if needsBootout {
+                    if let bootoutErr = verifiedBootout(target: target, useSudo: false, runner: runner) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: bootoutErr, revertDisposition: .failed)
+                    }
+                }
+            }
 
             if !manageFile || !fileChanged {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Unloaded LaunchAgent \(label).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Unloaded LaunchAgent \(label).", revertDisposition: .reverted)
             }
 
             do {
-                if existed, let backup = record.payload["backupPath"] {
-                    let data = try fs.readData(atPath: backup)
-                    if let expectedBackupSHA = record.payload["backupSHA256"], !expectedBackupSHA.isEmpty {
-                        guard RuleHelpers.sha256Hex(of: data) == expectedBackupSHA else {
-                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup integrity mismatch at \(backup); refused to restore \(path).")
-                        }
+                if !fileAlreadyRestored {
+                    if existed, let data = verifiedBackupData {
+                        try fs.writeData(data, toPath: path)
+                    } else {
+                        try fs.removeRegularFile(atPath: path)
                     }
-                    try fs.writeData(data, toPath: path)
-                    if priorLoaded {
+                }
+                if existed && priorLoaded {
+                    let isCurrentlyLoaded = runner.run("/bin/launchctl", ["print", target]).succeeded
+                    if !isCurrentlyLoaded {
                         let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", path])
                         if !boot.succeeded {
-                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Restored \(path), but re-bootstrapping prior agent failed: \(boot.stderr)")
+                            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Restored \(path), but re-bootstrapping prior agent failed: \(boot.stderr)", revertDisposition: .failed)
                         }
                     }
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored prior LaunchAgent \(path).")
-                } else {
-                    try fs.removeRegularFile(atPath: path)
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Unloaded and removed \(path).")
                 }
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .reverted,
+                    detail: existed ? "Restored prior LaunchAgent \(path)." : "Unloaded and removed \(path).",
+                    revertDisposition: .reverted
+                )
             } catch {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription)
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: error.localizedDescription, revertDisposition: .failed)
             }
 
         case .pmsetACRestore:
+            guard allowSudo else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
+            }
             let sleepVal = record.payload["sleep"] ?? "1"
             let displayVal = record.payload["displaysleep"] ?? "10"
             if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo pmset -c sleep \(sleepVal) displaysleep \(displayVal)`.")
-            }
-            guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `sudo pmset -c sleep \(sleepVal) displaysleep \(displayVal)`.", revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/bin/pmset", ["-c", "sleep", sleepVal, "displaysleep", displayVal])
-            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Restored AC power pmset settings." : res.stderr)
+            return ActionOutcome(
+                ruleID: record.ruleID,
+                title: record.summary,
+                status: res.succeeded ? .reverted : .failed,
+                detail: res.succeeded ? "Restored AC power pmset settings." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
+            )
 
         case .pmsetRestore:
+            guard allowSudo else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).", revertDisposition: .deferredSudo)
+            }
             let scope = record.payload["scope"] ?? "-c"
             let pairs = record.payload
                 .filter { $0.key != "scope" }
                 .sorted { $0.key < $1.key }
             guard !pairs.isEmpty else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "No pmset key/value pairs recorded.")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "No pmset key/value pairs recorded.", revertDisposition: .alreadyClean)
             }
             var args = [scope]
             for (k, v) in pairs {
@@ -1196,13 +1579,16 @@ public enum DevMacEngine {
             }
             let cmd = "sudo pmset " + args.joined(separator: " ")
             if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
-            }
-            guard allowSudo else {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd], revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/bin/pmset", args)
-            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Restored pmset \(scope) values." : res.stderr)
+            return ActionOutcome(
+                ruleID: record.ruleID,
+                title: record.summary,
+                status: res.succeeded ? .reverted : .failed,
+                detail: res.succeeded ? "Restored pmset \(scope) values." : res.stderr,
+                revertDisposition: res.succeeded ? .reverted : .failed
+            )
         }
     }
 }

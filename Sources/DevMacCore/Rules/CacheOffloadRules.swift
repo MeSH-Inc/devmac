@@ -161,6 +161,7 @@ public struct MultiStackCacheOffloadRule: SettingRule {
                                     summary: "Restore go env \(key)",
                                     payload: ["key": key, "prior": prior ?? "__ABSENT__", "goEnvPath": goEnvPath]
                                 ))
+                                try context.persistRecords(records)
                             } else {
                                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "go env -w \(key) failed: \(res.stderr)")
                             }

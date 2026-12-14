@@ -97,10 +97,11 @@ final class Round3HardeningTests: XCTestCase {
         try fs.writeString(customGC, toPath: gcPath)
 
         let rev = DevMacEngine.revert(receipt: receipt, receiptPath: receiptPath, fs: fs, runner: runner, allowSudo: true, dryRun: false)
-        XCTAssertEqual(rev.conflictCount, 2, "Both customized LaunchAgent plists must report conflict warnings")
+        XCTAssertEqual(rev.conflictCount, 3, "Both customized LaunchAgent plists plus dependent devmac-gc.sh must report conflict warnings")
         XCTAssertFalse(rev.isComplete)
         XCTAssertEqual(try fs.readString(atPath: sccachePath), customSccache, "Customized sccache plist must be preserved")
         XCTAssertEqual(try fs.readString(atPath: gcPath), customGC, "Customized storage-gc plist must be preserved")
+        XCTAssertTrue(fs.fileExists(atPath: fs.expandTilde(StorageGCAgentRule.scriptRelPath)), "Dependent devmac-gc.sh must be preserved while its LaunchAgent remains active")
         XCTAssertTrue(loadedLabels.contains(RustCacheEnvAndDaemonRule.sccacheAgentLabel), "Customized LaunchAgent must not be booted out on conflict")
 
         // Also test legacy v1 paired (.restoreFile + .launchAgentRemove) receipt protection!
@@ -405,8 +406,8 @@ final class Round3HardeningTests: XCTestCase {
             macOSVersion: "26.7.4",
             backupDirectory: "",
             records: [
-                RevertRecord(ruleID: "r1", kind: .restoreFile, summary: "rm f1", payload: ["path": f1, "existed": "false"]),
-                RevertRecord(ruleID: "r2", kind: .restoreFile, summary: "rm f2", payload: ["path": f2, "existed": "false"]),
+                RevertRecord(ruleID: "r1", kind: .restoreFile, summary: "rm f1", payload: ["path": f1, "existed": "false", "postApplySHA256": RuleHelpers.sha256Hex(of: Data("1".utf8))]),
+                RevertRecord(ruleID: "r2", kind: .restoreFile, summary: "rm f2", payload: ["path": f2, "existed": "false", "postApplySHA256": RuleHelpers.sha256Hex(of: Data("2".utf8))]),
             ]
         )
         let cpPath = try store.save(cpReceipt)
@@ -576,6 +577,7 @@ final class Round3HardeningTests: XCTestCase {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "not mounted")
             }
             if exe == "/usr/bin/which" { return CommandResult(exitCode: 1, stdout: "", stderr: "") }
+            if exe == "/usr/bin/defaults", args.first == "read" { return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist") }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
         let pausedUnplugged = try ExternalOffloadManager.pause(fs: fs, runner: offloadRunner, dryRun: false)

@@ -448,9 +448,8 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         """
     }
 
-    /// Validates `~/.ssh/authorized_keys` via real `/usr/bin/ssh-keygen -lf` (rejects malformed or corrupted keys).
-    public static func hasValidAuthorizedKeys(fs: FileSystemProviding, runner: CommandRunner) -> Bool {
-        let authKeysPath = fs.expandTilde("~/.ssh/authorized_keys")
+    /// Validates a specific authorized_keys file via `/usr/bin/ssh-keygen -lf`.
+    public static func isAuthorizedKeysFileValid(atPath authKeysPath: String, fs: FileSystemProviding, runner: CommandRunner) -> Bool {
         guard fs.fileExists(atPath: authKeysPath),
               let text = try? fs.readString(atPath: authKeysPath),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -463,6 +462,70 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             return !t.isEmpty && (t.contains("SHA256:") || t.contains("MD5:"))
         }
         return !lines.isEmpty
+    }
+
+    /// Validates `~/.ssh/authorized_keys` via real `/usr/bin/ssh-keygen -lf` (rejects malformed or corrupted keys).
+    public static func hasValidAuthorizedKeys(fs: FileSystemProviding, runner: CommandRunner) -> Bool {
+        isAuthorizedKeysFileValid(atPath: fs.expandTilde("~/.ssh/authorized_keys"), fs: fs, runner: runner)
+    }
+
+    /// Resolves effective OpenSSH `AuthorizedKeysFile` paths from `sshd -T` and checks `StrictModes` permissions
+    /// (`~`, `~/.ssh`, and matched authorized_keys file must not be group/world-writable when StrictModes is on).
+    private static func verifyUsableAuthorizedKeys(
+        sshdMap: [String: String],
+        rawMap: [String: String],
+        fs: FileSystemProviding,
+        runner: CommandRunner
+    ) -> String? {
+        let rawSpec = rawMap["authorizedkeysfile"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens: [String]
+        if let rawSpec, !rawSpec.isEmpty {
+            if rawSpec.lowercased() == "none" {
+                return "Effective `sshd -T` has AuthorizedKeysFile=none; public-key authentication cannot load any authorized_keys file."
+            }
+            tokens = rawSpec.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        } else {
+            tokens = [".ssh/authorized_keys"]
+        }
+
+        let resolvedPaths: [String] = tokens.map { tok in
+            let expanded = tok
+                .replacingOccurrences(of: "%%", with: "%")
+                .replacingOccurrences(of: "%h", with: fs.homeDirectory)
+                .replacingOccurrences(of: "%u", with: fs.currentUser)
+            if expanded.hasPrefix("/") { return expanded }
+            return "\(fs.homeDirectory)/\(expanded)"
+        }
+
+        guard let validKeyFile = resolvedPaths.first(where: { isAuthorizedKeysFileValid(atPath: $0, fs: fs, runner: runner) }) else {
+            return "No effective AuthorizedKeysFile (\(resolvedPaths.joined(separator: ", "))) passed `ssh-keygen -lf` validation; refusing to disable password auth."
+        }
+
+        let strictModes = sshdMap["strictmodes"] != "no"
+        if strictModes {
+            var pathsToCheck = [validKeyFile]
+            if validKeyFile.hasPrefix(fs.homeDirectory + "/") {
+                var cur = URL(fileURLWithPath: validKeyFile).deletingLastPathComponent().path
+                while cur == fs.homeDirectory || cur.hasPrefix(fs.homeDirectory + "/") {
+                    pathsToCheck.append(cur)
+                    if cur == fs.homeDirectory { break }
+                    let next = URL(fileURLWithPath: cur).deletingLastPathComponent().path
+                    if next == cur { break }
+                    cur = next
+                }
+            } else {
+                let parent = URL(fileURLWithPath: validKeyFile).deletingLastPathComponent().path
+                if !parent.isEmpty && parent != "/" {
+                    pathsToCheck.append(parent)
+                }
+            }
+            for p in pathsToCheck {
+                if let perm = fs.posixPermissions(atPath: p), (perm & 0o022) != 0 {
+                    return "OpenSSH StrictModes would reject \(validKeyFile) because '\(p)' is group/world-writable (mode \(String(format: "%04o", perm))); fix permissions (`chmod go-w \"\(p)\"`) before disabling password auth."
+                }
+            }
+        }
+        return nil
     }
 
     public static func isRemoteLoginActive(runner: CommandRunner) -> Bool {
@@ -480,13 +543,25 @@ public struct HeadlessSSHHardeningRule: SettingRule {
 
     private static func dropInFileMatches(fs: FileSystemProviding) -> Bool {
         guard let existing = try? fs.readString(atPath: Self.dropInPath) else { return false }
-        return existing.contains("PasswordAuthentication no")
-            && existing.contains("KbdInteractiveAuthentication no")
-            && existing.contains("PermitRootLogin no")
+        var directives: [String: String] = [:]
+        for rawLine in existing.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "=" }).map(String.init)
+            if parts.count >= 2 {
+                let key = parts[0].lowercased()
+                if directives[key] == nil {
+                    directives[key] = parts[1].lowercased()
+                }
+            }
+        }
+        return directives["passwordauthentication"] == "no"
+            && directives["kbdinteractiveauthentication"] == "no"
+            && directives["permitrootlogin"] == "no"
     }
 
     private enum SSHDQueryResult {
-        case values([String: String])
+        case values(lower: [String: String], raw: [String: String])
         case unavailable(String)
     }
 
@@ -500,14 +575,18 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             let reason = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return .unavailable(reason.isEmpty ? "sshd -T requires root privileges to read host keys" : reason)
         }
-        var map: [String: String] = [:]
+        var lowerMap: [String: String] = [:]
+        var rawMap: [String: String] = [:]
         for raw in res.stdout.components(separatedBy: .newlines) {
             let parts = raw.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
             if parts.count == 2 {
-                map[String(parts[0]).lowercased()] = String(parts[1]).trimmingCharacters(in: .whitespaces).lowercased()
+                let key = String(parts[0]).lowercased()
+                let val = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                rawMap[key] = val
+                lowerMap[key] = val.lowercased()
             }
         }
-        return .values(map)
+        return .values(lower: lowerMap, raw: rawMap)
     }
 
     /// Inspects effective `sshd -T -C ...` config to verify an earlier directive isn't overriding our drop-in
@@ -516,7 +595,7 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         switch queryEffectiveSSHDConfig(context: context, useSudo: useSudo) {
         case .unavailable(let reason):
             return .unavailable(reason)
-        case .values(let map):
+        case .values(let map, _):
             let pubkeyOn = map["pubkeyauthentication"] == "yes"
             let pwOff = map["passwordauthentication"] == "no"
             let kbdOff = map["kbdinteractiveauthentication"] == "no"
@@ -624,7 +703,7 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         }
 
         do {
-            // Pre-flight check BEFORE writing drop-in: positively confirm `pubkeyauthentication yes` in effective sshd config!
+            // Pre-flight check BEFORE writing drop-in: confirm PubkeyAuthentication=yes, effective AuthorizedKeysFile, and StrictModes perms!
             switch Self.queryEffectiveSSHDConfig(context: context, useSudo: true) {
             case .unavailable(let reason):
                 return ActionOutcome(
@@ -633,13 +712,21 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                     status: .failed,
                     detail: "Pre-flight `sudo sshd -T` verification failed (\(reason)); refusing to disable password authentication without confirming PubkeyAuthentication is enabled."
                 )
-            case .values(let preMap):
+            case .values(let preMap, let preRaw):
                 guard preMap["pubkeyauthentication"] == "yes" else {
                     return ActionOutcome(
                         ruleID: metadata.id,
                         title: metadata.title,
                         status: .failed,
                         detail: "Pre-flight `sudo sshd -T` reports pubkeyauthentication=\(preMap["pubkeyauthentication"] ?? "?"); refusing to install \(Self.dropInPath) because disabling passwords without PubkeyAuthentication=yes would lock out SSH logins."
+                    )
+                }
+                if let keyErr = Self.verifyUsableAuthorizedKeys(sshdMap: preMap, rawMap: preRaw, fs: context.fs, runner: context.runner) {
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: keyErr
                     )
                 }
             }

@@ -160,8 +160,16 @@ public struct RustCargoConfigRule: SettingRule {
             cargoVersion: cargoVer
         )
         let plan = context.hardware.rustConcurrencyPlan(agentic: context.rustOptions.agenticConcurrency)
-        let externalTables = ManagedBlock.externalTOMLTables(in: existing, ignoringSection: "rust")
-        let conflicts = externalTables.intersection(rendered.tables).sorted()
+        let tomlScan = ManagedBlock.scanExternalTOML(in: existing, ignoringSection: "rust")
+        if tomlScan.hasUnterminatedStructure {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .error,
+                detail: "\(context.cargoConfigFile) contains an unterminated multiline array, inline table, or string literal; refusing to modify.",
+                remediation: "Fix syntax errors in \(context.cargoConfigFile) before applying Rust settings."
+            )
+        }
+        let conflicts = tomlScan.conflicts(with: rendered.tables)
 
         if let currentSection = ManagedBlock.extract(section: "rust", from: existing) {
             let expectedSection = rendered.toml.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -248,8 +256,16 @@ public struct RustCargoConfigRule: SettingRule {
             cargoVersion: cargoVer
         )
 
-        let externalTables = ManagedBlock.externalTOMLTables(in: existing, ignoringSection: "rust")
-        let conflicts = externalTables.intersection(rendered.tables).sorted()
+        let tomlScan = ManagedBlock.scanExternalTOML(in: existing, ignoringSection: "rust")
+        if tomlScan.hasUnterminatedStructure {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "\(context.cargoConfigFile) contains an unterminated multiline array, inline table, or string literal; refusing to modify."
+            )
+        }
+        let conflicts = tomlScan.conflicts(with: rendered.tables)
 
         var cmds: [String] = []
 
@@ -347,6 +363,7 @@ public struct RustCargoConfigRule: SettingRule {
                     path: context.cargoConfigFile,
                     content: updatedConfig,
                     managedSection: "rust",
+                    nonManagedContentChanged: !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge,
                     summary: "Restore \(context.cargoConfigFile)",
                     context: context,
                     records: &records
@@ -522,9 +539,6 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     remediation: "Increase `size` in ~/Library/Application Support/Mozilla.sccache/config and restart `sccache --stop-server`."
                 )
             }
-            if RuleHelpers.shellEnvSectionMatches(section: "rust-cache", expectedBody: envBody, preFormatted: true, context: context) {
-                return AuditReportItem(metadata: metadata, status: .configured, detail: "sccache configured via Mozilla.sccache/config (\(mozillaGiB) GiB) with rust-cache env active.")
-            }
         }
 
         let configuredEnv = RuleHelpers.shellEnvSectionMatches(section: "rust-cache", expectedBody: envBody, preFormatted: true, context: context)
@@ -640,7 +654,6 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     dryRun: false,
                     records: &records
                 )
-                try? context.persistRecords(records)
             }
 
             if let plist = expectedPlist, (plistNeedsWrite || needsBootstrap) {
@@ -660,6 +673,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     "existed": existed ? "true" : "false",
                     "priorLoaded": agentLoaded ? "true" : "false",
                     "fileChanged": plistNeedsWrite ? "true" : "false",
+                    "bootstrapPerformed": needsBootstrap ? "true" : "false",
                     "manageFile": "true",
                 ]
                 if plistNeedsWrite {
@@ -681,7 +695,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     summary: plistNeedsWrite ? "Unload and restore or remove \(agentPath)" : "Unload LaunchAgent \(Self.sccacheAgentLabel)",
                     payload: agentPayload
                 ))
-                try? context.persistRecords(records)
+                try context.persistRecords(records)
 
                 if needsBootstrap {
                     _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.sccacheAgentLabel)"])
@@ -816,6 +830,25 @@ public struct RustExternalStatus: Codable, Sendable, Equatable {
     public let pausedExternalBuildDir: String?
     public let externalVolumeMounted: Bool?
     public let sccacheStats: String?
+    public let stateWarning: String?
+
+    public init(
+        cargoVersion: String?,
+        cargoConfigPath: String,
+        activeBuildDir: String?,
+        pausedExternalBuildDir: String?,
+        externalVolumeMounted: Bool?,
+        sccacheStats: String?,
+        stateWarning: String? = nil
+    ) {
+        self.cargoVersion = cargoVersion
+        self.cargoConfigPath = cargoConfigPath
+        self.activeBuildDir = activeBuildDir
+        self.pausedExternalBuildDir = pausedExternalBuildDir
+        self.externalVolumeMounted = externalVolumeMounted
+        self.sccacheStats = sccacheStats
+        self.stateWarning = stateWarning
+    }
 }
 
 public enum RustExternalManager {
@@ -828,7 +861,19 @@ public enum RustExternalManager {
         let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         let toml = (try? fs.readString(atPath: cargoPath)) ?? ""
         let activeBuildDir = extractBuildDirLine(from: toml)
-        let pausedVal = ExternalOffloadManager.loadPausedState(fs: fs)?.cargoBuildDir
+        let pausedVal: String?
+        let stateWarning: String?
+        switch ExternalOffloadManager.loadPausedStateResult(fs: fs) {
+        case .absent:
+            pausedVal = nil
+            stateWarning = nil
+        case .loaded(let st):
+            pausedVal = st.cargoBuildDir
+            stateWarning = nil
+        case .corrupt(let err):
+            pausedVal = nil
+            stateWarning = "Paused offload state file is corrupt or unreadable (\(err))."
+        }
 
         var mounted: Bool? = nil
         let externalPath: String?
@@ -865,7 +910,8 @@ public enum RustExternalManager {
             activeBuildDir: activeBuildDir,
             pausedExternalBuildDir: pausedVal,
             externalVolumeMounted: mounted,
-            sccacheStats: sccacheOut
+            sccacheStats: sccacheOut,
+            stateWarning: stateWarning
         )
     }
 

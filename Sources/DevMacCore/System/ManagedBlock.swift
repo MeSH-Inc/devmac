@@ -430,14 +430,147 @@ public enum ManagedBlock {
         return nil
     }
 
-    /// Extracts all TOML `[table]` headers, normalized spaced headers (`[profile . dev]`), inline tables
-    /// (`build = { jobs = 2 }`), and dotted-key implicit tables (`build.jobs = 2`, `profile.dev.debug = 1`)
-    /// OUTSIDE a given managed section.
-    public static func externalTOMLTables(in content: String, ignoringSection section: String) -> Set<String> {
+    /// Recursively parses a TOML inline table literal (`{ a = 1, dev = { debug = 1 } }`) and returns
+    /// all nested subtable paths relative to `prefix`. Returns `complete: false` if unbalanced or multiline.
+    private static func extractInlineTableSubtables(prefix: [String], rhs: String) -> (subtables: Set<String>, complete: Bool) {
+        let chars = Array(rhs.trimmingCharacters(in: .whitespaces))
+        guard chars.first == "{" else { return ([], false) }
+
+        // Find matching closing '}' respecting quotes and nested brackets/braces.
+        var depth = 0
+        var bracketDepth = 0
+        var inDouble = false
+        var inSingle = false
+        var endIdx: Int? = nil
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inDouble {
+                if ch == "\\" && i + 1 < chars.count { i += 2; continue }
+                if ch == "\"" { inDouble = false }
+                i += 1; continue
+            }
+            if inSingle {
+                if ch == "'" { inSingle = false }
+                i += 1; continue
+            }
+            if ch == "\"" { inDouble = true }
+            else if ch == "'" { inSingle = true }
+            else if ch == "[" { bracketDepth += 1 }
+            else if ch == "]" { bracketDepth = max(0, bracketDepth - 1) }
+            else if ch == "{" && bracketDepth == 0 { depth += 1 }
+            else if ch == "}" && bracketDepth == 0 {
+                depth -= 1
+                if depth == 0 { endIdx = i; break }
+            }
+            i += 1
+        }
+        guard let closeIdx = endIdx else { return ([], false) }
+        let innerChars = Array(chars[1..<closeIdx])
+
+        // Split top-level comma-separated entries inside `{ ... }`.
+        var entries: [String] = []
+        var cur: [Character] = []
+        depth = 0; bracketDepth = 0; inDouble = false; inSingle = false
+        var j = 0
+        while j < innerChars.count {
+            let ch = innerChars[j]
+            if inDouble {
+                cur.append(ch)
+                if ch == "\\" && j + 1 < innerChars.count { cur.append(innerChars[j + 1]); j += 2; continue }
+                if ch == "\"" { inDouble = false }
+                j += 1; continue
+            }
+            if inSingle {
+                cur.append(ch)
+                if ch == "'" { inSingle = false }
+                j += 1; continue
+            }
+            if ch == "\"" { inDouble = true; cur.append(ch) }
+            else if ch == "'" { inSingle = true; cur.append(ch) }
+            else if ch == "[" { bracketDepth += 1; cur.append(ch) }
+            else if ch == "]" { bracketDepth = max(0, bracketDepth - 1); cur.append(ch) }
+            else if ch == "{" { depth += 1; cur.append(ch) }
+            else if ch == "}" { depth = max(0, depth - 1); cur.append(ch) }
+            else if ch == "," && depth == 0 && bracketDepth == 0 {
+                entries.append(String(cur))
+                cur = []
+            } else {
+                cur.append(ch)
+            }
+            j += 1
+        }
+        if !cur.isEmpty { entries.append(String(cur)) }
+
+        var subtables = Set<String>()
+        var allComplete = true
+        for rawEntry in entries {
+            let entry = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if entry.isEmpty { continue }
+            guard let eq = findTopLevelEquals(in: entry) else {
+                allComplete = false
+                continue
+            }
+            let lhs = String(entry[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let keySegs = splitTOMLDottedKey(lhs)
+            let full = prefix + keySegs
+            if keySegs.count >= 2 {
+                var p = ""
+                for seg in full.dropLast() {
+                    p = p.isEmpty ? seg : "\(p).\(seg)"
+                    subtables.insert(p)
+                }
+            }
+            if val.hasPrefix("{") && !full.isEmpty {
+                var p = ""
+                for seg in full {
+                    p = p.isEmpty ? seg : "\(p).\(seg)"
+                    subtables.insert(p)
+                }
+                let nested = extractInlineTableSubtables(prefix: full, rhs: val)
+                subtables.formUnion(nested.subtables)
+                if !nested.complete { allComplete = false }
+            }
+        }
+        return (subtables, allComplete)
+    }
+
+    public struct ExternalTOMLScan: Sendable, Equatable {
+        /// All defined standard tables, implicit dotted tables, and inline tables (including nested inline tables).
+        public let tables: Set<String>
+        /// Inline table roots (`foo = { ... }`): in TOML 1.0 inline tables are closed, so any descendant `[foo.*]` also conflicts!
+        public let inlineTableRoots: Set<String>
+        /// True when any multiline structure or inline table could not be closed cleanly by EOF.
+        public let hasUnterminatedStructure: Bool
+
+        public func conflicts(with targetTables: Set<String>) -> [String] {
+            let normalizedTargets = targetTables.map { ManagedBlock.normalizeTOMLTableName($0) }
+            var matched = Set<String>()
+            for target in normalizedTargets {
+                if tables.contains(target) {
+                    matched.insert(target)
+                }
+                // Any closed inline table `root` makes defining `[root.*]` illegal in TOML 1.0!
+                for root in inlineTableRoots {
+                    if target == root || target.hasPrefix(root + ".") {
+                        matched.insert(root)
+                    }
+                }
+            }
+            return matched.sorted()
+        }
+    }
+
+    /// Scans TOML outside a given managed section for standard `[table]` headers, spaced headers (`[profile . dev]`),
+    /// dotted-key implicit tables, and nested inline tables (`profile = { dev = { debug = 1 } }`).
+    public static func scanExternalTOML(in content: String, ignoringSection section: String) -> ExternalTOMLScan {
         let stripped = remove(section: section, from: content)
         var tables = Set<String>()
+        var inlineRoots = Set<String>()
         var currentTable: [String] = []
         var state = TOMLScannerState()
+        var hadIncompleteInline = false
 
         for span in splitLines(stripped) {
             let rawLine = span.text
@@ -476,22 +609,38 @@ public enum ManagedBlock {
                         tables.insert(prefix)
                     }
                 }
-                // Inline table (`build = { jobs = 2 }` or `profile.dev = { debug = 0 }`) defines that table itself!
+                // Inline table (`build = { jobs = 2 }` or `profile = { dev = { debug = 1 } }`) closes that table and all its descendants!
                 if rhs.hasPrefix("{") && !fullSegs.isEmpty {
+                    let fullPath = fullSegs.joined(separator: ".")
+                    inlineRoots.insert(fullPath)
                     var prefix = ""
                     for seg in fullSegs {
                         prefix = prefix.isEmpty ? seg : "\(prefix).\(seg)"
                         tables.insert(prefix)
                     }
+                    let nested = extractInlineTableSubtables(prefix: fullSegs, rhs: rhs)
+                    tables.formUnion(nested.subtables)
+                    if !nested.complete { hadIncompleteInline = true }
                 }
                 state.feed(rhs)
             }
         }
-        return tables
+        return ExternalTOMLScan(
+            tables: tables,
+            inlineTableRoots: inlineRoots,
+            hasUnterminatedStructure: state.isContinuation || hadIncompleteInline
+        )
     }
 
-    /// Removes ONLY conflicting TOML `[table]` sections, inline table assignments, and dotted keys
-    /// (including multiline array/table/string values!) after stripping any prior managed section first.
+    /// Extracts all TOML `[table]` headers, normalized spaced headers (`[profile . dev]`), inline tables
+    /// (including nested inline tables like `profile = { dev = { debug = 1 } }`), and dotted-key implicit tables
+    /// OUTSIDE a given managed section.
+    public static func externalTOMLTables(in content: String, ignoringSection section: String) -> Set<String> {
+        scanExternalTOML(in: content, ignoringSection: section).tables
+    }
+
+    /// Removes ONLY conflicting TOML `[table]` sections, inline table assignments (including ancestor inline tables),
+    /// and dotted keys — advancing lexical state across multiline strings/arrays EVEN while skipping a conflicting table!
     public static func removeConflictingTOMLTablesChecked(
         _ tablesToRemove: Set<String>,
         ignoringSection section: String = "rust",
@@ -532,9 +681,16 @@ public enum ManagedBlock {
                 kept.append(span)
                 continue
             }
-            if !skippingTable, let eqIdx = findTopLevelEquals(in: clean) {
+            if let eqIdx = findTopLevelEquals(in: clean) {
                 let lhs = String(clean[..<eqIdx]).trimmingCharacters(in: .whitespaces)
                 let rhs = String(clean[clean.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+                // Always advance lexical state (even when `skippingTable == true`) so `[header]` inside a multiline string
+                // inside a conflicting table is NEVER misinterpreted as a real TOML header!
+                state.feed(rhs)
+                if skippingTable {
+                    continue
+                }
+
                 let keySegs = splitTOMLDottedKey(lhs)
                 let fullSegs = currentTable + keySegs
                 var prefixes = Set<String>()
@@ -545,15 +701,23 @@ public enum ManagedBlock {
                         prefixes.insert(p)
                     }
                 }
-                if rhs.hasPrefix("{") {
+                var inlineRoot: String? = nil
+                if rhs.hasPrefix("{") && !fullSegs.isEmpty {
+                    let fullPath = fullSegs.joined(separator: ".")
+                    inlineRoot = fullPath
                     var p = ""
                     for seg in fullSegs {
                         p = p.isEmpty ? seg : "\(p).\(seg)"
                         prefixes.insert(p)
                     }
+                    let nested = extractInlineTableSubtables(prefix: fullSegs, rhs: rhs)
+                    prefixes.formUnion(nested.subtables)
                 }
-                state.feed(rhs)
-                if !prefixes.isDisjoint(with: normalizedTargets) {
+                let matchesInlineAncestor: Bool = {
+                    guard let root = inlineRoot else { return false }
+                    return normalizedTargets.contains { $0 == root || $0.hasPrefix(root + ".") }
+                }()
+                if !prefixes.isDisjoint(with: normalizedTargets) || matchesInlineAncestor {
                     if state.isContinuation {
                         skippingMultilineAssign = true
                     }
