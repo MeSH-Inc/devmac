@@ -12,16 +12,16 @@ macOS defaults—aggressive Spotlight indexing (`mds_stores`), per-binary `syspo
 
 ### Pre-built Universal Binary (Recommended — No Xcode CLT Required)
 
-Download the signed, notarized universal (`arm64` + `x86_64`) tarball from GitHub Releases or install via Homebrew tap:
+Download the signed, notarized universal (`arm64` + `x86_64`) tarball from GitHub Releases or install via Homebrew:
 
 ```bash
-brew install fluffyrabbot/tap/yolomac
+brew install MeSH-Inc/tap/yolomac
 ```
 
 ### Build From Source (macOS 14+, Swift 6+)
 
 ```bash
-git clone https://github.com/fluffyrabbot/yolomac.git
+git clone https://github.com/MeSH-Inc/yolomac.git
 cd yolomac
 make install-local   # installs to ~/.local/bin/yolomac
 ```

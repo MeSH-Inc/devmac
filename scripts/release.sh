@@ -15,7 +15,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 unsigned_local=0
-github_repo="${YOLOMAC_GITHUB_REPO:-fluffyrabbot/yolomac}"
+github_repo="${YOLOMAC_GITHUB_REPO:-MeSH-Inc/yolomac}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --unsigned-local) unsigned_local=1; shift ;;
