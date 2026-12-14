@@ -560,6 +560,22 @@ public enum ManagedBlock {
             }
             return matched.sorted()
         }
+
+        /// R6-01: Full bidirectional TOML 1.0 conflict check comparing an existing config scan against the generated block scan.
+        /// Catches both existing inline ancestors (`profile = { ... }` vs `[profile.dev]`) AND existing subtables
+        /// colliding with generated inline tables (`[env.RUST_TEST_THREADS]` vs `[env]\nRUST_TEST_THREADS = { ... }`)!
+        public func conflicts(withGenerated generated: ExternalTOMLScan) -> [String] {
+            var matched = Set(conflicts(with: generated.tables))
+            // Generated inline table roots (`env.RUST_TEST_THREADS = { ... }`) also collide with existing subtables `[env.RUST_TEST_THREADS.*]`!
+            for genRoot in generated.inlineTableRoots {
+                for existing in tables {
+                    if existing == genRoot || existing.hasPrefix(genRoot + ".") {
+                        matched.insert(existing)
+                    }
+                }
+            }
+            return matched.sorted()
+        }
     }
 
     /// Scans TOML outside a given managed section for standard `[table]` headers, spaced headers (`[profile . dev]`),
@@ -933,9 +949,15 @@ public enum ManagedBlock {
         return nil
     }
 
-    /// Extracts a string value for `key` strictly inside the `[build]` TOML table, root-level `build.<key> = "..."`,
-    /// OR root-level inline table `build = { <key> = "..." }` (never reads `[alias]` or `[env]`).
-    public static func extractCargoBuildString(key: String, from toml: String) -> String? {
+    public enum CargoBuildProbeResult: Equatable, Sendable {
+        case absent
+        case value(String)
+        case unsupportedSyntax(String)
+    }
+
+    /// Probes `key` inside `[build]`, root `build.<key>`, or root inline `build = { ... }`,
+    /// explicitly surfacing unsupported multiline inline tables or triple-quoted literals instead of returning `.absent`!
+    public static func probeCargoBuildString(key: String, from toml: String) -> CargoBuildProbeResult {
         var currentTable: String? = nil
         var state = TOMLScannerState()
         for span in splitLines(toml) {
@@ -956,17 +978,43 @@ public enum ManagedBlock {
             }
             guard let eqIdx = findTopLevelEquals(in: rawLine) else { continue }
             let lhsRaw = String(rawLine[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let rhsRaw = String(rawLine[rawLine.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
             let segs = splitTOMLDottedKey(lhsRaw)
             let isMatch = (currentTable == "build" && segs == [key])
                 || (currentTable == nil && segs == ["build", key])
-            if isMatch, let parsed = parseTOMLStringRHS(in: rawLine, afterEquals: eqIdx) {
-                return parsed.decoded
+            if isMatch {
+                if rhsRaw.hasPrefix("\"\"\"") || rhsRaw.hasPrefix("'''") {
+                    return .unsupportedSyntax("Cargo [build] \(key) uses a multiline triple-quoted TOML string literal; pause/resume cannot safely rewrite it automatically.")
+                }
+                if let parsed = parseTOMLStringRHS(in: rawLine, afterEquals: eqIdx) {
+                    return .value(parsed.decoded)
+                }
+                return .unsupportedSyntax("Cargo [build] \(key) uses an unsupported TOML value expression; inspect Cargo config manually.")
             }
-            if currentTable == nil && segs == ["build"],
-               let inlineParsed = findStringInInlineTable(key: key, in: rawLine, afterEquals: eqIdx) {
-                return inlineParsed.decoded
+            if currentTable == nil && segs == ["build"] && rhsRaw.hasPrefix("{") {
+                if let inlineParsed = findStringInInlineTable(key: key, in: rawLine, afterEquals: eqIdx) {
+                    return .value(inlineParsed.decoded)
+                }
+                // Detect multiline or unclosed inline `build = { ...` table!
+                var probeState = TOMLScannerState()
+                probeState.feed(rhsRaw)
+                if probeState.isContinuation {
+                    return .unsupportedSyntax("Cargo root inline table `build = { ... }` spans multiple lines; convert to a standard `[build]` table before pausing.")
+                }
+                if rhsRaw.contains("\"\"\"") || rhsRaw.contains("'''") {
+                    return .unsupportedSyntax("Cargo root inline table `build = { ... }` uses triple-quoted literals; convert to a standard `[build]` table before pausing.")
+                }
             }
             state.feed(String(rawLine[rawLine.index(after: eqIdx)...]))
+        }
+        return .absent
+    }
+
+    /// Extracts a string value for `key` strictly inside the `[build]` TOML table, root-level `build.<key> = "..."`,
+    /// OR root-level inline table `build = { <key> = "..." }` (never reads `[alias]` or `[env]`).
+    public static func extractCargoBuildString(key: String, from toml: String) -> String? {
+        if case .value(let v) = probeCargoBuildString(key: key, from: toml) {
+            return v
         }
         return nil
     }

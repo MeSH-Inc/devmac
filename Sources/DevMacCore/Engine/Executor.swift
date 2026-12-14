@@ -113,6 +113,12 @@ private final class LockedReceiptPath: @unchecked Sendable {
         lock.unlock()
     }
 
+    func clear() {
+        lock.lock()
+        path = nil
+        lock.unlock()
+    }
+
     func get() -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -227,7 +233,7 @@ public enum DevMacEngine {
         let receiptPathBox = LockedReceiptPath()
         let checkpointErrorBox = LockedErrorBox()
 
-        // R5-04: Pre-flight verify that the durable receipt store directory is creatable and writable
+        // R5-04 + Opus N-2: Pre-flight verify both `~/.config/devmac/receipts` and `latest-receipt.json` parent/file are writable
         // BEFORE running ANY rule so no mutation can happen when receipts cannot be persisted!
         if !dryRun {
             let receiptsDir = baseContext.fs.expandTilde("~/.config/devmac/receipts")
@@ -235,6 +241,15 @@ public enum DevMacEngine {
             let probePath = "\(receiptsDir)/.devmac-write-probe-\(UUID().uuidString)"
             try baseContext.fs.writeData(Data("ok".utf8), toPath: probePath, posixPermissions: 0o600)
             try? baseContext.fs.removeRegularFile(atPath: probePath)
+
+            let latestPath = baseContext.fs.expandTilde("~/.config/devmac/latest-receipt.json")
+            if baseContext.fs.fileExists(atPath: latestPath) && !baseContext.fs.isWritable(atPath: latestPath) {
+                throw NSError(domain: "DevMacCore", code: 13, userInfo: [NSLocalizedDescriptionKey: "Receipt pointer '\(latestPath)' is not writable; fix ownership/permissions before running apply."])
+            }
+            let cfgDir = baseContext.fs.expandTilde("~/.config/devmac")
+            let cfgProbe = "\(cfgDir)/.devmac-write-probe-\(UUID().uuidString)"
+            try baseContext.fs.writeData(Data("ok".utf8), toPath: cfgProbe, posixPermissions: 0o600)
+            try? baseContext.fs.removeRegularFile(atPath: cfgProbe)
         }
         let persistClosure: (@Sendable ([RevertRecord]) throws -> Void)?
         if dryRun {
@@ -245,7 +260,14 @@ public enum DevMacEngine {
             let modulesVal = baseContext.enabledModules.sorted()
             let macOSVer = baseContext.hardware.macOSVersion
             persistClosure = { currentRecords in
-                guard !currentRecords.isEmpty else { return }
+                if currentRecords.isEmpty {
+                    // R6-03 / Opus P2-2: Cancel any pending receipt when its only record was rolled back after a failed write!
+                    if receiptPathBox.get() != nil {
+                        try store.cancelPendingReceipt(id: receiptID)
+                        receiptPathBox.clear()
+                    }
+                    return
+                }
                 let receipt = StateReceipt(
                     id: receiptID,
                     createdAtISO8601: createdISO,
@@ -372,9 +394,11 @@ public enum DevMacEngine {
         var manifestPath: String? = nil
         let anyFailed = outcomes.contains(where: { $0.status == .failed })
         if !dryRun && saveManifest && onlyIDs.isEmpty && !anyFailed {
-            let extUUID: String? = context.externalVolumePath.flatMap {
+            // R6-17: Preserve inherited expectedExternalVolumeUUID when the drive is disconnected during a skipped run!
+            let liveUUID: String? = context.externalVolumePath.flatMap {
                 VolumeInspector.inspectVolume(atPath: $0, runner: context.runner, fs: context.fs)?.volumeUUID
             }
+            let extUUID = liveUUID ?? context.expectedExternalVolumeUUID
             let manifest = HostManifest(
                 profile: context.profile,
                 role: context.role,
@@ -495,7 +519,12 @@ public enum DevMacEngine {
                 }
                 if (paused.goCache != nil && rec.kind == .goEnvRestore && rec.payload["key"] == "GOCACHE")
                     || (paused.goModCache != nil && rec.kind == .goEnvRestore && rec.payload["key"] == "GOMODCACHE") {
-                    overlappingBindings.append("Go (\(rec.payload["key"] ?? "env"))")
+                    // R6-08: Match by normalized GOENV path when both are known (conservative fallback when either is absent).
+                    let recGoEnv = rec.payload["goEnvPath"].map { canonicalPath($0) }
+                    let pausedGoEnv = paused.goEnvPath.map { canonicalPath($0) }
+                    if recGoEnv == nil || pausedGoEnv == nil || recGoEnv == pausedGoEnv {
+                        overlappingBindings.append("Go (\(rec.payload["key"] ?? "env"))")
+                    }
                 }
             }
             if !overlappingBindings.isEmpty {
@@ -556,7 +585,7 @@ public enum DevMacEngine {
                 continue
             }
             let record = receipt.records[idx]
-            let outcome = revertSingle(
+            let rawOutcome = revertSingle(
                 record: record,
                 allRecords: receipt.records,
                 unresolvedAgentRuleIDs: unresolvedAgentRuleIDs,
@@ -565,6 +594,17 @@ public enum DevMacEngine {
                 runner: runner,
                 allowSudo: allowSudo,
                 dryRun: dryRun
+            )
+            let outcome = ActionOutcome(
+                ruleID: rawOutcome.ruleID,
+                title: rawOutcome.title,
+                status: rawOutcome.status,
+                detail: rawOutcome.detail,
+                commands: rawOutcome.commands,
+                guidedURLs: rawOutcome.guidedURLs,
+                suggestedItems: rawOutcome.suggestedItems,
+                revertDisposition: rawOutcome.revertDisposition,
+                recordIndex: idx
             )
             outcomes.append(outcome)
 
@@ -658,11 +698,13 @@ public enum DevMacEngine {
                 return .matchesPostApply
             }
             if existed {
-                if let expectedBackupSHA, !expectedBackupSHA.isEmpty, currentSHA == expectedBackupSHA {
-                    return .matchesBackupAlready
-                }
-                if let bp = backupPath, let bakData = try? fs.readData(atPath: bp),
-                   RuleHelpers.sha256Hex(of: bakData) == currentSHA {
+                if let expectedBackupSHA, !expectedBackupSHA.isEmpty {
+                    // R6-22: When recorded backup digest is present, rely strictly on it (never fall back to raw backup bytes).
+                    if currentSHA == expectedBackupSHA {
+                        return .matchesBackupAlready
+                    }
+                } else if let bp = backupPath, let bakData = try? fs.readData(atPath: bp),
+                          RuleHelpers.sha256Hex(of: bakData) == currentSHA {
                     return .matchesBackupAlready
                 }
             }
@@ -670,10 +712,14 @@ public enum DevMacEngine {
         }
 
         // Genuine legacy v0.3.0 receipt lacking `postApplySHA256`:
-        // Only safe if preexisting target already matches its saved backup byte-for-byte!
-        if existed, let bp = backupPath, let bakData = try? fs.readData(atPath: bp),
-           RuleHelpers.sha256Hex(of: bakData) == currentSHA {
-            return .matchesBackupAlready
+        // Only safe if preexisting target already matches its recorded/saved backup!
+        if existed {
+            if let expectedBackupSHA, !expectedBackupSHA.isEmpty {
+                if currentSHA == expectedBackupSHA { return .matchesBackupAlready }
+            } else if let bp = backupPath, let bakData = try? fs.readData(atPath: bp),
+                      RuleHelpers.sha256Hex(of: bakData) == currentSHA {
+                return .matchesBackupAlready
+            }
         }
         return .missingExpectedFingerprint(
             "Legacy receipt lacks postApplySHA256 fingerprint for \(path); refusing to overwrite or delete existing file without verifying post-apply edits (inspect backup at \(backupPath ?? "none"))."
@@ -773,12 +819,15 @@ public enum DevMacEngine {
         normalizedDefaultValue(live, type: type) == normalizedDefaultValue(expected, type: type)
     }
 
-    /// Collects target file/setting keys that a receipt would revert, used to prevent false conflicts during `revert --all --dry-run`.
+    /// Collects target file/setting keys ONLY for pending records whose own dry-run outcome was `.wouldRevert`
+    /// (R6-07 / Opus P2-3: never includes completed, skipped, or conflicting records!).
     public static func dryRunTargetKeys(for summary: RevertSummary, receipt: StateReceipt) -> Set<String> {
         var keys = Set<String>()
-        let hasRevertibleOutcome = summary.outcomes.contains(where: { $0.revertDisposition == .wouldRevert })
-        guard hasRevertibleOutcome else { return keys }
-        for rec in receipt.records {
+        for outcome in summary.outcomes {
+            guard outcome.revertDisposition == .wouldRevert,
+                  let idx = outcome.recordIndex,
+                  receipt.records.indices.contains(idx) else { continue }
+            let rec = receipt.records[idx]
             switch rec.kind {
             case .restoreFile, .sudoFileRestore, .launchDaemonRemove, .launchAgentRemove:
                 if let p = rec.payload["path"] { keys.insert("file:\(p)") }
@@ -788,7 +837,13 @@ public enum DevMacEngine {
             case .gitGlobalRestore:
                 if let k = rec.payload["key"] { keys.insert("git:\(k)") }
             case .goEnvRestore:
-                if let k = rec.payload["key"] { keys.insert("go:\(k)") }
+                if let k = rec.payload["key"] {
+                    if let p = rec.payload["goEnvPath"], !p.isEmpty {
+                        keys.insert("go:\(canonicalPath(p))::\(k)")
+                    } else {
+                        keys.insert("go:*::\(k)")
+                    }
+                }
             default:
                 break
             }
@@ -886,9 +941,21 @@ public enum DevMacEngine {
                 }
             }
 
-            // R5-18: In `revert --all --dry-run`, if a newer receipt already plans to restore this file,
-            // avoid false conflict against the pre-stacked live bytes!
+            let expectedSHA = record.payload["postApplySHA256"]
+            let backupPath = record.payload["backupPath"]
+            let expectedBackupSHA = record.payload["backupSHA256"]
+            let managedSection = record.payload["managedSection"]
+            let nonManagedChanged = record.payload["nonManagedContentChanged"] == "true"
+            let restoreMode = parseOctalMode(record.payload["posixPermissions"])
+
+            // R5-18 + R6-07: In `revert --all --dry-run`, if a newer receipt already plans to restore this file,
+            // STILL verify independent prerequisites (backup existence & SHA-256!) before reporting stacked `.wouldRevert`!
             if dryRun && (stackedPriorTargets.contains("file:\(path)") || stackedPriorTargets.contains("file:\(effectiveTargetPath)")) {
+                if existed {
+                    if case .failed(let err) = loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    }
+                }
                 return ActionOutcome(
                     ruleID: record.ruleID,
                     title: record.summary,
@@ -897,13 +964,6 @@ public enum DevMacEngine {
                     revertDisposition: .wouldRevert
                 )
             }
-
-            let expectedSHA = record.payload["postApplySHA256"]
-            let backupPath = record.payload["backupPath"]
-            let expectedBackupSHA = record.payload["backupSHA256"]
-            let managedSection = record.payload["managedSection"]
-            let nonManagedChanged = record.payload["nonManagedContentChanged"] == "true"
-            let restoreMode = parseOctalMode(record.payload["posixPermissions"])
 
             let fp = inspectTargetFingerprint(
                 path: effectiveTargetPath,
@@ -1017,8 +1077,8 @@ public enum DevMacEngine {
                         if existed && record.payload["nonManagedContentChanged"] == nil && record.ruleID == "rust.cargo-config",
                            let bakText = verifiedBackupText {
                             let bakScan = ManagedBlock.scanExternalTOML(in: bakText, ignoringSection: sec)
-                            let managedTables = ManagedBlock.scanExternalTOML(in: currentBody, ignoringSection: "__none__").tables
-                            if !bakScan.conflicts(with: managedTables).isEmpty {
+                            let managedScan = ManagedBlock.scanExternalTOML(in: currentBody, ignoringSection: "__none__")
+                            if !bakScan.conflicts(withGenerated: managedScan).isEmpty {
                                 return ActionOutcome(
                                     ruleID: record.ruleID,
                                     title: record.summary,
@@ -1029,6 +1089,15 @@ public enum DevMacEngine {
                             }
                         }
                         touchedSections.append(sec)
+                    } else if let bakText = verifiedBackupText, ManagedBlock.extract(section: sec, from: bakText) != nil {
+                        // R6-06: A previously existing managed section was manually deleted after apply; refusing incomplete partial strip!
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .warning,
+                            detail: "Conflict on \(effectiveTargetPath): devmac:\(sec) existed in pre-apply backup but was manually removed after apply; refusing incomplete multi-section rollback (inspect backup at \(backupPath ?? "none")).",
+                            revertDisposition: .conflict
+                        )
                     }
                 }
 
@@ -1176,17 +1245,16 @@ public enum DevMacEngine {
             if dryRun && stackedPriorTargets.contains("default:\(domain)::\(key)") {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of defaults \(domain) \(key).", revertDisposition: .wouldRevert)
             }
-            // R5-16: Verify current default against prior & appliedValue so post-apply user changes are preserved!
+            // R5-16 + R6-05 + R6-21: Verify current default value AND plist type against prior & appliedValue!
             switch RuleHelpers.inspectDefault(domain: domain, key: key, runner: runner) {
             case .absent:
                 if prior == "__ABSENT__" {
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(domain) \(key) is already absent.", revertDisposition: .alreadyClean)
                 }
-                if appliedValue != nil {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(domain) \(key) was removed after apply; refusing to overwrite your change.", revertDisposition: .conflict)
-                }
-            case .present(let liveVal, _):
-                if prior != "__ABSENT__", defaultValueMatches(liveVal, expected: prior, type: restoreType) {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(domain) \(key) was removed after apply; refusing to overwrite your change.", revertDisposition: .conflict)
+            case .present(let liveVal, let liveType):
+                let priorTypeMatches = (record.payload["priorType"] == nil) || (liveType == nil) || (liveType == restoreType)
+                if prior != "__ABSENT__", priorTypeMatches, defaultValueMatches(liveVal, expected: prior, type: restoreType) {
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(domain) \(key) already matches pre-apply value (\(prior)).", revertDisposition: .alreadyClean)
                 }
                 if let expectedApplied = appliedValue {
@@ -1259,9 +1327,7 @@ public enum DevMacEngine {
                 if prior == "__ABSENT__" {
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "git global \(key) is already unset.", revertDisposition: .alreadyClean)
                 }
-                if record.payload["appliedValue"] != nil {
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: git global \(key) was unset after apply; refusing to overwrite your change.", revertDisposition: .conflict)
-                }
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: git global \(key) was unset after apply; refusing to overwrite your change.", revertDisposition: .conflict)
             }
             if dryRun {
                 let cmd = prior == "__ABSENT__" ? "git config --global --unset \(key)" : "git config --global \(key) \(prior)"
@@ -1284,21 +1350,34 @@ public enum DevMacEngine {
             let priorStrategies = (record.payload["priorMaintenanceStrategy"] ?? "").components(separatedBy: .newlines)
             let stopSchedule = record.payload["stopSchedule"] == "true"
             let scheduleRepo = record.payload["scheduleRepo"]
+            let hasPriorRegisteredKey = record.payload["priorRegisteredRepos"] != nil
+            let priorRegisteredSet = Set((record.payload["priorRegisteredRepos"] ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }.map { canonicalPath($0) })
+            let createdSchedulePlists = (record.payload["createdSchedulePlists"] ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }
+            var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String)] = []
+            for line in (record.payload["priorSchedulePlists"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
+                let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                if parts.count >= 3 {
+                    priorScheduleMeta.append((parts[0], parts[1] == "true", parts[2]))
+                }
+            }
 
-            // Parse common-dir keyed snapshots (`commonDir\tpriorAuto\tpriorStrategy`) and repo->commonDir map (`repo\tcommonDir`)
-            // so even if the FIRST registered linked worktree is deleted, ANY surviving sibling restores the shared `.git/config`!
-            var commonDirSnapshots: [String: (auto: String, strategy: String)] = [:]
+            // Parse common-dir keyed snapshots (`commonDir\tpriorAuto\tpriorStrategy[\tappliedAuto\tappliedStrategy]`)
+            // and repo->commonDir map (`repo\tcommonDir[\tdev:ino]`)!
+            var commonDirSnapshots: [String: (priorAuto: String, priorStrat: String, appliedAuto: String?, appliedStrat: String?)] = [:]
             for line in (record.payload["commonDirSnapshots"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
                 let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 if parts.count >= 3 {
-                    commonDirSnapshots[parts[0]] = (parts[1], parts[2])
+                    let appAuto = parts.count >= 4 && !parts[3].isEmpty ? parts[3] : nil
+                    let appStrat = parts.count >= 5 && !parts[4].isEmpty ? parts[4] : nil
+                    commonDirSnapshots[parts[0]] = (parts[1], parts[2], appAuto, appStrat)
                 }
             }
-            var repoCommonDirMap: [String: String] = [:]
+            var repoCommonDirMap: [String: (commonDir: String, identity: String?)] = [:]
             for line in (record.payload["repoCommonDirs"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
                 let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 if parts.count >= 2 {
-                    repoCommonDirMap[parts[0]] = parts[1]
+                    let ident = parts.count >= 3 && !parts[2].isEmpty ? parts[2] : nil
+                    repoCommonDirMap[parts[0]] = (parts[1], ident)
                 }
             }
 
@@ -1306,11 +1385,14 @@ public enum DevMacEngine {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot unregister git maintenance.", revertDisposition: .failed)
             }
             if dryRun {
+                let schedMsg = !priorScheduleMeta.isEmpty
+                    ? ", and restore prior partial git maintenance schedule."
+                    : (stopSchedule ? ", and stop git maintenance schedule." : ".")
                 return ActionOutcome(
                     ruleID: record.ruleID,
                     title: record.summary,
                     status: .wouldApply,
-                    detail: "Would unregister \(repos.count) repo(s), restore maintenance.auto & maintenance.strategy" + (stopSchedule ? ", and stop git maintenance schedule if unused." : "."),
+                    detail: "Would unregister \(repos.count) repo(s), restore maintenance.auto & maintenance.strategy\(schedMsg)",
                     revertDisposition: .wouldRevert
                 )
             }
@@ -1319,28 +1401,52 @@ public enum DevMacEngine {
             var survivingRepo: String? = nil
             var restoredCommonDirs = Set<String>()
 
-            // Helper: verify a directory at `repo` is STILL the exact repository worktree (not a replacement repo or enclosing parent!).
+            // R6-11: Verify live git worktree root, common-dir path, AND filesystem identity (dev:ino) when recorded;
+            // failed/empty rev-parse probes never pass!
             func verifyRepoIdentity(_ repo: String) -> Bool {
-                guard let expectedCommon = repoCommonDirMap[repo], !expectedCommon.isEmpty else {
-                    // Legacy receipt without commonDir map: still ensure `repo` has its own `.git` entry (never an enclosing repo subdir!).
-                    return fs.fileExists(atPath: "\(repo)/.git")
-                }
                 guard fs.fileExists(atPath: "\(repo)/.git") else { return false }
-                let topRes = runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--show-toplevel"])
-                if topRes.succeeded {
-                    let liveTop = topRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !liveTop.isEmpty && canonicalPath(liveTop) != canonicalPath(repo) {
-                        return false
-                    }
+                guard let expected = repoCommonDirMap[repo], !expected.commonDir.isEmpty else {
+                    return true
                 }
+                let topRes = runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--show-toplevel"])
+                let liveTop = topRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard topRes.succeeded, !liveTop.isEmpty, canonicalPath(liveTop) == canonicalPath(repo) else {
+                    return false
+                }
+
                 let cdRes = runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-                if cdRes.succeeded {
-                    let liveCommon = cdRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !liveCommon.isEmpty && canonicalPath(liveCommon) != canonicalPath(expectedCommon) {
-                        return false
-                    }
+                let liveCommon = cdRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard cdRes.succeeded, !liveCommon.isEmpty, canonicalPath(liveCommon) == canonicalPath(expected.commonDir) else {
+                    return false
+                }
+                if let expectedIdent = expected.identity, !expectedIdent.isEmpty,
+                   let liveIdent = fs.fileIdentity(atPath: liveCommon),
+                   liveIdent != expectedIdent {
+                    return false
                 }
                 return true
+            }
+
+            // R6-12: Restore a single repo-local maintenance key only if unchanged since apply (or already at prior value).
+            func restoreLocalKey(_ key: String, prior: String, applied: String?, in repo: String) {
+                if let applied {
+                    let curRes = runner.run(gitBin, ["-C", repo, "config", "--local", "--get", key])
+                    let liveRaw = curRes.succeeded ? curRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                    let live = liveRaw.isEmpty ? "__ABSENT__" : liveRaw
+                    let normalizedPrior = prior.isEmpty ? "__ABSENT__" : prior
+                    if live == normalizedPrior { return }
+                    if live != applied {
+                        conflicts.append("\(repo): local \(key) was modified after apply (found '\(live)', expected '\(applied)'); preserved your change")
+                        return
+                    }
+                }
+                if prior == "__ABSENT__" || prior.isEmpty {
+                    let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", key])
+                    if !unset.succeeded && unset.exitCode != 5 { failures.append("unset \(key) in \(repo)") }
+                } else {
+                    let restore = runner.run(gitBin, ["-C", repo, "config", "--local", key, prior])
+                    if !restore.succeeded { failures.append("restore \(key) in \(repo)") }
+                }
             }
 
             if let sr = scheduleRepo, fs.isDirectory(atPath: sr), verifyRepoIdentity(sr) {
@@ -1356,7 +1462,6 @@ public enum DevMacEngine {
                     }
                     continue
                 }
-                // R5-15: Refuse to mutate local config of a reused/replacement repository or enclosing parent!
                 guard verifyRepoIdentity(repo) else {
                     conflicts.append("\(repo) no longer matches its recorded git worktree / common-dir identity; skipped local config restoration to protect replacement repository")
                     continue
@@ -1368,61 +1473,79 @@ public enum DevMacEngine {
                     failures.append("unregister \(repo): \(unreg.stderr)")
                 }
 
-                // Prefer common-dir keyed restoration (immune to deleting the first linked worktree!), falling back to legacy per-index arrays.
-                if let commonDir = repoCommonDirMap[repo], let snap = commonDirSnapshots[commonDir] {
-                    if restoredCommonDirs.insert(commonDir).inserted {
-                        if snap.auto == "__ABSENT__" || snap.auto.isEmpty {
-                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
-                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.auto in \(repo)") }
-                        } else {
-                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", snap.auto])
-                            if !restore.succeeded { failures.append("restore maintenance.auto in \(repo)") }
-                        }
-                        if snap.strategy == "__ABSENT__" || snap.strategy.isEmpty {
-                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
-                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.strategy in \(repo)") }
-                        } else {
-                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", snap.strategy])
-                            if !restore.succeeded { failures.append("restore maintenance.strategy in \(repo)") }
-                        }
+                if let entry = repoCommonDirMap[repo], let snap = commonDirSnapshots[entry.commonDir] {
+                    if restoredCommonDirs.insert(entry.commonDir).inserted {
+                        restoreLocalKey("maintenance.auto", prior: snap.priorAuto, applied: snap.appliedAuto, in: repo)
+                        restoreLocalKey("maintenance.strategy", prior: snap.priorStrat, applied: snap.appliedStrat, in: repo)
                     }
                 } else {
                     let priorAuto = idx < priorAutos.count ? priorAutos[idx] : "__ABSENT__"
                     if priorAuto != "__SKIP__" {
-                        if priorAuto == "__ABSENT__" || priorAuto.isEmpty {
-                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
-                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.auto in \(repo)") }
-                        } else {
-                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
-                            if !restore.succeeded { failures.append("restore maintenance.auto in \(repo)") }
-                        }
+                        restoreLocalKey("maintenance.auto", prior: priorAuto, applied: nil, in: repo)
                     }
                     let priorStrat = idx < priorStrategies.count ? priorStrategies[idx] : "__ABSENT__"
                     if priorStrat != "__SKIP__" {
-                        if priorStrat == "__ABSENT__" || priorStrat.isEmpty {
-                            let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
-                            if !unset.succeeded && unset.exitCode != 5 { failures.append("unset maintenance.strategy in \(repo)") }
-                        } else {
-                            let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
-                            if !restore.succeeded { failures.append("restore maintenance.strategy in \(repo)") }
-                        }
+                        restoreLocalKey("maintenance.strategy", prior: priorStrat, applied: nil, in: repo)
                     }
                 }
             }
-            if stopSchedule {
+
+            // Also restore local config if a schedule-only repair modified `scheduleRepo` without adding to `repos`!
+            if repos.isEmpty, let sr = scheduleRepo, fs.isDirectory(atPath: sr) {
+                if let verifiedSR = survivingRepo, verifiedSR == sr {
+                    if let entry = repoCommonDirMap[sr], let snap = commonDirSnapshots[entry.commonDir],
+                       restoredCommonDirs.insert(entry.commonDir).inserted {
+                        restoreLocalKey("maintenance.auto", prior: snap.priorAuto, applied: snap.appliedAuto, in: sr)
+                        restoreLocalKey("maintenance.strategy", prior: snap.priorStrat, applied: snap.appliedStrat, in: sr)
+                    }
+                } else if repoCommonDirMap[sr] != nil {
+                    conflicts.append("\(sr) no longer matches its recorded git worktree / common-dir identity; skipped schedule-repo local config restoration")
+                }
+            }
+
+            // R6-10 + Opus P1-1: Restore prior partial schedule OR stop newly installed schedule (even when preexisting user repos remain registered!).
+            let agentDir = fs.expandTilde("~/Library/LaunchAgents")
+            let uid = getuid()
+            if !priorScheduleMeta.isEmpty {
+                for file in createdSchedulePlists {
+                    let full = "\(agentDir)/\(file)"
+                    let label = String(file.dropLast(".plist".count))
+                    if let err = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner) {
+                        failures.append(err)
+                    } else if fs.fileExists(atPath: full) {
+                        do { try fs.removeRegularFile(atPath: full) }
+                        catch { failures.append("remove \(full): \(error.localizedDescription)") }
+                    }
+                }
+                for priorItem in priorScheduleMeta {
+                    let full = "\(agentDir)/\(priorItem.file)"
+                    let label = String(priorItem.file.dropLast(".plist".count))
+                    if !priorItem.backupPath.isEmpty, let bakData = try? fs.readData(atPath: priorItem.backupPath) {
+                        _ = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner)
+                        do {
+                            try fs.writeData(bakData, toPath: full)
+                            if priorItem.loaded {
+                                let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", full])
+                                if !boot.succeeded { failures.append("re-bootstrap \(full): \(boot.stderr)") }
+                            }
+                        } catch {
+                            failures.append("restore \(full): \(error.localizedDescription)")
+                        }
+                    }
+                }
+            } else if stopSchedule {
                 let remRes = runner.run(gitBin, ["config", "--global", "--get-all", "maintenance.repo"])
                 let remaining = remRes.succeeded
-                    ? remRes.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    ? remRes.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map { canonicalPath($0) }
                     : []
-                if remaining.isEmpty {
+                let canStop = remaining.isEmpty || (hasPriorRegisteredKey && Set(remaining).isSubset(of: priorRegisteredSet))
+                if canStop {
                     if let repoForStop = survivingRepo {
                         let stopRes = runner.run(gitBin, ["-C", repoForStop, "maintenance", "stop"])
                         if !stopRes.succeeded {
                             failures.append("git -C \(repoForStop) maintenance stop: \(stopRes.stderr)")
                         }
                     } else {
-                        let agentDir = fs.expandTilde("~/Library/LaunchAgents")
-                        let uid = getuid()
                         for file in fs.listDirectory(atPath: agentDir) where file.hasPrefix("org.git-scm.git.") && file.hasSuffix(".plist") {
                             let label = String(file.dropLast(".plist".count))
                             if let err = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner) {
@@ -1472,7 +1595,8 @@ public enum DevMacEngine {
             guard let goBin = runner.which("go") else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "go binary not found on PATH; cannot restore persisted go env \(key).", revertDisposition: .failed)
             }
-            if dryRun && stackedPriorTargets.contains("go:\(key)") {
+            let goTargetKey = goEnvPath.map { "go:\(canonicalPath($0))::\(key)" } ?? "go:*::\(key)"
+            if dryRun && (stackedPriorTargets.contains(goTargetKey) || stackedPriorTargets.contains("go:*::\(key)")) {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of go env \(key).", revertDisposition: .wouldRevert)
             }
             // R5-16: Verify current persisted go env against prior & appliedValue so post-apply user edits are preserved!
@@ -1504,9 +1628,7 @@ public enum DevMacEngine {
                     if prior == "__ABSENT__" {
                         return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "go env \(key) is already unset.", revertDisposition: .alreadyClean)
                     }
-                    if record.payload["appliedValue"] != nil {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: go env \(key) was unset after apply; refusing to overwrite your change.", revertDisposition: .conflict)
-                    }
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: go env \(key) was unset after apply; refusing to overwrite your change.", revertDisposition: .conflict)
                 }
             }
             if dryRun {
@@ -1863,6 +1985,11 @@ public enum DevMacEngine {
             let expectedBackupSHA = record.payload["backupSHA256"] ?? pairedRestore?.payload["backupSHA256"]
 
             if dryRun && (stackedPriorTargets.contains("file:\(path)") || stackedPriorTargets.contains("file:\(effectivePlistPath)")) {
+                if fileChanged && manageFile && existed {
+                    if case .failed(let err) = loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: effectivePlistPath, fs: fs) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    }
+                }
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Depends on newer receipt's rollback of LaunchAgent \(effectivePlistPath).", revertDisposition: .wouldRevert)
             }
 

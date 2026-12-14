@@ -101,12 +101,12 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     func fileExists(atPath path: String) -> Bool {
-        fm.fileExists(atPath: mapPath(path))
+        fm.fileExists(atPath: resolveWriteTarget(path).path)
     }
 
     func isDirectory(atPath path: String) -> Bool {
         var isDir: ObjCBool = false
-        let exists = fm.fileExists(atPath: mapPath(path), isDirectory: &isDir)
+        let exists = fm.fileExists(atPath: resolveWriteTarget(path).path, isDirectory: &isDir)
         return exists && isDir.boolValue
     }
 
@@ -120,20 +120,26 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
 
     func posixPermissions(atPath path: String) -> Int? {
         var st = stat()
-        guard stat(mapPath(path), &st) == 0 else { return nil }
+        guard stat(resolveWriteTarget(path).path, &st) == 0 else { return nil }
         return Int(st.st_mode) & 0o777
     }
 
+    func fileIdentity(atPath path: String) -> String? {
+        var st = stat()
+        guard stat(resolveWriteTarget(path).path, &st) == 0 else { return nil }
+        return "\(st.st_dev):\(st.st_ino)"
+    }
+
     func isWritable(atPath path: String) -> Bool {
-        fm.isWritableFile(atPath: mapPath(path))
+        fm.isWritableFile(atPath: resolveWriteTarget(path).path)
     }
 
     func readString(atPath path: String) throws -> String {
-        try String(contentsOfFile: mapPath(path), encoding: .utf8)
+        try String(contentsOfFile: resolveWriteTarget(path).path, encoding: .utf8)
     }
 
     func readData(atPath path: String) throws -> Data {
-        try Data(contentsOf: URL(fileURLWithPath: mapPath(path)))
+        try Data(contentsOf: resolveWriteTarget(path))
     }
 
     private func resolveWriteTarget(_ path: String) -> URL {
@@ -143,7 +149,7 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
                 break
             }
             if dest.hasPrefix("/") {
-                current = URL(fileURLWithPath: dest).standardizedFileURL
+                current = URL(fileURLWithPath: mapPath(dest)).standardizedFileURL
             } else {
                 current = current.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
             }

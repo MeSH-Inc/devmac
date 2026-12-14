@@ -164,6 +164,8 @@ public struct StorageGCAgentRule: SettingRule {
                     agentPayload["posixPermissions"] = String(format: "%04o", priorMode)
                 }
                 if plistChanged {
+                    let intendedSHA = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
+                    agentPayload["postApplySHA256"] = intendedSHA
                     if existed {
                         try RuleHelpers.ensureBackupDirectory(context: context)
                         let backupPath = "\(context.backupDirectory)/\(Self.agentLabel).plist.bak"
@@ -193,8 +195,11 @@ public struct StorageGCAgentRule: SettingRule {
                         throw error
                     }
                     let postData = (try? context.fs.readData(atPath: plistPath)) ?? Data(plistXML.utf8)
-                    records[agentRecIdx].payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
-                    try context.persistRecords(records)
+                    let postSHA = RuleHelpers.sha256Hex(of: postData)
+                    if postSHA != intendedSHA {
+                        records[agentRecIdx].payload["postApplySHA256"] = postSHA
+                        try context.persistRecords(records)
+                    }
                 } else {
                     records.append(RevertRecord(
                         ruleID: metadata.id,

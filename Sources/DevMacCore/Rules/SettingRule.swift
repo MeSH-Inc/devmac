@@ -265,17 +265,22 @@ public enum RuleHelpers {
         return "'\(out)'"
     }
 
-    /// Escapes a string as a valid TOML basic string literal (`"..."`).
+    /// Escapes a string as a valid TOML 1.0 basic string literal (`"..."`), escaping ALL control chars (`0x00..0x1F`, `0x7F`).
     public static func tomlBasicString(_ raw: String) -> String {
         var out = ""
-        for ch in raw {
-            switch ch {
-            case "\\": out.append("\\\\")
-            case "\"": out.append("\\\"")
-            case "\n": out.append("\\n")
-            case "\r": out.append("\\r")
-            case "\t": out.append("\\t")
-            default: out.append(ch)
+        for scalar in raw.unicodeScalars {
+            switch scalar.value {
+            case 0x5C: out.append("\\\\")
+            case 0x22: out.append("\\\"")
+            case 0x08: out.append("\\b")
+            case 0x09: out.append("\\t")
+            case 0x0A: out.append("\\n")
+            case 0x0C: out.append("\\f")
+            case 0x0D: out.append("\\r")
+            case 0x00...0x1F, 0x7F:
+                out.append(String(format: "\\u%04X", scalar.value))
+            default:
+                out.unicodeScalars.append(scalar)
             }
         }
         return "\"\(out)\""
@@ -509,29 +514,61 @@ public enum RuleHelpers {
         }
 
         let intendedData = Data(content.utf8)
+        let intendedPostSHA = sha256Hex(of: intendedData)
 
-        // Resolve external volume identity if target lives under /Volumes/<Name>/... so revert defers when unmounted
-        // and verifies UUID on reconnection!
+        // R6-09: ALWAYS resolve external volume identity from the resolved destination path for EVERY symlink
+        // (both valid and dangling symlinks pointing into /Volumes/<Name>/...).
         let externalVolumeInfo: (volume: String, uuid: String?)? = {
-            let effective = (wasSymlink && !existedBefore) ? resolvedTargetPath : path
-            guard let vol = Self.externalVolumeRoot(from: effective) else { return nil }
+            guard let vol = Self.externalVolumeRoot(from: resolvedTargetPath) else { return nil }
             let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: context.runner, fs: context.fs)?.volumeUUID
             return (vol, uuid)
         }()
 
-        // Pre-commit a pending restore record BEFORE touching the target file so a receipt-store write failure
-        // never leaves an unrecorded filesystem mutation!
+        // R6-02: Pre-compute intended postApplySHA256 & managedSectionHashes BEFORE writing to disk!
+        // If the process crashes after writing the target file but before the final checkpoint, the pre-write
+        // checkpoint already carries the exact intended fingerprint so revert recovers cleanly without conflicts.
+        let previousRecordSnapshot: RevertRecord? = existingRecordIdx.map { records[$0] }
         let targetIdx: Int
         if let idx = existingRecordIdx {
             targetIdx = idx
+            records[idx].payload["postApplySHA256"] = intendedPostSHA
+            if detectedNonManagedChange {
+                records[idx].payload["nonManagedContentChanged"] = "true"
+            } else if records[idx].payload["nonManagedContentChanged"] == nil {
+                records[idx].payload["nonManagedContentChanged"] = "false"
+            }
             if let ext = externalVolumeInfo {
                 records[idx].payload["volume"] = ext.volume
                 if let u = ext.uuid, !u.isEmpty { records[idx].payload["volumeUUID"] = u }
+            }
+            if let managedSection {
+                var sections = (records[idx].payload["managedSection"] ?? "")
+                    .split(separator: ",")
+                    .map(String.init)
+                if !sections.contains(managedSection) {
+                    sections.append(managedSection)
+                    records[idx].payload["managedSection"] = sections.joined(separator: ",")
+                }
+                if let body = ManagedBlock.extract(section: managedSection, from: content) {
+                    var hashes = parseSectionHashes(records[idx].payload["managedSectionHashes"])
+                    hashes[managedSection] = sha256Hex(of: Data(body.utf8))
+                    records[idx].payload["managedSectionHashes"] = encodeSectionHashes(hashes)
+                }
+            }
+            for (k, v) in extraPayload {
+                records[idx].payload[k] = v
+            }
+            do {
+                try context.persistRecords(records)
+            } catch {
+                if let prev = previousRecordSnapshot { records[idx] = prev }
+                throw error
             }
         } else {
             var pendingPayload: [String: String] = [
                 "path": path,
                 "existed": existedBefore ? "true" : "false",
+                "postApplySHA256": intendedPostSHA,
                 "nonManagedContentChanged": detectedNonManagedChange ? "true" : "false",
             ]
             if wasSymlink && !existedBefore {
@@ -546,6 +583,12 @@ public enum RuleHelpers {
             if let ext = externalVolumeInfo {
                 pendingPayload["volume"] = ext.volume
                 if let u = ext.uuid, !u.isEmpty { pendingPayload["volumeUUID"] = u }
+            }
+            if let managedSection {
+                pendingPayload["managedSection"] = managedSection
+                if let body = ManagedBlock.extract(section: managedSection, from: content) {
+                    pendingPayload["managedSectionHashes"] = encodeSectionHashes([managedSection: sha256Hex(of: Data(body.utf8))])
+                }
             }
             for (k, v) in extraPayload {
                 pendingPayload[k] = v
@@ -565,44 +608,25 @@ public enum RuleHelpers {
             }
         }
 
-        // Perform the actual target file write now that backup + pending receipt are durable!
+        // Perform the actual target file write now that backup + intended-fingerprint receipt are durable!
         do {
             try context.fs.writeString(content, toPath: path, posixPermissions: posixPermissions)
         } catch {
-            if existingRecordIdx == nil {
+            if let prev = previousRecordSnapshot {
+                records[targetIdx] = prev
+            } else {
                 records.remove(at: targetIdx)
-                try? context.persistRecords(records)
             }
+            try? context.persistRecords(records)
             throw error
         }
 
         let postData = (try? context.fs.readData(atPath: path)) ?? intendedData
         let postSHA = sha256Hex(of: postData)
-
-        records[targetIdx].payload["postApplySHA256"] = postSHA
-        if detectedNonManagedChange {
-            records[targetIdx].payload["nonManagedContentChanged"] = "true"
-        } else if records[targetIdx].payload["nonManagedContentChanged"] == nil {
-            records[targetIdx].payload["nonManagedContentChanged"] = "false"
+        if postSHA != intendedPostSHA {
+            records[targetIdx].payload["postApplySHA256"] = postSHA
+            try context.persistRecords(records)
         }
-        for (k, v) in extraPayload {
-            records[targetIdx].payload[k] = v
-        }
-        if let managedSection {
-            var sections = (records[targetIdx].payload["managedSection"] ?? "")
-                .split(separator: ",")
-                .map(String.init)
-            if !sections.contains(managedSection) {
-                sections.append(managedSection)
-                records[targetIdx].payload["managedSection"] = sections.joined(separator: ",")
-            }
-            if let body = ManagedBlock.extract(section: managedSection, from: content) {
-                var hashes = parseSectionHashes(records[targetIdx].payload["managedSectionHashes"])
-                hashes[managedSection] = sha256Hex(of: Data(body.utf8))
-                records[targetIdx].payload["managedSectionHashes"] = encodeSectionHashes(hashes)
-            }
-        }
-        try context.persistRecords(records)
     }
 
     /// Extracts `/Volumes/<Name>` when `path` resides on an external mount point.
@@ -823,22 +847,46 @@ public enum RuleHelpers {
         return false
     }
 
-    /// Parses shell assignment lines (`export VAR=VAL`, `VAR=VAL`, or fish `set -gx VAR VAL`)
-    /// so unrelated lines containing the value substring cannot produce false positives.
+    /// Parses shell assignment lines (`export VAR=VAL` or fish `set -gx VAR VAL`),
+    /// stripping inline `#` comments outside quotes BEFORE unquoting (R6-28).
     public static func shellTextDefinesEnv(varName: String, expectedValue: String, in text: String) -> Bool {
+        func stripShellComment(_ raw: String) -> String {
+            var out = ""
+            var inDouble = false
+            var inSingle = false
+            var escaped = false
+            for ch in raw {
+                if inDouble {
+                    out.append(ch)
+                    if escaped { escaped = false }
+                    else if ch == "\\" { escaped = true }
+                    else if ch == "\"" { inDouble = false }
+                    continue
+                }
+                if inSingle {
+                    out.append(ch)
+                    if ch == "'" { inSingle = false }
+                    continue
+                }
+                if ch == "#" { break }
+                if ch == "\"" { inDouble = true }
+                else if ch == "'" { inSingle = true }
+                out.append(ch)
+            }
+            return out
+        }
+
         func unquote(_ raw: String) -> String {
-            var s = raw.trimmingCharacters(in: .whitespaces)
+            var s = stripShellComment(raw).trimmingCharacters(in: .whitespaces)
             if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")), s.count >= 2 {
                 s = String(s.dropFirst().dropLast())
-            } else if let hash = s.firstIndex(of: "#") {
-                s = String(s[..<hash]).trimmingCharacters(in: .whitespaces)
             }
             return s
         }
 
         for rawLine in text.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+            let line = stripShellComment(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
 
             // Fish: `set -gx VAR VAL` / `set -x VAR VAL`
             if line.hasPrefix("set ") {

@@ -6,6 +6,8 @@ public enum VolumeValidationResult: Sendable, Equatable {
 }
 
 public enum VolumeInspector {
+    public static let minimumFreeGiB: Int = 10
+
     /// Lists all mounted external volumes under /Volumes using `diskutil info -plist`.
     public static func listExternalVolumes(runner: CommandRunner, fs: FileSystemProviding) -> [VolumeInfo] {
         let entries = fs.listDirectory(atPath: "/Volumes").sorted()

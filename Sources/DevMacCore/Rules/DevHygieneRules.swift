@@ -169,28 +169,32 @@ public struct QuietCLIEnvRule: SettingRule {
 
     public init() {}
 
-    public static let quietExports: String = """
-    export DO_NOT_TRACK=1
-    export NEXT_TELEMETRY_DISABLED=1
-    export TURBO_TELEMETRY_DISABLED=1
-    export NUXT_TELEMETRY_DISABLED=1
-    export ASTRO_TELEMETRY_DISABLED=1
-    export EXPO_NO_TELEMETRY=1
-    export STORYBOOK_DISABLE_TELEMETRY=1
-    export DOTNET_CLI_TELEMETRY_OPTOUT=1
-    export CHECKPOINT_DISABLE=1
-    export PIP_DISABLE_PIP_VERSION_CHECK=1
-    export NPM_CONFIG_FUND=false
-    export NPM_CONFIG_UPDATE_NOTIFIER=false
-    """
+    public static let quietExportSpecs: [(key: String, value: String)] = [
+        ("DO_NOT_TRACK", "1"),
+        ("NEXT_TELEMETRY_DISABLED", "1"),
+        ("TURBO_TELEMETRY_DISABLED", "1"),
+        ("NUXT_TELEMETRY_DISABLED", "1"),
+        ("ASTRO_TELEMETRY_DISABLED", "1"),
+        ("EXPO_NO_TELEMETRY", "1"),
+        ("STORYBOOK_DISABLE_TELEMETRY", "1"),
+        ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+        ("CHECKPOINT_DISABLE", "1"),
+        ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+        ("NPM_CONFIG_FUND", "false"),
+        ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ]
+
+    public static let quietExports: String = quietExportSpecs
+        .map { "export \($0.key)=\($0.value)" }
+        .joined(separator: "\n")
 
     public func audit(context: SettingContext) -> AuditReportItem {
         let exactSection = RuleHelpers.shellEnvSectionMatches(section: "quiet-cli", expectedBody: Self.quietExports, preFormatted: false, context: context)
-        let externalCore = RuleHelpers.isEnvConfigured(varName: "DO_NOT_TRACK", expectedSubstring: "1", section: "quiet-cli", context: context)
-            && RuleHelpers.isEnvConfigured(varName: "NEXT_TELEMETRY_DISABLED", expectedSubstring: "1", section: "quiet-cli", context: context)
-            && RuleHelpers.isEnvConfigured(varName: "NPM_CONFIG_UPDATE_NOTIFIER", expectedSubstring: "false", section: "quiet-cli", context: context)
-        if exactSection || externalCore {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Cross-ecosystem CLI telemetry & update-nag suppression is active.")
+        let allConfiguredExternally = Self.quietExportSpecs.allSatisfy { spec in
+            RuleHelpers.isEnvConfigured(varName: spec.key, expectedSubstring: spec.value, section: "quiet-cli", context: context)
+        }
+        if exactSection || allConfiguredExternally {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Cross-ecosystem CLI telemetry & update-nag suppression is active (all \(Self.quietExportSpecs.count) exports verified).")
         }
         return AuditReportItem(
             metadata: metadata,

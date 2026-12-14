@@ -169,7 +169,8 @@ public struct RustCargoConfigRule: SettingRule {
                 remediation: "Fix syntax errors in \(context.cargoConfigFile) before applying Rust settings."
             )
         }
-        let conflicts = tomlScan.conflicts(with: rendered.tables)
+        let renderedScan = ManagedBlock.scanExternalTOML(in: rendered.toml, ignoringSection: "__none__")
+        let conflicts = tomlScan.conflicts(withGenerated: renderedScan)
 
         if let currentSection = ManagedBlock.extract(section: "rust", from: existing) {
             let expectedSection = rendered.toml.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -265,7 +266,8 @@ public struct RustCargoConfigRule: SettingRule {
                 detail: "\(context.cargoConfigFile) contains an unterminated multiline array, inline table, or string literal; refusing to modify."
             )
         }
-        let conflicts = tomlScan.conflicts(with: rendered.tables)
+        let renderedScan = ManagedBlock.scanExternalTOML(in: rendered.toml, ignoringSection: "__none__")
+        let conflicts = tomlScan.conflicts(withGenerated: renderedScan)
 
         var cmds: [String] = []
 
@@ -437,16 +439,27 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         return (try? RuleHelpers.encodeXMLPlist(dict)) ?? ""
     }
 
-    /// Reads `size = <bytes>` from `~/Library/Application Support/Mozilla.sccache/config` if present.
+    /// Reads `size = <bytes>` strictly inside `[cache.disk]` (or root `cache.disk.size`) from
+    /// `~/Library/Application Support/Mozilla.sccache/config`, stripping TOML comments outside quotes (R6-29).
     public static func readMozillaSccacheConfigSizeBytes(fs: FileSystemProviding) -> Int64? {
         let configPath = fs.expandTilde("~/Library/Application Support/Mozilla.sccache/config")
         guard let content = try? fs.readString(atPath: configPath) else { return nil }
+        var currentTable: String? = nil
         for rawLine in content.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("size"), let eq = line.firstIndex(of: "=") else { continue }
-            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if let bytes = Int64(val) {
-                return bytes
+            let clean = ManagedBlock.stripTOMLComment(rawLine).trimmingCharacters(in: .whitespaces)
+            guard !clean.isEmpty else { continue }
+            if let header = ManagedBlock.parseTOMLTableHeader(rawLine) {
+                currentTable = header
+                continue
+            }
+            if let eq = clean.firstIndex(of: "=") {
+                let lhs = String(clean[..<eq]).trimmingCharacters(in: .whitespaces)
+                let rhs = String(clean[clean.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                let isDiskSize = (currentTable == "cache.disk" && lhs == "size")
+                    || (currentTable == nil && lhs == "cache.disk.size")
+                if isDiskSize, let bytes = Int64(rhs) {
+                    return bytes
+                }
             }
         }
         return nil
@@ -687,6 +700,8 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     agentPayload["posixPermissions"] = String(format: "%04o", priorMode)
                 }
                 if plistNeedsWrite {
+                    let intendedSHA = RuleHelpers.sha256Hex(of: Data(plist.utf8))
+                    agentPayload["postApplySHA256"] = intendedSHA
                     if existed {
                         try RuleHelpers.ensureBackupDirectory(context: context)
                         let backupPath = "\(context.backupDirectory)/\(Self.sccacheAgentLabel).plist.bak"
@@ -695,7 +710,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                         agentPayload["backupPath"] = backupPath
                         agentPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: priorData)
                     }
-                    // Pre-checkpoint pending LaunchAgent record BEFORE writing plist!
+                    // Pre-checkpoint intended LaunchAgent record (including postApplySHA256!) BEFORE writing plist!
                     let agentRecIdx = records.count
                     records.append(RevertRecord(
                         ruleID: metadata.id,
@@ -717,8 +732,11 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                         throw error
                     }
                     let postData = (try? context.fs.readData(atPath: agentPath)) ?? Data(plist.utf8)
-                    records[agentRecIdx].payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: postData)
-                    try context.persistRecords(records)
+                    let postSHA = RuleHelpers.sha256Hex(of: postData)
+                    if postSHA != intendedSHA {
+                        records[agentRecIdx].payload["postApplySHA256"] = postSHA
+                        try context.persistRecords(records)
+                    }
                 } else {
                     records.append(RevertRecord(
                         ruleID: metadata.id,
@@ -860,6 +878,8 @@ public struct RustExternalStatus: Codable, Sendable, Equatable {
     public let cargoConfigPath: String
     public let activeBuildDir: String?
     public let pausedExternalBuildDir: String?
+    public let activeTargetDir: String?
+    public let pausedExternalTargetDir: String?
     public let externalVolumeMounted: Bool?
     public let sccacheStats: String?
     public let stateWarning: String?
@@ -869,6 +889,8 @@ public struct RustExternalStatus: Codable, Sendable, Equatable {
         cargoConfigPath: String,
         activeBuildDir: String?,
         pausedExternalBuildDir: String?,
+        activeTargetDir: String? = nil,
+        pausedExternalTargetDir: String? = nil,
         externalVolumeMounted: Bool?,
         sccacheStats: String?,
         stateWarning: String? = nil
@@ -877,6 +899,8 @@ public struct RustExternalStatus: Codable, Sendable, Equatable {
         self.cargoConfigPath = cargoConfigPath
         self.activeBuildDir = activeBuildDir
         self.pausedExternalBuildDir = pausedExternalBuildDir
+        self.activeTargetDir = activeTargetDir
+        self.pausedExternalTargetDir = pausedExternalTargetDir
         self.externalVolumeMounted = externalVolumeMounted
         self.sccacheStats = sccacheStats
         self.stateWarning = stateWarning
@@ -898,35 +922,39 @@ public enum RustExternalManager {
         let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         let toml = (try? fs.readString(atPath: cargoPath)) ?? ""
         let activeBuildDir = extractBuildDirLine(from: toml)
+        let activeTargetDir = ManagedBlock.extractCargoBuildString(key: "target-dir", from: toml)
         let extStatus = ExternalOffloadManager.status(
             fs: fs,
             runner: runner,
             manifestPath: manifestPath,
             useSavedManifest: useSavedManifest
         )
-        let pausedVal: String?
+        let pausedBuildVal: String?
+        let pausedTargetVal: String?
         switch ExternalOffloadManager.loadPausedStateResult(fs: fs) {
         case .loaded(let st):
-            pausedVal = st.cargoBuildDir
+            pausedBuildVal = st.cargoBuildDir
+            pausedTargetVal = st.cargoTargetDir
         case .absent, .corrupt:
-            pausedVal = nil
+            pausedBuildVal = nil
+            pausedTargetVal = nil
         }
         let stateWarning = extStatus.stateWarning
 
         var mounted: Bool? = nil
-        let externalPath: String?
-        if let active = activeBuildDir, active.hasPrefix("/Volumes/") {
-            externalPath = active
-        } else if let paused = pausedVal, paused.hasPrefix("/Volumes/") {
-            externalPath = paused
-        } else {
-            externalPath = nil
-        }
+        let externalPath: String? = [activeBuildDir, activeTargetDir, pausedBuildVal, pausedTargetVal]
+            .compactMap { $0 }
+            .first(where: { $0.hasPrefix("/Volumes/") })
         if let dir = externalPath {
             let comps = dir.split(separator: "/")
             if comps.count >= 2 {
                 let volPath = "/Volumes/\(comps[1])"
-                mounted = fs.isDirectory(atPath: volPath)
+                if let configured = extStatus.configuredVolume,
+                   RuleHelpers.normalizeMountPath(configured) == RuleHelpers.normalizeMountPath(volPath) {
+                    mounted = extStatus.volumeMounted
+                } else {
+                    mounted = fs.isDirectory(atPath: volPath)
+                }
             }
         }
 
@@ -946,7 +974,9 @@ public enum RustExternalManager {
             cargoVersion: cargoVer,
             cargoConfigPath: cargoPath,
             activeBuildDir: activeBuildDir,
-            pausedExternalBuildDir: pausedVal,
+            pausedExternalBuildDir: pausedBuildVal,
+            activeTargetDir: activeTargetDir,
+            pausedExternalTargetDir: pausedTargetVal,
             externalVolumeMounted: mounted,
             sccacheStats: sccacheOut,
             stateWarning: stateWarning

@@ -234,8 +234,8 @@ public struct GitMaintenanceRule: SettingRule {
         var added: [String] = []
         var priorAutos: [String] = []
         var priorStrategies: [String] = []
-        var commonDirSnapshots: [String: (auto: String, strategy: String)] = [:]
-        var repoCommonDirs: [(repo: String, commonDir: String)] = []
+        var commonDirSnapshots: [String: (priorAuto: String, priorStrat: String, appliedAuto: String, appliedStrat: String)] = [:]
+        var repoCommonDirs: [(repo: String, commonDir: String, identity: String)] = []
         var failures: [String] = []
         var startedNewSchedule = false
         var scheduleRepo: String? = nil
@@ -243,27 +243,91 @@ public struct GitMaintenanceRule: SettingRule {
         var seenCommonDirs = Set<String>()
         var recordIndex: Int? = nil
 
+        let priorRegisteredList = registered.sorted()
+        let agentDir = context.fs.expandTilde("~/Library/LaunchAgents")
+        let uid = getuid()
+        // R6-10: Snapshot prior schedule plists (existence, loaded state, and backup copy) so partial-schedule repairs revert cleanly!
+        var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String)] = []
+        var priorScheduleSet = Set<String>()
+        if !hadCompleteSchedule {
+            for file in Self.requiredSchedulePlists {
+                let full = "\(agentDir)/\(file)"
+                if context.fs.fileExists(atPath: full) {
+                    priorScheduleSet.insert(file)
+                    let label = String(file.dropLast(".plist".count))
+                    let loaded = context.runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(label)"]).succeeded
+                    var bakPath = ""
+                    if let data = try? context.fs.readData(atPath: full) {
+                        do {
+                            try RuleHelpers.ensureBackupDirectory(context: context)
+                            let dest = "\(context.backupDirectory)/\(file).bak"
+                            try context.fs.writeData(data, toPath: dest)
+                            bakPath = dest
+                        } catch {}
+                    }
+                    priorScheduleMeta.append((file, loaded, bakPath))
+                }
+            }
+        }
+        var createdSchedulePlists: [String] = []
+
+        func refreshCreatedSchedulePlists() {
+            createdSchedulePlists = Self.requiredSchedulePlists.filter { file in
+                !priorScheduleSet.contains(file) && context.fs.fileExists(atPath: "\(agentDir)/\(file)")
+            }
+        }
+
+        func readRepoLocalMaintenance(_ repo: String) -> (auto: String, strat: String) {
+            let aRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
+            let a = aRes.succeeded ? aRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let sRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
+            let s = sRes.succeeded ? sRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return (a.isEmpty ? "__ABSENT__" : a, s.isEmpty ? "__ABSENT__" : s)
+        }
+
+        func resolveCommonDir(_ repo: String) -> (key: String, identity: String) {
+            let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+            let key: String
+            if commonDirRes.succeeded {
+                let raw = commonDirRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                key = raw.isEmpty ? repo : Self.canonicalRepoPath(raw)
+            } else {
+                key = repo
+            }
+            let ident = context.fs.fileIdentity(atPath: key) ?? ""
+            return (key, ident)
+        }
+
         func updateMaintenanceRecord() throws {
+            refreshCreatedSchedulePlists()
             let snapLines = commonDirSnapshots.keys.sorted().map { k in
                 let s = commonDirSnapshots[k]!
-                return "\(k)\t\(s.auto)\t\(s.strategy)"
+                return "\(k)\t\(s.priorAuto)\t\(s.priorStrat)\t\(s.appliedAuto)\t\(s.appliedStrat)"
             }
-            let mapLines = repoCommonDirs.map { "\($0.repo)\t\($0.commonDir)" }
+            let mapLines = repoCommonDirs.map { "\($0.repo)\t\($0.commonDir)\t\($0.identity)" }
+            let priorSchedLines = priorScheduleMeta.map { "\($0.file)\t\($0.loaded ? "true" : "false")\t\($0.backupPath)" }
             var payload: [String: String] = [
                 "repos": added.joined(separator: "\n"),
+                "priorRegisteredRepos": priorRegisteredList.joined(separator: "\n"),
                 "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
                 "priorMaintenanceStrategy": priorStrategies.joined(separator: "\n"),
                 "commonDirSnapshots": snapLines.joined(separator: "\n"),
                 "repoCommonDirs": mapLines.joined(separator: "\n"),
                 "stopSchedule": startedNewSchedule ? "true" : "false",
             ]
+            if !priorSchedLines.isEmpty {
+                payload["priorSchedulePlists"] = priorSchedLines.joined(separator: "\n")
+            }
+            if !createdSchedulePlists.isEmpty {
+                payload["createdSchedulePlists"] = createdSchedulePlists.joined(separator: "\n")
+            }
             if let scheduleRepo {
                 payload["scheduleRepo"] = scheduleRepo
             }
             let rec = RevertRecord(
                 ruleID: metadata.id,
                 kind: .gitMaintenanceUnregister,
-                summary: "Unregister \(added.count) repo(s) from git maintenance and restore maintenance.auto/strategy",
+                summary: "Unregister \(added.count) repo(s) from git maintenance and restore schedule & maintenance.auto/strategy",
                 payload: payload
             )
             if let idx = recordIndex {
@@ -276,14 +340,25 @@ public struct GitMaintenanceRule: SettingRule {
         }
 
         do {
-            // If all repos are already registered but the launchd schedule is missing/incomplete, repair schedule directly!
+            // If all repos are already registered but the launchd schedule is missing/incomplete, repair schedule directly
+            // AND record exact prior schedule + affected repairRepo local config for full reversibility (Opus P1-1 / R6-10)!
             if pending.isEmpty && !hadCompleteSchedule, let repairRepo = detected.first {
+                let (cdKey, cdIdent) = resolveCommonDir(repairRepo)
+                let priorLocal = readRepoLocalMaintenance(repairRepo)
                 let startRes = context.runner.run(gitBin, ["-C", repairRepo, "maintenance", "start"])
                 let postAny = hasAnyMaintenanceSchedulePlist(fs: context.fs)
+                refreshCreatedSchedulePlists()
+                let postLocal = readRepoLocalMaintenance(repairRepo)
                 if startRes.succeeded {
                     if !hadAnySchedule {
                         startedNewSchedule = true
-                        scheduleRepo = repairRepo
+                    }
+                    scheduleRepo = repairRepo
+                    if postLocal.auto != priorLocal.auto || postLocal.strat != priorLocal.strat {
+                        commonDirSnapshots[cdKey] = (priorLocal.auto, priorLocal.strat, postLocal.auto, postLocal.strat)
+                        repoCommonDirs.append((repairRepo, cdKey, cdIdent))
+                    }
+                    if startedNewSchedule || !createdSchedulePlists.isEmpty || !priorScheduleMeta.isEmpty || !commonDirSnapshots.isEmpty {
                         try updateMaintenanceRecord()
                     }
                     return ActionOutcome(
@@ -294,9 +369,13 @@ public struct GitMaintenanceRule: SettingRule {
                         commands: cmds
                     )
                 } else {
-                    if !hadAnySchedule && postAny {
-                        startedNewSchedule = true
+                    if (!hadAnySchedule && postAny) || !createdSchedulePlists.isEmpty {
+                        startedNewSchedule = !hadAnySchedule
                         scheduleRepo = repairRepo
+                        if postLocal.auto != priorLocal.auto || postLocal.strat != priorLocal.strat {
+                            commonDirSnapshots[cdKey] = (priorLocal.auto, priorLocal.strat, postLocal.auto, postLocal.strat)
+                            repoCommonDirs.append((repairRepo, cdKey, cdIdent))
+                        }
                         try updateMaintenanceRecord()
                     }
                     return ActionOutcome(
@@ -310,26 +389,15 @@ public struct GitMaintenanceRule: SettingRule {
             }
 
             for repo in pending {
-                let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-                let commonDirKey: String
-                if commonDirRes.succeeded {
-                    let raw = commonDirRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    commonDirKey = raw.isEmpty ? repo : Self.canonicalRepoPath(raw)
-                } else {
-                    commonDirKey = repo
-                }
+                let (commonDirKey, commonDirIdentity) = resolveCommonDir(repo)
                 let isFirstForCommonDir = !seenCommonDirs.contains(commonDirKey)
 
                 let priorAuto: String
                 let priorStrat: String
                 if isFirstForCommonDir {
-                    let priorAutoRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
-                    let rawAuto = priorAutoRes.succeeded ? priorAutoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                    priorAuto = rawAuto.isEmpty ? "__ABSENT__" : rawAuto
-
-                    let priorStratRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
-                    let rawStrat = priorStratRes.succeeded ? priorStratRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                    priorStrat = rawStrat.isEmpty ? "__ABSENT__" : rawStrat
+                    let priorLocal = readRepoLocalMaintenance(repo)
+                    priorAuto = priorLocal.auto
+                    priorStrat = priorLocal.strat
                 } else {
                     priorAuto = "__SKIP__"
                     priorStrat = "__SKIP__"
@@ -341,16 +409,17 @@ public struct GitMaintenanceRule: SettingRule {
                     : ["-C", repo, "maintenance", "register"]
                 let res = context.runner.run(gitBin, args)
                 if res.succeeded {
+                    let postLocal = readRepoLocalMaintenance(repo)
                     seenCommonDirs.insert(commonDirKey)
                     if isFirstForCommonDir {
-                        commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat)
+                        commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat, postLocal.auto, postLocal.strat)
                     }
-                    repoCommonDirs.append((repo, commonDirKey))
+                    repoCommonDirs.append((repo, commonDirKey, commonDirIdentity))
                     added.append(repo)
                     priorAutos.append(priorAuto)
                     priorStrategies.append(priorStrat)
                     if useStart {
-                        startedNewSchedule = true
+                        startedNewSchedule = !hadAnySchedule
                         scheduleReady = true
                         scheduleRepo = repo
                     }
@@ -360,17 +429,21 @@ public struct GitMaintenanceRule: SettingRule {
                     let postRegistered = registeredRepos(gitBin: gitBin, runner: context.runner).contains(repo)
                     let postScheduleInstalled = useStart && !hadAnySchedule && hasAnyMaintenanceSchedulePlist(fs: context.fs)
                     let postScheduleComplete = useStart && hasCompleteMaintenanceSchedule(fs: context.fs)
-                    if postRegistered || postScheduleInstalled || postScheduleComplete {
+                    refreshCreatedSchedulePlists()
+                    if postRegistered || postScheduleInstalled || postScheduleComplete || !createdSchedulePlists.isEmpty {
                         if postRegistered {
+                            let postLocal = readRepoLocalMaintenance(repo)
                             seenCommonDirs.insert(commonDirKey)
-                            if isFirstForCommonDir { commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat) }
-                            repoCommonDirs.append((repo, commonDirKey))
+                            if isFirstForCommonDir {
+                                commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat, postLocal.auto, postLocal.strat)
+                            }
+                            repoCommonDirs.append((repo, commonDirKey, commonDirIdentity))
                             added.append(repo)
                             priorAutos.append(priorAuto)
                             priorStrategies.append(priorStrat)
                         }
-                        if postScheduleInstalled || postScheduleComplete {
-                            startedNewSchedule = true
+                        if postScheduleInstalled || postScheduleComplete || !createdSchedulePlists.isEmpty {
+                            startedNewSchedule = !hadAnySchedule
                             scheduleReady = postScheduleComplete
                             scheduleRepo = scheduleRepo ?? repo
                         }

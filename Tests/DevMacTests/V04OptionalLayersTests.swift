@@ -525,6 +525,8 @@ final class V04OptionalLayersTests: XCTestCase {
         let goEnvFile = fs.expandTilde("~/Library/Application Support/go/env")
         var gitCalls: [[String]] = []
         var registered: [String] = []
+        var localMaintenanceConfig: [String: String] = [:]
+        let sampleRepo = URL(fileURLWithPath: fs.expandTilde("~/Developer/sample-repo")).standardizedFileURL.path
         let runner = MockCommandRunner { exe, args in
             if exe == "/usr/bin/xcode-select", args == ["-p"] { return CommandResult(exitCode: 0, stdout: "/Library/Developer/CommandLineTools\n", stderr: "") }
             if exe == "/usr/bin/which" {
@@ -554,11 +556,26 @@ final class V04OptionalLayersTests: XCTestCase {
                 if args == ["config", "--global", "--get-all", "maintenance.repo"] {
                     return CommandResult(exitCode: 0, stdout: registered.joined(separator: "\n"), stderr: "")
                 }
-                if (args.contains("maintenance.auto") || args.contains("maintenance.strategy")), args.contains("--get") {
-                    return CommandResult(exitCode: 1, stdout: "", stderr: "") // absent prior
+                if args.contains("--show-toplevel") {
+                    return CommandResult(exitCode: 0, stdout: sampleRepo + "\n", stderr: "")
+                }
+                if args.contains("--git-common-dir") {
+                    return CommandResult(exitCode: 0, stdout: "\(sampleRepo)/.git\n", stderr: "")
+                }
+                if args.contains("--get"), let key = args.last, (key == "maintenance.auto" || key == "maintenance.strategy") {
+                    if let val = localMaintenanceConfig[key] {
+                        return CommandResult(exitCode: 0, stdout: val + "\n", stderr: "")
+                    }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "")
+                }
+                if args.contains("--unset"), let key = args.last {
+                    localMaintenanceConfig.removeValue(forKey: key)
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
                 if args.contains("start") || args.contains("register") {
                     registered.append(args[1])
+                    localMaintenanceConfig["maintenance.auto"] = "false"
+                    localMaintenanceConfig["maintenance.strategy"] = "incremental"
                 }
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }

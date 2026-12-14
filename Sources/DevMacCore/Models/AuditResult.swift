@@ -65,6 +65,7 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
     public let guidedURLs: [String]
     public let suggestedItems: [String]
     public let revertDisposition: RevertDisposition?
+    public let recordIndex: Int?
 
     public init(
         ruleID: String,
@@ -74,7 +75,8 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         commands: [String] = [],
         guidedURLs: [String] = [],
         suggestedItems: [String] = [],
-        revertDisposition: RevertDisposition? = nil
+        revertDisposition: RevertDisposition? = nil,
+        recordIndex: Int? = nil
     ) {
         self.ruleID = ruleID
         self.title = title
@@ -84,5 +86,6 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         self.guidedURLs = guidedURLs
         self.suggestedItems = suggestedItems
         self.revertDisposition = revertDisposition
+        self.recordIndex = recordIndex
     }
 }

@@ -87,16 +87,41 @@ public struct MaxFilesLimitRule: SettingRule {
         return (soft, hard, Self.parseLimitNumeric(soft), Self.parseLimitNumeric(hard))
     }
 
+    /// Renders a soft-only shell `ulimit -Sn` guard that raises the open-file soft limit ONLY when below
+    /// `softLimit`, never lowering a stronger inherited soft or hard limit in zsh, bash, or fish (R6-18).
+    public static func renderShellUlimitBody(for shell: DetectedShell) -> String {
+        switch shell {
+        case .fish:
+            return """
+            set -l _devmac_nofile (ulimit -Sn 2>/dev/null)
+            if test "$_devmac_nofile" != "unlimited"; and string match -rq '^[0-9]+$' -- "$_devmac_nofile"; and test "$_devmac_nofile" -lt \(softLimit)
+              ulimit -Sn \(softLimit) 2>/dev/null; or true
+            end
+            """
+        case .zsh, .bash:
+            return """
+            _devmac_nofile="$(ulimit -Sn 2>/dev/null || echo 0)"
+            if [ "$_devmac_nofile" != "unlimited" ] && [ "${_devmac_nofile:-0}" -lt \(softLimit) ] 2>/dev/null; then
+              ulimit -Sn \(softLimit) 2>/dev/null || true
+            fi
+            unset _devmac_nofile
+            """
+        }
+    }
+
     private func shellAlreadyRaisesUlimit(context: SettingContext) -> Bool {
-        let target = "ulimit -n \(Self.softLimit)"
-        if RuleHelpers.shellEnvContains(section: "limits", expectedSubstring: target, context: context) {
+        let expectedBody = Self.renderShellUlimitBody(for: context.detectedShell)
+        if RuleHelpers.shellEnvSectionMatches(section: "limits", expectedBody: expectedBody, preFormatted: true, context: context) {
             return true
         }
         // Respect modular zsh conf.d setups (e.g., ~/.config/zsh/conf.d/*.zsh) only when zsh is the active shell.
         if context.detectedShell == .zsh {
+            let legacyTarget = "ulimit -n \(Self.softLimit)"
+            let softTarget = "ulimit -Sn \(Self.softLimit)"
             let confD = context.fs.expandTilde("~/.config/zsh/conf.d")
             for file in context.fs.listDirectory(atPath: confD) where file.hasSuffix(".zsh") {
-                if let body = try? context.fs.readString(atPath: "\(confD)/\(file)"), body.contains(target) {
+                if let body = try? context.fs.readString(atPath: "\(confD)/\(file)"),
+                   (body.contains(softTarget) || body.contains(legacyTarget)) {
                     return true
                 }
             }
@@ -200,9 +225,17 @@ public struct MaxFilesLimitRule: SettingRule {
             )
         }
 
+        // Compute effective limits BEFORE building dry-run preview & live commands (R6-27 / Opus N-1)!
+        let effectiveSoft = max(Self.softLimit, state.limits?.softInt ?? Self.softLimit)
+        let effectiveHard: String = {
+            guard let lim = state.limits else { return "\(Self.hardLimit)" }
+            if lim.hard.lowercased() == "unlimited" { return "unlimited" }
+            return String(max(Self.hardLimit, lim.hardInt ?? Self.hardLimit))
+        }()
+
         var cmds: [String] = []
         if needsShellEdit {
-            cmds.append("Write ulimit -n \(Self.softLimit) to \(context.shellEnvFile)")
+            cmds.append("Write non-lowering `ulimit -Sn \(Self.softLimit)` guard to \(context.shellEnvFile)")
         }
         if context.allowSudo {
             if needsDaemonWrite {
@@ -212,7 +245,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 cmds.append("sudo launchctl bootstrap system \(Self.launchDaemonPath)")
             }
             if needsLiveRaise {
-                cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
+                cmds.append("sudo launchctl limit maxfiles \(effectiveSoft) \(effectiveHard)")
             }
         }
 
@@ -227,11 +260,11 @@ public struct MaxFilesLimitRule: SettingRule {
             }
             let detail: String
             if !needsSudoWork {
-                detail = "Would configure shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (preserving stronger preexisting launchd limits)."
+                detail = "Would configure non-lowering shell `ulimit -Sn \(Self.softLimit)` guard in \(context.shellEnvFile) (preserving stronger preexisting launchd limits)."
             } else if context.allowSudo {
-                detail = "Would ensure boot-persistent maxfiles LaunchDaemon (\(Self.softLimit)/\(Self.hardLimit))" + (needsShellEdit ? " and configure shell ulimit -n \(Self.softLimit)." : " (shell ulimit already configured).")
+                detail = "Would ensure boot-persistent maxfiles LaunchDaemon (\(effectiveSoft)/\(effectiveHard))" + (needsShellEdit ? " and configure non-lowering shell `ulimit -Sn \(Self.softLimit)` guard." : " (shell ulimit already configured).")
             } else {
-                detail = "Would configure shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (skipping system LaunchDaemon because --no-sudo was specified)."
+                detail = "Would configure non-lowering shell `ulimit -Sn \(Self.softLimit)` guard in \(context.shellEnvFile) (skipping system LaunchDaemon because --no-sudo was specified)."
             }
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -247,7 +280,8 @@ public struct MaxFilesLimitRule: SettingRule {
                 _ = try RuleHelpers.upsertShellEnvSection(
                     ruleID: metadata.id,
                     section: "limits",
-                    body: "ulimit -n \(Self.softLimit) 2>/dev/null || true",
+                    body: Self.renderShellUlimitBody(for: context.detectedShell),
+                    preFormatted: true,
                     context: context,
                     dryRun: false,
                     records: &records

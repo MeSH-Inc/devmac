@@ -672,6 +672,9 @@ final class Round3HardeningTests: XCTestCase {
         let runner = MockCommandRunner { exe, args in
             if exe == "/usr/bin/which", args == ["git"] { return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/git\n", stderr: "") }
             if exe == "/opt/homebrew/bin/git" {
+                if args.contains("rev-parse"), args.contains("--show-toplevel"), args.count >= 2, args[0] == "-C" {
+                    return CommandResult(exitCode: 0, stdout: args[1] + "\n", stderr: "")
+                }
                 if args.contains("rev-parse"), args.contains("--git-common-dir") {
                     return CommandResult(exitCode: 0, stdout: sharedCommonDir + "\n", stderr: "")
                 }

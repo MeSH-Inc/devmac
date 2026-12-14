@@ -287,11 +287,17 @@ enum TerminalUI {
         print("  Cargo version:       \(st.cargoVersion ?? "not found")")
         print("  Cargo config:        \(st.cargoConfigPath)")
         print("  Active build-dir:    \(st.activeBuildDir ?? dim("(default per-workspace target/ or symlink)"))")
+        if let targetDir = st.activeTargetDir {
+            print("  Active target-dir:   \(targetDir)")
+        }
         if let warn = st.stateWarning {
             print("  \(red("Warning:"))             \(red(warn))")
         }
         if let paused = st.pausedExternalBuildDir {
-            print("  Paused external dir: \(yellow(paused)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
+            print("  Paused build-dir:    \(yellow(paused)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
+        }
+        if let pausedTarget = st.pausedExternalTargetDir {
+            print("  Paused target-dir:   \(yellow(pausedTarget)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
         }
         if let mounted = st.externalVolumeMounted {
             print("  External volume:     \(mounted ? green("mounted") : red("NOT mounted"))")

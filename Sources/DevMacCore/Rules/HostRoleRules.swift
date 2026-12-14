@@ -701,6 +701,14 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                 remediation: "Install a valid public key in ~/.ssh/authorized_keys (verify with `ssh-keygen -lf ~/.ssh/authorized_keys` and test key login in a separate terminal), then re-run `devmac apply --role headless`."
             )
         }
+        if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Remote Login is active, but conditional `Match` directives exist in /etc/ssh/sshd_config* and no remote SSH session (`SSH_CONNECTION`) is active — refusing to guess remote admin policy.",
+                remediation: "Run `devmac apply --role headless` from your verified key-authenticated SSH session or install \(Self.dropInPath) manually."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -739,6 +747,16 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             )
         }
 
+        // Opus P2-4: Evaluate the Match-block / no-SSH-session refusal BEFORE `if dryRun` so dry-run never promises an install that live apply will refuse!
+        if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Detected conditional `Match` directives in /etc/ssh/sshd_config* without an active remote SSH session (`SSH_CONNECTION`); refusing to disable password authentication without verifying the remote admin connection context (run from your key-authenticated SSH session or install \(Self.dropInPath) manually)."
+            )
+        }
+
         let cmd = "sudo install -m 0644 \(Self.dropInPath) (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no)"
         guard context.allowSudo else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
@@ -754,17 +772,6 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         }
 
         do {
-            // If custom Match blocks exist in sshd_config* and we are NOT running from an active SSH session,
-            // refuse to guess remote admin policy (prevents locking out subnet-scoped Match policies!).
-            if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
-                return ActionOutcome(
-                    ruleID: metadata.id,
-                    title: metadata.title,
-                    status: .failed,
-                    detail: "Detected conditional `Match` directives in /etc/ssh/sshd_config* without an active remote SSH session (`SSH_CONNECTION`); refusing to disable password authentication without verifying the remote admin connection context (run from your key-authenticated SSH session or install \(Self.dropInPath) manually)."
-                )
-            }
-
             // Pre-flight check BEFORE writing drop-in across every remote evaluation context:
             // confirm PubkeyAuthentication=yes, effective AuthorizedKeysFile, and StrictModes perms!
             for target in Self.sshdEvaluationContexts(context: context) {

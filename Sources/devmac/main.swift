@@ -467,6 +467,7 @@ func runMain() -> Int32 {
             var summaries: [RevertSummary] = []
             var anyIncomplete = false
             var stackedDryRunTargets = Set<String>()
+            var dryRunBlocked = false
             for stored in active {
                 let summary = DevMacEngine.revert(
                     receipt: stored.receipt,
@@ -475,18 +476,20 @@ func runMain() -> Int32 {
                     runner: runner,
                     allowSudo: parsedInvocation.allowSudo,
                     dryRun: parsedInvocation.dryRun,
-                    stackedPriorTargets: parsedInvocation.dryRun ? stackedDryRunTargets : []
+                    stackedPriorTargets: (parsedInvocation.dryRun && !dryRunBlocked) ? stackedDryRunTargets : []
                 )
                 summaries.append(summary)
-                if parsedInvocation.dryRun {
-                    stackedDryRunTargets.formUnion(DevMacEngine.dryRunTargetKeys(for: summary, receipt: stored.receipt))
-                }
                 if !summary.isComplete {
                     anyIncomplete = true
-                    if !parsedInvocation.dryRun {
+                    if parsedInvocation.dryRun {
+                        // Opus P2-3: Stop projecting stacked rollback targets past the first incomplete receipt!
+                        dryRunBlocked = true
+                    } else {
                         // Stop immediately in live mode: never revert older receipts out of order beneath an incomplete newer receipt!
                         break
                     }
+                } else if parsedInvocation.dryRun && !dryRunBlocked {
+                    stackedDryRunTargets.formUnion(DevMacEngine.dryRunTargetKeys(for: summary, receipt: stored.receipt))
                 }
             }
             if parsedInvocation.jsonOutput {

@@ -11,6 +11,7 @@ public protocol FileSystemProviding: Sendable {
     func isSymlink(atPath path: String) -> Bool
     func symlinkDestination(atPath path: String) -> String?
     func posixPermissions(atPath path: String) -> Int?
+    func fileIdentity(atPath path: String) -> String?
     func isWritable(atPath path: String) -> Bool
     func readString(atPath path: String) throws -> String
     func readData(atPath path: String) throws -> Data
@@ -112,6 +113,12 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
         var st = stat()
         guard stat(path, &st) == 0 else { return nil }
         return Int(st.st_mode) & 0o777
+    }
+
+    public func fileIdentity(atPath path: String) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return "\(st.st_dev):\(st.st_ino)"
     }
 
     public func isWritable(atPath path: String) -> Bool {

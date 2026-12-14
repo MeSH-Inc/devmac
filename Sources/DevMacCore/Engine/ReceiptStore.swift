@@ -82,10 +82,45 @@ public struct ReceiptStore: Sendable {
         let data = try encoder.encode(receipt)
 
         try fs.createDirectory(atPath: receiptsDirectory)
+
+        // R6-04: Before overwriting latest-receipt.json, preserve any legacy sole latest-receipt
+        // that does not yet have its own canonical dated copy under receipts/<id>.json!
+        if fs.fileExists(atPath: latestReceiptPath),
+           let priorLatestData = try? fs.readData(atPath: latestReceiptPath),
+           let priorLatest = try? JSONDecoder().decode(StateReceipt.self, from: priorLatestData),
+           priorLatest.id != receipt.id {
+            let priorDated = receiptPath(forID: priorLatest.id)
+            if !fs.fileExists(atPath: priorDated) {
+                try fs.writeData(priorLatestData, toPath: priorDated)
+            }
+        }
+
         let datedPath = receiptPath(forID: receipt.id)
         try fs.writeData(data, toPath: datedPath)
         try fs.writeData(data, toPath: latestReceiptPath)
         return datedPath
+    }
+
+    /// R6-03: Cancels a pending receipt whose first/only write failed before any disk mutation occurred,
+    /// removing the empty dated file and restoring `latest-receipt.json` to the previous active receipt.
+    public func cancelPendingReceipt(id: String) throws {
+        let dated = receiptPath(forID: id)
+        if fs.fileExists(atPath: dated) {
+            try fs.removeRegularFile(atPath: dated)
+        }
+        if fs.fileExists(atPath: latestReceiptPath),
+           let currentLatest = try? load(fromPath: latestReceiptPath),
+           currentLatest.id == id {
+            let remaining = listReceipts().filter { !$0.receipt.isReverted && $0.receipt.id != id }
+            if let prev = remaining.first {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let prevData = try encoder.encode(prev.receipt)
+                try fs.writeData(prevData, toPath: latestReceiptPath)
+            } else {
+                try fs.removeRegularFile(atPath: latestReceiptPath)
+            }
+        }
     }
 
     public func saveCheckpoint(_ receipt: StateReceipt, toPath path: String) throws {

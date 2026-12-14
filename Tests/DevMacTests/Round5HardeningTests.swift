@@ -249,7 +249,7 @@ final class Round5HardeningTests: XCTestCase {
         defer { fs2.cleanup() }
         try fs2.writeString(MaxFilesLimitRule.plistContent(soft: 65536, hard: "unlimited"), toPath: "/Library/LaunchDaemons/dev.other.limit.maxfiles.plist")
         let ctx2 = SettingContext(fs: fs2, runner: runner, hardware: studioHardware, profile: .standard, noShellRC: true)
-        try fs2.writeString("# >>> devmac:limits >>>\nulimit -n 65536 2>/dev/null || true\n# <<< devmac:limits <<<\n", toPath: ctx2.shellEnvFile)
+        try fs2.writeString("# >>> devmac:limits >>>\n\(MaxFilesLimitRule.renderShellUlimitBody(for: ctx2.detectedShell))\n# <<< devmac:limits <<<\n", toPath: ctx2.shellEnvFile)
         XCTAssertEqual(MaxFilesLimitRule().audit(context: ctx2).status, .configured)
     }
 
@@ -493,7 +493,7 @@ final class Round5HardeningTests: XCTestCase {
                     if rest == ["rev-parse", "--path-format=absolute", "--git-common-dir"] {
                         return CommandResult(exitCode: 0, stdout: liveCommonDir + "\n", stderr: "")
                     }
-                    if rest.first == "config", rest.contains("--local") {
+                    if rest.first == "config", rest.contains("--local"), !rest.contains("--get") {
                         localConfigWrites += 1
                         return CommandResult(exitCode: 0, stdout: "", stderr: "")
                     }

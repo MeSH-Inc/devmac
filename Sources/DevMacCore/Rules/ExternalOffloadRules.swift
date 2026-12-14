@@ -605,6 +605,51 @@ public enum ExternalOffloadManager {
         var bindings: [ExternalBindingStatus] = []
         var detectedVolume = configuredExternalVolume ?? manifest?.externalVolumePath ?? paused?.volumePath
 
+        // R6-23: Verify volume mount + UUID identity ONCE per volume so summary `volumeMounted` and every binding state agree!
+        var verifiedMountCache: [String: Bool] = [:]
+        var warnedVolumes = Set<String>()
+        func isVolumeMountedAndVerified(_ vol: String) -> Bool {
+            let normVol = RuleHelpers.normalizeMountPath(vol)
+            if let cached = verifiedMountCache[normVol] { return cached }
+            guard fs.isDirectory(atPath: vol) else {
+                verifiedMountCache[normVol] = false
+                return false
+            }
+            let expectedUUID: String? = {
+                if let pUUID = paused?.volumeUUIDs[vol] ?? paused?.volumeUUIDs[normVol], !pUUID.isEmpty {
+                    return pUUID
+                }
+                if let m = manifest,
+                   let savedVol = m.externalVolumePath,
+                   RuleHelpers.normalizeMountPath(savedVol) == normVol,
+                   let savedUUID = m.externalVolumeUUID,
+                   !savedUUID.isEmpty {
+                    return savedUUID
+                }
+                return nil
+            }()
+            if let expectedUUID {
+                if let liveInfo = VolumeInspector.inspectVolume(atPath: vol, runner: runner, fs: fs),
+                   let liveUUID = liveInfo.volumeUUID, !liveUUID.isEmpty {
+                    if liveUUID != expectedUUID {
+                        if warnedVolumes.insert(normVol).inserted {
+                            warnings.append("Mounted disk at \(vol) has UUID \(liveUUID), which does not match expected UUID \(expectedUUID).")
+                        }
+                        verifiedMountCache[normVol] = false
+                        return false
+                    }
+                } else {
+                    if warnedVolumes.insert(normVol).inserted {
+                        warnings.append("Could not verify live volume UUID at \(vol) (expected \(expectedUUID)).")
+                    }
+                    verifiedMountCache[normVol] = false
+                    return false
+                }
+            }
+            verifiedMountCache[normVol] = true
+            return true
+        }
+
         // 1. Cargo build-dir / target-dir (honoring CARGO_HOME and legacy extensionless `config`)
         let cargoPath = RuleHelpers.resolveCargoConfigPath(fs: fs)
         if let toml = try? fs.readString(atPath: cargoPath) {
@@ -614,7 +659,7 @@ public enum ExternalOffloadManager {
                     bindings.append(ExternalBindingStatus(
                         name: "Cargo build-dir",
                         activePath: buildDir,
-                        state: fs.isDirectory(atPath: vol) ? .externalMounted : .externalUnmounted
+                        state: isVolumeMountedAndVerified(vol) ? .externalMounted : .externalUnmounted
                     ))
                 } else if let saved = paused?.cargoBuildDir {
                     detectedVolume = detectedVolume ?? volumeRoot(from: saved)
@@ -634,7 +679,7 @@ public enum ExternalOffloadManager {
                     bindings.append(ExternalBindingStatus(
                         name: "Cargo target-dir",
                         activePath: targetDir,
-                        state: fs.isDirectory(atPath: vol) ? .externalMounted : .externalUnmounted
+                        state: isVolumeMountedAndVerified(vol) ? .externalMounted : .externalUnmounted
                     ))
                 } else if let saved = paused?.cargoTargetDir {
                     detectedVolume = detectedVolume ?? volumeRoot(from: saved)
@@ -656,7 +701,7 @@ public enum ExternalOffloadManager {
                 bindings.append(ExternalBindingStatus(
                     name: "Xcode DerivedData",
                     activePath: derived,
-                    state: fs.isDirectory(atPath: vol) ? .externalMounted : .externalUnmounted
+                    state: isVolumeMountedAndVerified(vol) ? .externalMounted : .externalUnmounted
                 ))
             } else if let saved = paused?.xcodeDerivedData {
                 detectedVolume = detectedVolume ?? volumeRoot(from: saved)
@@ -680,7 +725,7 @@ public enum ExternalOffloadManager {
                 bindings.append(ExternalBindingStatus(
                     name: "sccache LaunchAgent",
                     activePath: dir,
-                    state: fs.isDirectory(atPath: vol) ? .externalMounted : .externalUnmounted
+                    state: isVolumeMountedAndVerified(vol) ? .externalMounted : .externalUnmounted
                 ))
             } else if let saved = paused?.sccacheDir {
                 detectedVolume = detectedVolume ?? volumeRoot(from: saved)
@@ -695,17 +740,25 @@ public enum ExternalOffloadManager {
             }
         }
 
-        // 4. Go persisted `GOENV` (GOCACHE + GOMODCACHE; never shell-only env)
-        if let goBin = runner.which("go") {
+        // 4. Go persisted `GOENV` (read recorded paused goEnvPath when present; report missing/divergent values explicitly! — R6-25)
+        if runner.which("go") != nil || paused?.goEnvPath != nil {
+            let inspectResult: PersistedGoEnvMapResult
+            if let savedGoEnv = paused?.goEnvPath, !savedGoEnv.isEmpty {
+                inspectResult = RuleHelpers.readGoEnvFile(atPath: savedGoEnv, fs: fs)
+            } else if let goBin = runner.which("go") {
+                inspectResult = RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: runner, fs: fs)
+            } else {
+                inspectResult = .values(goEnvPath: "", map: [:])
+            }
             let persistedMap: [String: String]
-            if case .values(_, let map) = RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: runner, fs: fs) {
+            if case .values(_, let map) = inspectResult {
                 persistedMap = map
             } else {
                 persistedMap = [:]
             }
-            for (label, key, savedVal, defaultLocal) in [
-                ("Go GOCACHE", "GOCACHE", paused?.goCache, fs.expandTilde("~/DevBuild.noindex/cache/go/build")),
-                ("Go GOMODCACHE", "GOMODCACHE", paused?.goModCache, fs.expandTilde("~/DevBuild.noindex/cache/go/mod")),
+            for (label, key, savedVal) in [
+                ("Go GOCACHE", "GOCACHE", paused?.goCache),
+                ("Go GOMODCACHE", "GOMODCACHE", paused?.goModCache),
             ] {
                 let current = persistedMap[key] ?? ""
                 if let vol = volumeRoot(from: current) {
@@ -713,13 +766,13 @@ public enum ExternalOffloadManager {
                     bindings.append(ExternalBindingStatus(
                         name: label,
                         activePath: current,
-                        state: fs.isDirectory(atPath: vol) ? .externalMounted : .externalUnmounted
+                        state: isVolumeMountedAndVerified(vol) ? .externalMounted : .externalUnmounted
                     ))
                 } else if let saved = savedVal {
                     detectedVolume = detectedVolume ?? volumeRoot(from: saved)
                     bindings.append(ExternalBindingStatus(
                         name: label,
-                        activePath: current.isEmpty ? defaultLocal : current,
+                        activePath: current.isEmpty ? "(unset / removed while paused)" : current,
                         pausedExternalPath: saved,
                         state: .pausedLocal
                     ))
@@ -743,34 +796,7 @@ public enum ExternalOffloadManager {
             ))
         }
 
-        var mounted = detectedVolume.map { fs.isDirectory(atPath: $0) } ?? false
-        if let vol = detectedVolume, mounted {
-            let normVol = RuleHelpers.normalizeMountPath(vol)
-            let expectedUUID: String? = {
-                if let pUUID = paused?.volumeUUIDs[vol] ?? paused?.volumeUUIDs[normVol], !pUUID.isEmpty {
-                    return pUUID
-                }
-                if let m = manifest,
-                   let savedVol = m.externalVolumePath,
-                   RuleHelpers.normalizeMountPath(savedVol) == normVol,
-                   let savedUUID = m.externalVolumeUUID,
-                   !savedUUID.isEmpty {
-                    return savedUUID
-                }
-                return nil
-            }()
-            if let expectedUUID {
-                if let liveInfo = VolumeInspector.inspectVolume(atPath: vol, runner: runner, fs: fs),
-                   let liveUUID = liveInfo.volumeUUID, !liveUUID.isEmpty {
-                    if liveUUID != expectedUUID {
-                        warnings.append("Mounted disk at \(vol) has UUID \(liveUUID), which does not match expected UUID \(expectedUUID).")
-                        mounted = false
-                    }
-                } else {
-                    warnings.append("Could not verify live volume UUID at \(vol) (expected \(expectedUUID)).")
-                }
-            }
-        }
+        let mounted = detectedVolume.map { isVolumeMountedAndVerified($0) } ?? false
         let stateWarning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
         return ExternalOffloadStatus(
             configuredVolume: detectedVolume,
@@ -880,8 +906,24 @@ public enum ExternalOffloadManager {
             cargoToml = nil
             failures.append("Cargo config inspect failed: \(err)")
         }
-        let activeCargoBuild = cargoToml.flatMap { ManagedBlock.extractCargoBuildString(key: "build-dir", from: $0) }.flatMap { volumeRoot(from: $0) != nil ? $0 : nil }
-        let activeCargoTarget = cargoToml.flatMap { ManagedBlock.extractCargoBuildString(key: "target-dir", from: $0) }.flatMap { volumeRoot(from: $0) != nil ? $0 : nil }
+        var activeCargoBuild: String? = nil
+        var activeCargoTarget: String? = nil
+        if let toml = cargoToml {
+            switch ManagedBlock.probeCargoBuildString(key: "build-dir", from: toml) {
+            case .absent: break
+            case .value(let v):
+                if volumeRoot(from: v) != nil { activeCargoBuild = v }
+            case .unsupportedSyntax(let msg):
+                failures.append(msg)
+            }
+            switch ManagedBlock.probeCargoBuildString(key: "target-dir", from: toml) {
+            case .absent: break
+            case .value(let v):
+                if volumeRoot(from: v) != nil { activeCargoTarget = v }
+            case .unsupportedSyntax(let msg):
+                failures.append(msg)
+            }
+        }
 
         let activeXcode: String?
         switch RuleHelpers.inspectDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
@@ -971,6 +1013,12 @@ public enum ExternalOffloadManager {
                 }
             }
         }
+        if activeXcode != nil, let prevXcode = initialState.xcodeDerivedData {
+            conflictErrors.append("Xcode DerivedData already has an unresolved paused binding ('\(prevXcode)'); run `devmac ext resume` first.")
+        }
+        if activeSccache != nil, let prevSccache = initialState.sccacheDir {
+            conflictErrors.append("sccache LaunchAgent already has an unresolved paused binding ('\(prevSccache)'); run `devmac ext resume` first.")
+        }
         if !conflictErrors.isEmpty {
             return ExternalTransitionResult(
                 dryRun: dryRun,
@@ -1033,7 +1081,18 @@ public enum ExternalOffloadManager {
             )
         }
 
-        if activeCargoBuild == nil && activeCargoTarget == nil && activeXcode == nil && activeSccache == nil && activeGoCache == nil && activeGoMod == nil {
+        // R6-14 / Opus P2-1: Check if a prior `ext pause` wrote the local sccache plist fallback but failed to reload launchd!
+        let currentSccacheDir = plistText.flatMap { extractPlistEnvValue(key: "SCCACHE_DIR", from: $0) }
+        let needsPendingSccachePauseReload = activeSccache == nil
+            && initialState.sccacheNeedsReload == true
+            && initialState.sccacheDir != nil
+            && currentSccacheDir != nil
+            && currentSccacheDir == initialState.sccacheDirFallback
+
+        if activeCargoBuild == nil && activeCargoTarget == nil && activeXcode == nil && activeSccache == nil && activeGoCache == nil && activeGoMod == nil && !needsPendingSccachePauseReload {
+            if initialState.sccacheNeedsReload == true {
+                failures.append("A previous sccache LaunchAgent pause reload did not complete (`sccacheNeedsReload=true`), and the current plist does not match the expected fallback; inspect \(plistPath).")
+            }
             return ExternalTransitionResult(
                 dryRun: dryRun,
                 action: "pause",
@@ -1045,6 +1104,15 @@ public enum ExternalOffloadManager {
                     ? "No active persistent /Volumes/... bindings found to pause."
                     : "Pause check encountered \(failures.count) error(s)."
             )
+        }
+
+        // Helper: R6-16 — transfer already-verified UUID from plannedState into persistedState instead of re-probing diskutil!
+        func commitPlannedUUID(for path: String) {
+            guard let vol = volumeRoot(from: path) else { return }
+            if persistedState.volumePath == nil { persistedState.volumePath = vol }
+            if let verified = plannedState.volumeUUIDs[vol], !verified.isEmpty {
+                persistedState.volumeUUIDs[vol] = verified
+            }
         }
 
         if !dryRun {
@@ -1098,13 +1166,13 @@ public enum ExternalOffloadManager {
                         persistedState.cargoConfigPath = cargoPath
                         persistedState.cargoBuildDir = active
                         persistedState.cargoBuildFallback = cargoBuildFallback
-                        if let vol = volumeRoot(from: active) { _ = recordVolumeUUID(vol, into: &persistedState, manifest: manifest, runner: runner, fs: fs) }
+                        commitPlannedUUID(for: active)
                     }
                     if let active = stagedTarget {
                         persistedState.cargoConfigPath = cargoPath
                         persistedState.cargoTargetDir = active
                         persistedState.cargoTargetFallback = cargoTargetFallback
-                        if let vol = volumeRoot(from: active) { _ = recordVolumeUUID(vol, into: &persistedState, manifest: manifest, runner: runner, fs: fs) }
+                        commitPlannedUUID(for: active)
                     }
                 } catch {
                     failures.append("Cargo config write failed: \(error.localizedDescription)")
@@ -1124,7 +1192,7 @@ public enum ExternalOffloadManager {
                         changes.append("Xcode DerivedData: \(active) -> \(xcodeFallback)")
                         persistedState.xcodeDerivedData = active
                         persistedState.xcodeDerivedDataFallback = xcodeFallback
-                        if let vol = volumeRoot(from: active) { _ = recordVolumeUUID(vol, into: &persistedState, manifest: manifest, runner: runner, fs: fs) }
+                        commitPlannedUUID(for: active)
                     } else {
                         failures.append("Xcode DerivedData defaults write failed: \(res.stderr)")
                     }
@@ -1134,7 +1202,7 @@ public enum ExternalOffloadManager {
             }
         }
 
-        // 3. sccache LaunchAgent
+        // 3. sccache LaunchAgent (also retries pending pause reload from an earlier failed bootout/bootstrap! — R6-14 / Opus P2-1)
         if let active = activeSccache, let plist = plistText {
             if dryRun {
                 changes.append("sccache LaunchAgent: \(active) -> \(sccacheFallback)")
@@ -1153,7 +1221,7 @@ public enum ExternalOffloadManager {
                     try fs.writeString(rendered, toPath: plistPath)
                     persistedState.sccacheDir = active
                     persistedState.sccacheDirFallback = sccacheFallback
-                    if let vol = volumeRoot(from: active) { _ = recordVolumeUUID(vol, into: &persistedState, manifest: manifest, runner: runner, fs: fs) }
+                    commitPlannedUUID(for: active)
                     if let sccacheBin = runner.which("sccache") {
                         _ = runner.run(sccacheBin, ["--stop-server"])
                     }
@@ -1177,6 +1245,28 @@ public enum ExternalOffloadManager {
                     }
                 }
             }
+        } else if needsPendingSccachePauseReload {
+            if dryRun {
+                changes.append("sccache LaunchAgent: retry reload for paused fallback \(initialState.sccacheDirFallback ?? sccacheFallback)")
+            } else {
+                if let sccacheBin = runner.which("sccache") {
+                    _ = runner.run(sccacheBin, ["--stop-server"])
+                }
+                let uid = getuid()
+                if let bootoutErr = verifiedUserBootout(label: RustCacheEnvAndDaemonRule.sccacheAgentLabel, uid: uid, runner: runner) {
+                    persistedState.sccacheNeedsReload = true
+                    failures.append("sccache LaunchAgent reload retry failed: \(bootoutErr)")
+                } else {
+                    let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
+                    if !boot.succeeded {
+                        persistedState.sccacheNeedsReload = true
+                        failures.append("sccache LaunchAgent reload retry failed: \(boot.stderr)")
+                    } else {
+                        persistedState.sccacheNeedsReload = nil
+                        changes.append("sccache LaunchAgent: completed pending pause reload (\(initialState.sccacheDirFallback ?? sccacheFallback))")
+                    }
+                }
+            }
         }
 
         // 4. Go GOCACHE / GOMODCACHE
@@ -1194,7 +1284,7 @@ public enum ExternalOffloadManager {
                             persistedState.goCache = active
                             persistedState.goCacheFallback = goCacheFallback
                             persistedState.goEnvPath = goEnvPath
-                            if let vol = volumeRoot(from: active) { _ = recordVolumeUUID(vol, into: &persistedState, manifest: manifest, runner: runner, fs: fs) }
+                            commitPlannedUUID(for: active)
                         } else {
                             failures.append("Go GOCACHE pause failed: \(res.stderr)")
                         }
@@ -1215,7 +1305,7 @@ public enum ExternalOffloadManager {
                             persistedState.goModCache = active
                             persistedState.goModCacheFallback = goModFallback
                             persistedState.goEnvPath = goEnvPath
-                            if let vol = volumeRoot(from: active) { _ = recordVolumeUUID(vol, into: &persistedState, manifest: manifest, runner: runner, fs: fs) }
+                            commitPlannedUUID(for: active)
                         } else {
                             failures.append("Go GOMODCACHE pause failed: \(res.stderr)")
                         }
@@ -1254,8 +1344,16 @@ public enum ExternalOffloadManager {
         )
     }
 
-    private static func verifyTargetVolumeMounted(for path: String, state: ExternalPausedState, fs: FileSystemProviding, runner: CommandRunner) -> String? {
+    private static func verifyTargetVolumeMounted(
+        for path: String,
+        state: ExternalPausedState,
+        fs: FileSystemProviding,
+        runner: CommandRunner,
+        notes: inout [String]
+    ) -> String? {
         guard let vol = volumeRoot(from: path) else { return nil }
+        // Allow resuming onto an already-bound APFS SSD even when free headroom dropped below 10 GiB (so users aren't trapped paused),
+        // while emitting a clear low-headroom warning note (R6-26).
         switch VolumeInspector.validateForRustBuilds(atPath: vol, runner: runner, fs: fs, minimumFreeGiB: 0) {
         case .rejected(let reason, _):
             return reason
@@ -1267,6 +1365,10 @@ public enum ExternalOffloadManager {
                 guard liveUUID == expectedUUID else {
                     return "Volume UUID mismatch at \(vol) (expected \(expectedUUID), found \(liveUUID))."
                 }
+            }
+            if liveInfo.freeGiB < VolumeInspector.minimumFreeGiB {
+                let warn = "Warning: \(vol) currently has only \(liveInfo.freeGiB) GiB free (< \(VolumeInspector.minimumFreeGiB) GiB recommended headroom); consider running `devmac gc --apply`."
+                if !notes.contains(warn) { notes.append(warn) }
             }
             return nil
         }
@@ -1317,23 +1419,26 @@ public enum ExternalOffloadManager {
         var failures: [String] = []
         var notes: [String] = []
 
-        func checkpoint() {
-            guard !dryRun else { return }
+        @discardableResult
+        func checkpoint() -> Bool {
+            guard !dryRun else { return true }
             do {
                 if remaining.isEmpty {
                     try clearPausedStateFiles(fs: fs)
                 } else {
                     try savePausedState(remaining, fs: fs)
                 }
+                return true
             } catch {
                 failures.append("Failed persisting paused-state checkpoint at \(pausedStatePath(fs: fs)): \(error.localizedDescription)")
+                return false
             }
         }
 
         // 1. Cargo build-dir & target-dir (always restore the EXACT Cargo config file paused, immune to later CARGO_HOME changes!)
         let cargoPath = state.cargoConfigPath ?? RuleHelpers.resolveCargoConfigPath(fs: fs)
         if let savedCargo = state.cargoBuildDir {
-            if let err = verifyTargetVolumeMounted(for: savedCargo, state: state, fs: fs, runner: runner) {
+            if let err = verifyTargetVolumeMounted(for: savedCargo, state: state, fs: fs, runner: runner, notes: &notes) {
                 failures.append("Cargo build-dir: \(err)")
             } else if let toml = try? fs.readString(atPath: cargoPath) {
                 let current = ManagedBlock.extractCargoBuildString(key: "build-dir", from: toml)
@@ -1373,7 +1478,7 @@ public enum ExternalOffloadManager {
         }
 
         if let savedTarget = state.cargoTargetDir {
-            if let err = verifyTargetVolumeMounted(for: savedTarget, state: state, fs: fs, runner: runner) {
+            if let err = verifyTargetVolumeMounted(for: savedTarget, state: state, fs: fs, runner: runner, notes: &notes) {
                 failures.append("Cargo target-dir: \(err)")
             } else if let toml = try? fs.readString(atPath: cargoPath) {
                 let current = ManagedBlock.extractCargoBuildString(key: "target-dir", from: toml)
@@ -1414,7 +1519,7 @@ public enum ExternalOffloadManager {
 
         // 2. Xcode DerivedData (distinguish absent/deleted from expected paused fallback!)
         if let savedXcode = state.xcodeDerivedData {
-            if let err = verifyTargetVolumeMounted(for: savedXcode, state: state, fs: fs, runner: runner) {
+            if let err = verifyTargetVolumeMounted(for: savedXcode, state: state, fs: fs, runner: runner, notes: &notes) {
                 failures.append("Xcode DerivedData: \(err)")
             } else {
                 switch RuleHelpers.inspectDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
@@ -1477,7 +1582,7 @@ public enum ExternalOffloadManager {
 
         // 3. sccache LaunchAgent (verify agent is actually loaded in launchd even when plist already has savedSccache!)
         if let savedSccache = state.sccacheDir {
-            if let err = verifyTargetVolumeMounted(for: savedSccache, state: state, fs: fs, runner: runner) {
+            if let err = verifyTargetVolumeMounted(for: savedSccache, state: state, fs: fs, runner: runner, notes: &notes) {
                 failures.append("sccache LaunchAgent: \(err)")
             } else {
                 let plistPath = fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)
@@ -1509,19 +1614,20 @@ public enum ExternalOffloadManager {
                                     _ = runner.run(sccacheBin, ["--stop-server"])
                                 }
                                 remaining.sccacheNeedsReload = true
-                                checkpoint()
-                                if let bootoutErr = verifiedUserBootout(label: RustCacheEnvAndDaemonRule.sccacheAgentLabel, uid: uid, runner: runner) {
-                                    failures.append("sccache LaunchAgent reload failed: \(bootoutErr)")
-                                } else {
-                                    let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
-                                    if boot.succeeded {
-                                        changes.append("sccache LaunchAgent reloaded for \(savedSccache)")
-                                        remaining.sccacheDir = nil
-                                        remaining.sccacheDirFallback = nil
-                                        remaining.sccacheNeedsReload = nil
-                                        checkpoint()
+                                if checkpoint() {
+                                    if let bootoutErr = verifiedUserBootout(label: RustCacheEnvAndDaemonRule.sccacheAgentLabel, uid: uid, runner: runner) {
+                                        failures.append("sccache LaunchAgent reload failed: \(bootoutErr)")
                                     } else {
-                                        failures.append("sccache LaunchAgent bootstrap failed: \(boot.stderr)")
+                                        let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
+                                        if boot.succeeded {
+                                            changes.append("sccache LaunchAgent reloaded for \(savedSccache)")
+                                            remaining.sccacheDir = nil
+                                            remaining.sccacheDirFallback = nil
+                                            remaining.sccacheNeedsReload = nil
+                                            checkpoint()
+                                        } else {
+                                            failures.append("sccache LaunchAgent bootstrap failed: \(boot.stderr)")
+                                        }
                                     }
                                 }
                             } catch {
@@ -1542,25 +1648,26 @@ public enum ExternalOffloadManager {
                             env["SCCACHE_DIR"] = savedSccache
                             obj["EnvironmentVariables"] = env
                             let rendered = try RuleHelpers.encodeXMLPlist(obj)
-                            // Persist reload marker BEFORE rewriting plist so any bootout/bootstrap failure forces reload on retry!
+                            // R6-15: Persist reload marker BEFORE rewriting plist and abort if checkpoint fails!
                             remaining.sccacheNeedsReload = true
-                            checkpoint()
-                            try fs.writeString(rendered, toPath: plistPath)
-                            if let sccacheBin = runner.which("sccache") {
-                                _ = runner.run(sccacheBin, ["--stop-server"])
-                            }
-                            if let bootoutErr = verifiedUserBootout(label: RustCacheEnvAndDaemonRule.sccacheAgentLabel, uid: uid, runner: runner) {
-                                failures.append("sccache LaunchAgent reload failed: \(bootoutErr)")
-                            } else {
-                                let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
-                                if boot.succeeded {
-                                    changes.append("sccache LaunchAgent -> \(savedSccache)")
-                                    remaining.sccacheDir = nil
-                                    remaining.sccacheDirFallback = nil
-                                    remaining.sccacheNeedsReload = nil
-                                    checkpoint()
+                            if checkpoint() {
+                                try fs.writeString(rendered, toPath: plistPath)
+                                if let sccacheBin = runner.which("sccache") {
+                                    _ = runner.run(sccacheBin, ["--stop-server"])
+                                }
+                                if let bootoutErr = verifiedUserBootout(label: RustCacheEnvAndDaemonRule.sccacheAgentLabel, uid: uid, runner: runner) {
+                                    failures.append("sccache LaunchAgent reload failed: \(bootoutErr)")
                                 } else {
-                                    failures.append("sccache LaunchAgent bootstrap failed: \(boot.stderr)")
+                                    let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath])
+                                    if boot.succeeded {
+                                        changes.append("sccache LaunchAgent -> \(savedSccache)")
+                                        remaining.sccacheDir = nil
+                                        remaining.sccacheDirFallback = nil
+                                        remaining.sccacheNeedsReload = nil
+                                        checkpoint()
+                                    } else {
+                                        failures.append("sccache LaunchAgent bootstrap failed: \(boot.stderr)")
+                                    }
                                 }
                             }
                         } catch {
@@ -1591,7 +1698,7 @@ public enum ExternalOffloadManager {
                     failures.append("Go GOENV unreadable (\(err)); refusing to overwrite Go caches.")
                 case .values(_, let persistedMap):
                     if let savedGoCache = state.goCache {
-                        if let err = verifyTargetVolumeMounted(for: savedGoCache, state: state, fs: fs, runner: runner) {
+                        if let err = verifyTargetVolumeMounted(for: savedGoCache, state: state, fs: fs, runner: runner, notes: &notes) {
                             failures.append("Go GOCACHE: \(err)")
                         } else if persistedMap["GOCACHE"] == savedGoCache {
                             changes.append("Go GOCACHE already set to \(savedGoCache)")
@@ -1623,7 +1730,7 @@ public enum ExternalOffloadManager {
                         }
                     }
                     if let savedGoMod = state.goModCache {
-                        if let err = verifyTargetVolumeMounted(for: savedGoMod, state: state, fs: fs, runner: runner) {
+                        if let err = verifyTargetVolumeMounted(for: savedGoMod, state: state, fs: fs, runner: runner, notes: &notes) {
                             failures.append("Go GOMODCACHE: \(err)")
                         } else if persistedMap["GOMODCACHE"] == savedGoMod {
                             changes.append("Go GOMODCACHE already set to \(savedGoMod)")
