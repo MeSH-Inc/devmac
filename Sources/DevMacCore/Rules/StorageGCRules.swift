@@ -13,7 +13,7 @@ public struct StorageGCAgentRule: SettingRule {
         id: "storage.gc-agent",
         category: .storageGC,
         title: "Install weekly disposable cache-only pruning LaunchAgent (`devmac gc`)",
-        summary: "Schedules Sunday 03:30 strictly disposable cache pruning (uv cache prune, pnpm store prune, cargo-sweep --time 14 ~/DevBuild.noindex) logging to ~/.config/devmac/logs/gc.log. Never removes installed brew formulas, simulators, or source files.",
+        summary: "Schedules Sunday 03:30 strictly disposable cache pruning (uv cache prune, pnpm store prune) logging to ~/.config/devmac/logs/gc.log. Never removes installed brew formulas, simulators, or source files.",
         module: .storageGC,
         automation: .autoUser,
         reversible: true
@@ -36,7 +36,6 @@ public struct StorageGCAgentRule: SettingRule {
           echo "=== devmac storage-gc run $(date -u '+%Y-%m-%dT%H:%M:%SZ') ==="
           if command -v uv >/dev/null 2>&1; then uv cache prune || RC=1; fi
           if command -v pnpm >/dev/null 2>&1; then pnpm store prune || RC=1; fi
-          if command -v cargo-sweep >/dev/null 2>&1 && [ -d "$HOME/DevBuild.noindex" ]; then cargo-sweep --time 14 "$HOME/DevBuild.noindex" || RC=1; fi
           echo "=== done (rc=$RC) ==="
         } >> "$LOG_FILE" 2>&1
         exit "$RC"
@@ -62,20 +61,30 @@ public struct StorageGCAgentRule: SettingRule {
     public func audit(context: SettingContext) -> AuditReportItem {
         let plistPath = context.fs.expandTilde(Self.agentRelPath)
         let scriptPath = context.fs.expandTilde(Self.scriptRelPath)
-        let logDir = URL(fileURLWithPath: context.fs.expandTilde(Self.logRelPath)).deletingLastPathComponent().path
-        if context.fs.fileExists(atPath: plistPath),
-           context.fs.fileExists(atPath: scriptPath),
-           context.fs.isDirectory(atPath: logDir) {
+        let logPath = context.fs.expandTilde(Self.logRelPath)
+        let logDir = URL(fileURLWithPath: logPath).deletingLastPathComponent().path
+        let expectedScript = Self.renderGCScript(logPath: logPath) + "\n"
+        let expectedPlist = try? Self.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath)
+        let scriptMatches = (try? context.fs.readString(atPath: scriptPath)) == expectedScript
+        let plistMatches = expectedPlist != nil && (try? context.fs.readString(atPath: plistPath)) == expectedPlist
+        let loaded = context.runner.run("/bin/launchctl", ["print", "gui/\(getuid())/\(Self.agentLabel)"]).succeeded
+        if scriptMatches && plistMatches && context.fs.isDirectory(atPath: logDir) && loaded {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
-                detail: "Weekly disposable cache-GC LaunchAgent installed at \(plistPath) (logs: \(context.fs.expandTilde(Self.logRelPath)))."
+                detail: "Weekly disposable cache-GC LaunchAgent installed and loaded at \(plistPath) (logs: \(logPath))."
             )
+        }
+        let reason: String
+        if scriptMatches && plistMatches && !loaded {
+            reason = "Weekly disposable cache-GC LaunchAgent plist exists, but `\(Self.agentLabel)` is not loaded in launchd."
+        } else {
+            reason = "Weekly disposable cache-GC LaunchAgent is not installed or needs update."
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Weekly disposable cache-GC LaunchAgent is not installed yet.",
+            detail: reason,
             remediation: "Run `devmac apply --storage-gc` (or run on demand via `devmac gc --dry-run`)."
         )
     }
@@ -88,10 +97,11 @@ public struct StorageGCAgentRule: SettingRule {
         let scriptPath = context.fs.expandTilde(Self.scriptRelPath)
         let logPath = context.fs.expandTilde(Self.logRelPath)
         let logDir = URL(fileURLWithPath: logPath).deletingLastPathComponent().path
+        let expectedScript = Self.renderGCScript(logPath: logPath) + "\n"
         let cmds = [
             "mkdir -p \"\(logDir)\"",
             "Write disposable cache-pruner script at \(scriptPath) (0755)",
-            "Install weekly LaunchAgent at \(plistPath) (Sunday 03:30, LowPriorityIO=true)",
+            "Install and bootstrap weekly LaunchAgent at \(plistPath) (Sunday 03:30, LowPriorityIO=true)",
         ]
         if dryRun {
             return ActionOutcome(
@@ -105,30 +115,36 @@ public struct StorageGCAgentRule: SettingRule {
         do {
             try context.fs.createDirectory(atPath: logDir)
 
-            try RuleHelpers.snapshotFileForRevert(
-                ruleID: metadata.id,
-                path: scriptPath,
-                context: context,
-                records: &records,
-                summary: "Restore or remove \(scriptPath)"
-            )
-            try context.fs.writeString(Self.renderGCScript(logPath: logPath) + "\n", toPath: scriptPath, posixPermissions: 0o755)
+            if (try? context.fs.readString(atPath: scriptPath)) != expectedScript {
+                try RuleHelpers.writeManagedFile(
+                    ruleID: metadata.id,
+                    path: scriptPath,
+                    content: expectedScript,
+                    posixPermissions: 0o755,
+                    summary: "Restore or remove \(scriptPath)",
+                    context: context,
+                    records: &records
+                )
+            }
 
             let plistXML = try Self.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath)
-            try RuleHelpers.snapshotFileForRevert(
-                ruleID: metadata.id,
-                path: plistPath,
-                context: context,
-                records: &records,
-                summary: "Remove storage-gc LaunchAgent plist"
-            )
-            try context.fs.writeString(plistXML, toPath: plistPath)
-            records.append(RevertRecord(
-                ruleID: metadata.id,
-                kind: .launchAgentRemove,
-                summary: "Unload and remove \(plistPath)",
-                payload: ["path": plistPath, "label": Self.agentLabel]
-            ))
+            let plistChanged = (try? context.fs.readString(atPath: plistPath)) != plistXML
+            if plistChanged {
+                try RuleHelpers.writeManagedFile(
+                    ruleID: metadata.id,
+                    path: plistPath,
+                    content: plistXML,
+                    summary: "Restore or remove storage-gc LaunchAgent plist",
+                    context: context,
+                    records: &records
+                )
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .launchAgentRemove,
+                    summary: "Unload and remove \(plistPath)",
+                    payload: ["path": plistPath, "label": Self.agentLabel]
+                ))
+            }
 
             let uid = getuid()
             _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.agentLabel)"])
@@ -195,8 +211,8 @@ public enum DiskAuditEngine {
         ("Xcode DerivedData", "~/Library/Developer/Xcode/DerivedData", "Relocate via `devmac apply --xcode` or remove stale project subfolders"),
         ("CoreSimulator", "~/Library/Developer/CoreSimulator", "Prune unavailable devices via `devmac gc --apply --include-extended`"),
         ("iOS DeviceSupport", "~/Library/Developer/Xcode/iOS DeviceSupport", "Remove obsolete iOS version folders"),
-        ("DevBuild.noindex (local)", "~/DevBuild.noindex", "Prune stale artifacts via `devmac gc --apply`"),
-        ("Cargo registry & cache", "~/.cargo", "Cargo 1.88+ auto-GC cleans stale crates; run `cargo-sweep`"),
+        ("DevBuild.noindex (local)", "~/DevBuild.noindex", "Clean stale project builds or offload via `--ext-volume /Volumes/<APFS>`"),
+        ("Cargo registry & cache", "~/.cargo", "Cargo 1.88+ auto-GC cleans stale crates; run `cargo sweep` inside a Cargo workspace if needed"),
         ("Rustup toolchains", "~/.rustup", "Remove old toolchains via `rustup toolchain list` / `rustup toolchain uninstall`"),
         ("uv Python cache", "~/Library/Caches/uv", "Prune via `uv cache prune`"),
         ("XDG cache (~/.cache)", "~/.cache", "Prune via `devmac gc --apply`"),
@@ -215,7 +231,8 @@ public enum DiskAuditEngine {
     ]
 
     public static func measureDirectoryKiB(atPath path: String, runner: CommandRunner) -> Int64? {
-        let res = runner.run("/usr/bin/du", ["-sk", path])
+        // Large build/cache trees routinely take >15s for `du -sk`; never enforce the default 15s cap here.
+        let res = runner.run("/usr/bin/du", arguments: ["-sk", path], environment: nil, timeoutSeconds: nil)
         guard res.succeeded else { return nil }
         guard let firstToken = res.stdout.split(whereSeparator: { $0.isWhitespace }).first,
               let kib = Int64(firstToken) else {
@@ -294,7 +311,7 @@ public struct GCRunSummary: Codable, Sendable, Equatable {
 }
 
 public enum StorageGCManager {
-    /// Runs strictly disposable cache pruners by default (`uv`, `pnpm`, `cargo-sweep`).
+    /// Runs strictly disposable cache pruners by default (`uv`, `pnpm`).
     /// Pass `includeExtended: true` (`--include-extended`) to also run `brew cleanup --prune=14` and `xcrun simctl delete unavailable`.
     public static func run(fs: FileSystemProviding, runner: CommandRunner, dryRun: Bool, includeExtended: Bool = false) -> GCRunSummary {
         let logPath = fs.expandTilde(StorageGCAgentRule.logRelPath)
@@ -307,7 +324,8 @@ public enum StorageGCManager {
                 tasks.append(GCTaskResult(name: name, command: cmdStr, status: "would-run", detail: "Ready (pass `--apply` to run)."))
                 return
             }
-            let res = runner.run(binPath, args)
+            // Cache pruning can legitimately take minutes on large stores; never kill at the 15s default timeout.
+            let res = runner.run(binPath, arguments: args, environment: nil, timeoutSeconds: nil)
             let out = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = out.components(separatedBy: .newlines).suffix(2).joined(separator: " | ")
             tasks.append(GCTaskResult(
@@ -321,8 +339,6 @@ public enum StorageGCManager {
         // Strictly disposable cache pruners (safe for unattended/default GC)
         handle(name: "uv Python cache", binary: "uv", args: ["cache", "prune"])
         handle(name: "pnpm store unreferenced packages", binary: "pnpm", args: ["store", "prune"])
-        let devBuild = fs.expandTilde("~/DevBuild.noindex")
-        handle(name: "Rust stale artifacts (>14d)", binary: "cargo-sweep", args: ["--time", "14", devBuild], extraCheck: fs.isDirectory(atPath: devBuild))
 
         // Extended operations (removes outdated Homebrew formula versions / unavailable simulator device state) — explicit opt-in only!
         if includeExtended {

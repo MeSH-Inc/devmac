@@ -132,9 +132,13 @@ enum TerminalUI {
 
         print("")
         print(bold("== Boot APFS Headroom & Receipts =="))
-        let pctStr = String(format: "%.1f%%", snap.bootVolumeFreePercent)
-        let headroomBadge = snap.lowHeadroomWarning ? red("LOW HEADROOM (<15%)") : green("HEALTHY")
-        print("  Boot APFS:  \(snap.bootVolumeFreeGiB) GiB free / \(snap.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(headroomBadge)]")
+        if snap.bootVolumeTotalGiB == 0 {
+            print("  Boot APFS:  \(yellow("UNKNOWN")) (could not read boot volume stats from diskutil)")
+        } else {
+            let pctStr = String(format: "%.1f%%", snap.bootVolumeFreePercent)
+            let headroomBadge = snap.lowHeadroomWarning ? red("LOW HEADROOM (<15%)") : green("HEALTHY")
+            print("  Boot APFS:  \(snap.bootVolumeFreeGiB) GiB free / \(snap.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(headroomBadge)]")
+        }
         print("  Snapshots:  \(snap.localSnapshotCount) local Time Machine APFS snapshot(s) on /")
         if let latest = snap.latestReceiptID {
             print("  Receipts:   \(snap.activeReceiptCount) active (latest: \(bold(latest)))")
@@ -288,9 +292,13 @@ enum TerminalUI {
     static func printDiskAudit(_ report: DiskAuditReport) {
         print(bold("devmac Disk & APFS Snapshot Audit (Read-Only)"))
         print("")
-        let pctStr = String(format: "%.1f%%", report.bootVolumeFreePercent)
-        let statusStr = report.lowHeadroomWarning ? red("LOW HEADROOM (<15% free)") : green("OK")
-        print("  Boot APFS (/):     \(bold("\(report.bootVolumeFreeGiB) GiB free")) / \(report.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(statusStr)]")
+        if report.bootVolumeTotalGiB == 0 {
+            print("  Boot APFS (/):     \(yellow("UNKNOWN")) (could not read boot volume stats from diskutil)")
+        } else {
+            let pctStr = String(format: "%.1f%%", report.bootVolumeFreePercent)
+            let statusStr = report.lowHeadroomWarning ? red("LOW HEADROOM (<15% free)") : green("OK")
+            print("  Boot APFS (/):     \(bold("\(report.bootVolumeFreeGiB) GiB free")) / \(report.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(statusStr)]")
+        }
         print("  Local snapshots:   \(report.localSnapshotCount) Time Machine APFS snapshot(s) on /")
         if report.localSnapshotCount > 0 {
             for snap in report.localSnapshots.prefix(5) {
@@ -321,7 +329,7 @@ enum TerminalUI {
         print(bold("devmac gc") + "  " + mode)
         print("")
         if summary.tasks.isEmpty {
-            print("  No supported cache-pruning tools (brew, uv, pnpm, cargo-sweep, Xcode simctl) detected on PATH.")
+            print("  No supported cache-pruning tools (uv, pnpm, or extended brew / Xcode simctl) detected on PATH.")
             return
         }
         for task in summary.tasks {
@@ -338,7 +346,7 @@ enum TerminalUI {
         }
         if !summary.includeExtended {
             print("")
-            print(dim("Only disposable caches (uv, pnpm store, cargo-sweep) are included by default. Add `--include-extended` to also run `brew cleanup --prune=14` and `xcrun simctl delete unavailable`."))
+            print(dim("Only strictly disposable caches (uv, pnpm store) are included by default. Add `--include-extended` to also run `brew cleanup --prune=14` and `xcrun simctl delete unavailable`."))
         }
         if !summary.dryRun {
             print("")
@@ -393,7 +401,18 @@ enum TerminalUI {
     }
 
     static func printRevert(_ summary: RevertSummary) {
-        let mode = summary.dryRun ? yellow("DRY-RUN REVERT PREVIEW") : green("REVERT COMPLETE")
+        let mode: String
+        if summary.dryRun {
+            mode = yellow("DRY-RUN REVERT PREVIEW")
+        } else if summary.outcomes.contains(where: { $0.status == .failed }) {
+            mode = red("REVERT FAILED")
+        } else if summary.outcomes.contains(where: { $0.status == .warning }) {
+            mode = magenta("REVERT INCOMPLETE (manual edit conflict)")
+        } else if summary.outcomes.contains(where: { $0.status == .skipped }) {
+            mode = yellow("REVERT PARTIAL (sudo steps skipped)")
+        } else {
+            mode = green("REVERT COMPLETE")
+        }
         print(bold("devmac revert") + "  " + mode + dim(" (receipt: \(summary.receiptID))"))
         print("")
         for outcome in summary.outcomes {

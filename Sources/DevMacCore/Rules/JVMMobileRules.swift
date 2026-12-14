@@ -22,19 +22,34 @@ public struct JVMCacheOffloadRule: SettingRule {
     ]
 
     private func existingMobileTMCaches(fs: FileSystemProviding) -> [String] {
+        // Exclude disposable Gradle cache/wrapper subdirectories rather than all of ~/.gradle
+        // so user gradle.properties and init scripts remain backed up by Time Machine.
         [
             "~/.android/avd",
-            "~/.gradle",
+            "~/.gradle/caches",
+            "~/.gradle/wrapper",
             "~/.pub-cache",
             "~/.cocoapods",
         ].map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
     }
 
+    private func renderBody(context: SettingContext) -> (body: String, activeRoot: String) {
+        let extCache = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" }
+        let localCache = "\(context.localBuildRoot)/cache"
+        let activeRoot = extCache ?? localCache
+        let body = RuleHelpers.renderMountAwareEnv(
+            rootVarName: "_DEVMAC_JVM_CACHE",
+            externalRoot: extCache,
+            localFallbackRoot: localCache,
+            exports: Self.exports,
+            for: context.detectedShell
+        )
+        return (body, activeRoot)
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
-        let targetRoot = context.preferredCacheRoot
-        let envOK = RuleHelpers.shellEnvContains(section: "jvm-mobile", expectedSubstring: targetRoot, context: context)
-            && RuleHelpers.shellEnvContains(section: "jvm-mobile", expectedSubstring: "PUB_CACHE", context: context)
-            && RuleHelpers.shellEnvContains(section: "jvm-mobile", expectedSubstring: "ANDROID_AVD_HOME", context: context)
+        let (expectedBody, activeRoot) = renderBody(context: context)
+        let envOK = RuleHelpers.shellEnvSectionMatches(section: "jvm-mobile", expectedBody: expectedBody, preFormatted: true, context: context)
         let missingTM = existingMobileTMCaches(fs: context.fs).filter {
             !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]")
         }
@@ -42,13 +57,13 @@ public struct JVMCacheOffloadRule: SettingRule {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
-                detail: "Mount-aware Flutter/CocoaPods/AVD caches configured at \(targetRoot) (Gradle home kept coherent at ~/.gradle) and local AVD/Gradle dirs excluded from Time Machine."
+                detail: "Mount-aware Flutter/CocoaPods/AVD caches configured at \(activeRoot) (Gradle home kept coherent at ~/.gradle) and local AVD/Gradle cache dirs excluded from Time Machine."
             )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "JVM/mobile cache offload pending (env=\(envOK ? "ok" : "missing"), unexcluded TM dirs=\(missingTM.count)).",
+            detail: "JVM/mobile cache offload pending (env=\(envOK ? "ok" : "needs-update"), unexcluded TM dirs=\(missingTM.count)).",
             remediation: "Run `devmac apply --jvm-mobile`.",
             suggestedItems: missingTM
         )
@@ -63,16 +78,7 @@ public struct JVMCacheOffloadRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
             }
         }
-        let extCache = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" }
-        let localCache = "\(context.localBuildRoot)/cache"
-        let activeRoot = extCache ?? localCache
-        let body = RuleHelpers.renderMountAwareEnv(
-            rootVarName: "_DEVMAC_JVM_CACHE",
-            externalRoot: extCache,
-            localFallbackRoot: localCache,
-            exports: Self.exports,
-            for: context.detectedShell
-        )
+        let (body, activeRoot) = renderBody(context: context)
         let missingTM = existingMobileTMCaches(fs: context.fs).filter {
             !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]")
         }
@@ -84,7 +90,7 @@ public struct JVMCacheOffloadRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would offload Flutter pub, CocoaPods & Android AVD caches to \(activeRoot) and exclude \(missingTM.count) local dir(s) from Time Machine.",
+                detail: "Would offload Flutter pub, CocoaPods & Android AVD caches to \(activeRoot) and exclude \(missingTM.count) local cache dir(s) from Time Machine.",
                 commands: cmds
             )
         }
@@ -94,19 +100,25 @@ public struct JVMCacheOffloadRule: SettingRule {
                     try context.fs.createDirectory(atPath: "\(activeRoot)/\(sub)")
                 }
             }
-            _ = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "jvm-mobile",
-                body: body,
-                preFormatted: true,
-                context: context,
-                dryRun: false,
-                records: &records
-            )
+            if !RuleHelpers.shellEnvSectionMatches(section: "jvm-mobile", expectedBody: body, preFormatted: true, context: context) {
+                _ = try RuleHelpers.upsertShellEnvSection(
+                    ruleID: metadata.id,
+                    section: "jvm-mobile",
+                    body: body,
+                    preFormatted: true,
+                    context: context,
+                    dryRun: false,
+                    records: &records
+                )
+            }
             var excluded: [String] = []
+            var tmFailures: [String] = []
             for p in missingTM {
-                if context.runner.run("/usr/bin/tmutil", ["addexclusion", p]).succeeded {
+                let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", p])
+                if res.succeeded {
                     excluded.append(p)
+                } else {
+                    tmFailures.append("\(p): \(res.stderr.isEmpty ? res.stdout : res.stderr)")
                 }
             }
             if !excluded.isEmpty {
@@ -116,6 +128,15 @@ public struct JVMCacheOffloadRule: SettingRule {
                     summary: "Remove Time Machine exclusions from JVM/mobile caches",
                     payload: ["paths": excluded.joined(separator: "\n")]
                 ))
+            }
+            if !tmFailures.isEmpty {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Failed excluding \(tmFailures.count) JVM/mobile cache dir(s) from Time Machine: \(tmFailures.joined(separator: "; "))",
+                    commands: cmds
+                )
             }
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -150,15 +171,63 @@ public struct JVMGradleTuningRule: SettingRule {
         return context.fs.expandTilde("~/.gradle/gradle.properties")
     }
 
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let path = gradlePropertiesPath(context: context)
-        if let existing = try? context.fs.readString(atPath: path),
-           ManagedBlock.contains(section: "gradle", in: existing) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed devmac Gradle tuning block active in \(path).")
+    private static let managedGradleKeys: Set<String> = [
+        "org.gradle.jvmargs",
+        "org.gradle.workers.max",
+        "org.gradle.parallel",
+        "org.gradle.caching",
+    ]
+
+    public static func externalConflictingGradleKeys(in content: String) -> [String] {
+        let stripped = ManagedBlock.remove(section: "gradle", from: content)
+        var conflicts = Set<String>()
+        for rawLine in stripped.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("!") { continue }
+            let key = trimmed.prefix { $0 != "=" && $0 != ":" && !$0.isWhitespace }
+            let keyStr = String(key)
+            if managedGradleKeys.contains(keyStr) {
+                conflicts.insert(keyStr)
+            }
         }
+        return conflicts.sorted()
+    }
+
+    private func renderBlockBody(context: SettingContext) -> (body: String, heap: Int, workers: Int) {
         let agentic = context.profile.includes(.agentic)
         let heap = context.hardware.gradleHeapMiB(agentic: agentic)
         let workers = context.hardware.gradleWorkers(agentic: agentic)
+        let body = """
+        org.gradle.jvmargs=-Xmx\(heap)m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8
+        org.gradle.workers.max=\(workers)
+        org.gradle.parallel=true
+        org.gradle.caching=true
+        """
+        return (body, heap, workers)
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let path = gradlePropertiesPath(context: context)
+        let existing: String
+        switch RuleHelpers.inspectExistingUTF8(atPath: path, fs: context.fs) {
+        case .absent: existing = ""
+        case .content(let text): existing = text
+        case .unreadable(let err):
+            return AuditReportItem(metadata: metadata, status: .error, detail: err)
+        }
+        let (expectedBody, heap, workers) = renderBlockBody(context: context)
+        let conflicts = Self.externalConflictingGradleKeys(in: existing)
+        if !conflicts.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Existing \(path) already defines custom Gradle keys (\(conflicts.joined(separator: ", "))); devmac will preserve your file and write a recommended snippet to ~/.config/devmac/gradle-recommended.properties.",
+                remediation: "Review and merge ~/.config/devmac/gradle-recommended.properties manually into \(path)."
+            )
+        }
+        if ManagedBlock.extract(section: "gradle", from: existing) == expectedBody {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed devmac Gradle tuning block active and up to date in \(path).")
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -168,34 +237,75 @@ public struct JVMGradleTuningRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .error {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: auditItem.detail)
+        }
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
         let path = gradlePropertiesPath(context: context)
-        let agentic = context.profile.includes(.agentic)
-        let heap = context.hardware.gradleHeapMiB(agentic: agentic)
-        let workers = context.hardware.gradleWorkers(agentic: agentic)
-        let blockBody = """
-        org.gradle.jvmargs=-Xmx\(heap)m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8
-        org.gradle.workers.max=\(workers)
-        org.gradle.parallel=true
-        org.gradle.caching=true
-        """
+        let existing: String
+        switch RuleHelpers.inspectExistingUTF8(atPath: path, fs: context.fs) {
+        case .absent: existing = ""
+        case .content(let text): existing = text
+        case .unreadable(let err):
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: err)
+        }
+
+        let (blockBody, heap, workers) = renderBlockBody(context: context)
+        let conflicts = Self.externalConflictingGradleKeys(in: existing)
+        if !conflicts.isEmpty {
+            let recommendedPath = "\(context.devmacConfigDir)/gradle-recommended.properties"
+            let snippet = ManagedBlock.upsert(section: "gradle", body: blockBody, in: "")
+            let cmd = "Write recommended Gradle snippet to \(recommendedPath)"
+            if dryRun {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .warning,
+                    detail: "Existing \(path) already defines custom Gradle keys (\(conflicts.joined(separator: ", "))). Would write non-destructive snippet to \(recommendedPath) instead of overriding your settings.",
+                    commands: [cmd]
+                )
+            }
+            do {
+                if (try? context.fs.readString(atPath: recommendedPath)) != snippet {
+                    try RuleHelpers.writeManagedFile(
+                        ruleID: metadata.id,
+                        path: recommendedPath,
+                        content: snippet,
+                        summary: "Restore or remove recommended Gradle snippet",
+                        context: context,
+                        records: &records
+                    )
+                }
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .warning,
+                    detail: "Preserved your existing \(path) (conflicting keys: \(conflicts.joined(separator: ", "))). Wrote ready-to-merge config to \(recommendedPath).",
+                    commands: [cmd]
+                )
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+            }
+        }
+
         let cmd = "Update managed block in \(path) (-Xmx\(heap)m, workers=\(workers))"
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would write hardware-sized Gradle properties to \(path).", commands: [cmd])
         }
         do {
-            let existing = (try? context.fs.readString(atPath: path)) ?? ""
             let updated = ManagedBlock.upsert(section: "gradle", body: blockBody, in: existing)
-            try RuleHelpers.snapshotFileForRevert(
+            try RuleHelpers.writeManagedFile(
                 ruleID: metadata.id,
                 path: path,
+                content: updated,
+                managedSection: "gradle",
+                summary: "Restore \(path)",
                 context: context,
-                records: &records,
-                summary: "Restore \(path)"
+                records: &records
             )
-            try context.fs.writeString(updated, toPath: path)
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,

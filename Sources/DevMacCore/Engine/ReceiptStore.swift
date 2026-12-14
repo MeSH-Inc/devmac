@@ -5,6 +5,7 @@ public enum ReceiptStoreError: Error, LocalizedError {
     case allReceiptsReverted
     case alreadyReverted(String)
     case corruptReceipt(String)
+    case blockedByUnreadableReceipt(String)
 
     public var errorDescription: String? {
         switch self {
@@ -16,6 +17,8 @@ public enum ReceiptStoreError: Error, LocalizedError {
             return "Receipt '\(id)' was already reverted. Run `devmac receipts` to see remaining active receipts."
         case .corruptReceipt(let msg):
             return "Could not decode devmac state receipt: \(msg)"
+        case .blockedByUnreadableReceipt(let detail):
+            return "Refusing automatic rollback past unreadable receipt history: \(detail). Inspect via `devmac receipts` or pass `--receipt <path>` explicitly."
         }
     }
 }
@@ -49,31 +52,55 @@ public struct ReceiptStore: Sendable {
         fs.expandTilde("~/.config/devmac/backups/\(id)")
     }
 
+    public func receiptPath(forID id: String) -> String {
+        "\(receiptsDirectory)/\(id).json"
+    }
+
     public func save(_ receipt: StateReceipt) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(receipt)
 
         try fs.createDirectory(atPath: receiptsDirectory)
-        let datedPath = "\(receiptsDirectory)/\(receipt.id).json"
+        let datedPath = receiptPath(forID: receipt.id)
         try fs.writeData(data, toPath: datedPath)
         try fs.writeData(data, toPath: latestReceiptPath)
         return datedPath
+    }
+
+    public func saveCheckpoint(_ receipt: StateReceipt, toPath path: String) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(receipt)
+        try fs.writeData(data, toPath: path)
     }
 
     public func loadLatest() throws -> StateReceipt {
         try loadLatestUnreverted().receipt
     }
 
+    /// Loads the newest unreverted receipt, refusing to skip past any newer unreadable/corrupt receipt!
     public func loadLatestUnreverted() throws -> StoredReceipt {
-        let all = listReceipts()
-        if let active = all.first(where: { !$0.receipt.isReverted }) {
-            return active
+        let paths = listReceiptPaths()
+        if !paths.isEmpty {
+            var sawAnyValid = false
+            for path in paths {
+                let receipt: StateReceipt
+                do {
+                    receipt = try load(fromPath: path)
+                } catch {
+                    throw ReceiptStoreError.blockedByUnreadableReceipt("\(path): \(error.localizedDescription)")
+                }
+                sawAnyValid = true
+                if !receipt.isReverted {
+                    return StoredReceipt(path: path, receipt: receipt)
+                }
+            }
+            if sawAnyValid {
+                throw ReceiptStoreError.allReceiptsReverted
+            }
         }
-        if !all.isEmpty {
-            throw ReceiptStoreError.allReceiptsReverted
-        }
-        // Backwards compatibility if only latest-receipt.json exists
+        // Fallback if only latest-receipt.json exists
         if fs.fileExists(atPath: latestReceiptPath) {
             let receipt = try load(fromPath: latestReceiptPath)
             if receipt.isReverted {
@@ -96,8 +123,11 @@ public struct ReceiptStore: Sendable {
         }
     }
 
-    public func markReverted(receiptPath: String, atISO8601 iso: String = ISO8601DateFormatter().string(from: Date())) throws {
+    public func markReverted(receiptPath: String, completedIndices: [Int]? = nil, atISO8601 iso: String = ISO8601DateFormatter().string(from: Date())) throws {
         var receipt = try load(fromPath: receiptPath)
+        if let completedIndices {
+            receipt.completedRecordIndices = Array(Set(completedIndices)).sorted()
+        }
         receipt.revertedAtISO8601 = iso
 
         let encoder = JSONEncoder()

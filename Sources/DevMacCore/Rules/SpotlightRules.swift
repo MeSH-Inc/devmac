@@ -97,7 +97,7 @@ public struct SpotlightPrivacyGuideRule: SettingRule {
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
-            status: .guided,
+            status: dryRun ? .wouldApply : .guided,
             detail: "Add these \(detected.count) detected dev/cache directories under System Settings > Spotlight > Search Privacy (tip: press Cmd+Shift+. or Cmd+Shift+G in the file dialog for hidden paths like ~/.cargo; or run `devmac open-panes spotlight --copy`).",
             commands: ["open \"\(Self.settingsURL)\""],
             guidedURLs: [Self.settingsURL],
@@ -142,8 +142,20 @@ public struct SpotlightGlobalDisableRule: SettingRule {
             )
         }
         let status = context.runner.run("/usr/bin/mdutil", ["-s", "/"])
-        if status.stdout.lowercased().contains("indexing disabled") {
+        let statusOut = (status.stdout + "\n" + status.stderr).lowercased()
+        if status.succeeded && statusOut.contains("indexing disabled") {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Boot volume Spotlight indexing already disabled.")
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        guard status.succeeded && statusOut.contains("indexing enabled") else {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not verify prior Spotlight state on / via `mdutil -s /`; refusing to disable without exact rollback state."
+            )
         }
         if dryRun {
             return ActionOutcome(
@@ -153,9 +165,6 @@ public struct SpotlightGlobalDisableRule: SettingRule {
                 detail: "Would disable Spotlight indexing on / via sudo mdutil -i off /",
                 commands: ["sudo mdutil -i off /"]
             )
-        }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         let res = context.runner.runSudo("/usr/bin/mdutil", ["-i", "off", "/"])
         guard res.succeeded else {

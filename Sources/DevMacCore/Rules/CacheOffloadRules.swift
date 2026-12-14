@@ -24,39 +24,10 @@ public struct MultiStackCacheOffloadRule: SettingRule {
         ("HOMEBREW_CACHE", "homebrew"),
     ]
 
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let targetRoot = context.preferredCacheRoot
-        let configured = RuleHelpers.shellEnvContains(section: "caches", expectedSubstring: targetRoot, context: context)
-            && RuleHelpers.shellEnvContains(section: "caches", expectedSubstring: "UV_LINK_MODE", context: context)
-        if configured {
-            return AuditReportItem(
-                metadata: metadata,
-                status: .configured,
-                detail: "Mount-aware multi-stack caches configured at \(targetRoot) (with UV_LINK_MODE=clone; pnpm store kept on workspace volume)."
-            )
-        }
-        return AuditReportItem(
-            metadata: metadata,
-            status: .needsAction,
-            detail: "Multi-stack cache offload env not yet configured (target: \(targetRoot)).",
-            remediation: "Run `devmac apply --caches` (add `--ext-volume /Volumes/<APFS>` to offload off internal SSD)."
-        )
-    }
-
-    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Multi-stack cache offload already configured.")
-        }
-        if let ext = context.externalVolumePath {
-            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
-            }
-        }
-
+    private func renderBody(context: SettingContext) -> (body: String, activeRoot: String) {
         let extCacheRoot = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" }
         let localCacheRoot = "\(context.localBuildRoot)/cache"
         let activeRoot = extCacheRoot ?? localCacheRoot
-
         let body = RuleHelpers.renderMountAwareEnv(
             rootVarName: "_DEVMAC_CACHE_ROOT",
             externalRoot: extCacheRoot,
@@ -65,7 +36,59 @@ public struct MultiStackCacheOffloadRule: SettingRule {
             extraStaticExports: [("UV_LINK_MODE", "clone")],
             for: context.detectedShell
         )
+        return (body, activeRoot)
+    }
 
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let (expectedBody, activeRoot) = renderBody(context: context)
+        let shellMatches = RuleHelpers.shellEnvSectionMatches(section: "caches", expectedBody: expectedBody, preFormatted: true, context: context)
+        var goNeedsUpdate = false
+        var goNote = ""
+        if let goBin = context.runner.which("go") {
+            switch RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: context.runner, fs: context.fs) {
+            case .values(_, let map):
+                if map["GOCACHE"] != "\(activeRoot)/go/build" || map["GOMODCACHE"] != "\(activeRoot)/go/mod" {
+                    goNeedsUpdate = true
+                    goNote = " (persisted Go GOENV needs update)"
+                }
+            case .disabled:
+                goNote = " (GOENV=off: shell exports only)"
+            case .unreadable(let err):
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "Cannot inspect persisted Go GOENV: \(err)",
+                    remediation: "Check `go env GOENV` permissions and syntax."
+                )
+            }
+        }
+        if shellMatches && !goNeedsUpdate {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Mount-aware multi-stack caches configured at \(activeRoot) (with UV_LINK_MODE=clone; pnpm store kept on workspace volume)\(goNote)."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Multi-stack cache offload needs update (target: \(activeRoot))\(goNote).",
+            remediation: "Run `devmac apply --caches` (add `--ext-volume /Volumes/<APFS>` to offload off internal SSD)."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Multi-stack cache offload already configured.")
+        }
+        if let ext = context.externalVolumePath {
+            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
+            }
+        }
+
+        let (body, activeRoot) = renderBody(context: context)
         let goBin = context.runner.which("go")
         var cmds = ["Write mount-aware cache env block to \(context.shellEnvFile) (root: \(activeRoot))"]
         if goBin != nil {
@@ -88,31 +111,41 @@ public struct MultiStackCacheOffloadRule: SettingRule {
                     try context.fs.createDirectory(atPath: "\(activeRoot)/\(sub)")
                 }
             }
-            _ = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "caches",
-                body: body,
-                preFormatted: true,
-                context: context,
-                dryRun: false,
-                records: &records
-            )
+            if !RuleHelpers.shellEnvSectionMatches(section: "caches", expectedBody: body, preFormatted: true, context: context) {
+                _ = try RuleHelpers.upsertShellEnvSection(
+                    ruleID: metadata.id,
+                    section: "caches",
+                    body: body,
+                    preFormatted: true,
+                    context: context,
+                    dryRun: false,
+                    records: &records
+                )
+            }
 
+            var goDisabledNote = ""
             if let goBin {
-                for (key, sub) in [("GOCACHE", "go/build"), ("GOMODCACHE", "go/mod")] {
-                    let prior = RuleHelpers.readPersistedGoEnv(key: key, goBin: goBin, runner: context.runner, fs: context.fs)
-                    let target = "\(activeRoot)/\(sub)"
-                    if prior != target {
-                        let res = context.runner.run(goBin, ["env", "-w", "\(key)=\(target)"])
-                        if res.succeeded {
-                            records.append(RevertRecord(
-                                ruleID: metadata.id,
-                                kind: .goEnvRestore,
-                                summary: "Restore go env \(key)",
-                                payload: ["key": key, "prior": prior ?? "__ABSENT__"]
-                            ))
-                        } else {
-                            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "go env -w \(key) failed: \(res.stderr)")
+                switch RuleHelpers.inspectPersistedGoEnv(goBin: goBin, runner: context.runner, fs: context.fs) {
+                case .unreadable(let err):
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Refusing to mutate Go env: \(err)")
+                case .disabled:
+                    goDisabledNote = " (GOENV=off: skipped `go env -w`)"
+                case .values(let goEnvPath, let map):
+                    for (key, sub) in [("GOCACHE", "go/build"), ("GOMODCACHE", "go/mod")] {
+                        let prior = map[key]
+                        let target = "\(activeRoot)/\(sub)"
+                        if prior != target {
+                            let res = context.runner.run(goBin, ["env", "-w", "\(key)=\(target)"])
+                            if res.succeeded {
+                                records.append(RevertRecord(
+                                    ruleID: metadata.id,
+                                    kind: .goEnvRestore,
+                                    summary: "Restore go env \(key)",
+                                    payload: ["key": key, "prior": prior ?? "__ABSENT__", "goEnvPath": goEnvPath]
+                                ))
+                            } else {
+                                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "go env -w \(key) failed: \(res.stderr)")
+                            }
                         }
                     }
                 }
@@ -122,7 +155,7 @@ public struct MultiStackCacheOffloadRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Configured mount-aware multi-stack caches at \(activeRoot) (pnpm store left on workspace volume for hardlinks).",
+                detail: "Configured mount-aware multi-stack caches at \(activeRoot) (pnpm store left on workspace volume for hardlinks)\(goDisabledNote).",
                 commands: cmds
             )
         } catch {
@@ -150,6 +183,23 @@ public struct CMakeCompilerLauncherRule: SettingRule {
         return nil
     }
 
+    private func renderBody(launcher: (name: String, path: String), context: SettingContext) -> String {
+        let extCacheRoot = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" }
+        let localCacheRoot = "\(context.localBuildRoot)/cache"
+        let exports: [(key: String, subpath: String?)] = launcher.name == "ccache" ? [("CCACHE_DIR", "ccache")] : []
+        return RuleHelpers.renderMountAwareEnv(
+            rootVarName: "_DEVMAC_CCACHE_ROOT",
+            externalRoot: extCacheRoot,
+            localFallbackRoot: localCacheRoot,
+            exports: exports,
+            extraStaticExports: [
+                ("CMAKE_C_COMPILER_LAUNCHER", launcher.path),
+                ("CMAKE_CXX_COMPILER_LAUNCHER", launcher.path),
+            ],
+            for: context.detectedShell
+        )
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         guard let launcher = detectLauncher(runner: context.runner) else {
             return AuditReportItem(
@@ -159,7 +209,8 @@ public struct CMakeCompilerLauncherRule: SettingRule {
                 remediation: "Install via `brew install sccache` or `brew install ccache`, then re-run `devmac apply --caches`."
             )
         }
-        if RuleHelpers.shellEnvContains(section: "cmake-cache", expectedSubstring: launcher.path, context: context) {
+        let body = renderBody(launcher: launcher, context: context)
+        if RuleHelpers.shellEnvSectionMatches(section: "cmake-cache", expectedBody: body, preFormatted: true, context: context) {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
@@ -169,7 +220,7 @@ public struct CMakeCompilerLauncherRule: SettingRule {
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Detected \(launcher.name) at \(launcher.path), but CMAKE_*_COMPILER_LAUNCHER is not configured.",
+            detail: "Detected \(launcher.name) at \(launcher.path), but CMAKE_*_COMPILER_LAUNCHER env needs configuration.",
             remediation: "Run `devmac apply --caches`."
         )
     }
@@ -189,18 +240,7 @@ public struct CMakeCompilerLauncherRule: SettingRule {
 
         let extCacheRoot = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" }
         let localCacheRoot = "\(context.localBuildRoot)/cache"
-        let exports: [(key: String, subpath: String?)] = launcher.name == "ccache" ? [("CCACHE_DIR", "ccache")] : []
-        let body = RuleHelpers.renderMountAwareEnv(
-            rootVarName: "_DEVMAC_CCACHE_ROOT",
-            externalRoot: extCacheRoot,
-            localFallbackRoot: localCacheRoot,
-            exports: exports,
-            extraStaticExports: [
-                ("CMAKE_C_COMPILER_LAUNCHER", launcher.path),
-                ("CMAKE_CXX_COMPILER_LAUNCHER", launcher.path),
-            ],
-            for: context.detectedShell
-        )
+        let body = renderBody(launcher: launcher, context: context)
         let cmd = "Export CMAKE_C/CXX_COMPILER_LAUNCHER=\(launcher.path) in \(context.shellEnvFile)"
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would configure CMake C/C++ compiler caching via \(launcher.name).", commands: [cmd])

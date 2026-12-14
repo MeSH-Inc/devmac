@@ -110,5 +110,24 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(laptopOverride.exitCode, 0)
         XCTAssertFalse(laptopOverride.stdout.contains("headless.ssh-hardening"))
         XCTAssertFalse(laptopOverride.stdout.contains("power.ac-awake"))
+
+        // P0: value-taking flags must NEVER swallow a following flag token like `--dry-run`!
+        let swallowedDryRun = try runCLI(["apply", "--yes", "--ext-volume", "--dry-run"])
+        XCTAssertEqual(swallowedDryRun.exitCode, 2)
+        XCTAssertTrue(swallowedDryRun.stderr.contains("requires a value"))
+
+        let swallowedConfig = try runCLI(["audit", "--config", "--help"])
+        XCTAssertEqual(swallowedConfig.exitCode, 2)
+        XCTAssertTrue(swallowedConfig.stderr.contains("requires a value"))
+
+        let swallowedReceipt = try runCLI(["revert", "--receipt", "--yes"])
+        XCTAssertEqual(swallowedReceipt.exitCode, 2)
+        XCTAssertTrue(swallowedReceipt.stderr.contains("requires a value"))
+
+        // Repeated --preset must replace prior preset modules cleanly
+        let presetFlip = try runCLI(["list", "--preset", "ci-mini", "--preset", "laptop", "--json"])
+        XCTAssertEqual(presetFlip.exitCode, 0)
+        XCTAssertFalse(presetFlip.stdout.contains("headless.ssh-hardening"))
+        XCTAssertFalse(presetFlip.stdout.contains("power.ac-awake"))
     }
 }

@@ -90,6 +90,10 @@ public struct GitMaintenanceRule: SettingRule {
 
     public init() {}
 
+    private static func canonicalRepoPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     public static func discoverWorkspaceGitRepos(fs: FileSystemProviding, maxRepos: Int = 60) -> [String] {
         let roots = AppDetector.detectWorkspaceRoots(fs: fs)
         var repos: [String] = []
@@ -99,14 +103,18 @@ public struct GitMaintenanceRule: SettingRule {
                 let candidate = "\(root)/\(child)"
                 guard fs.isDirectory(atPath: candidate) else { continue }
                 if fs.fileExists(atPath: "\(candidate)/.git") {
-                    if seen.insert(candidate).inserted {
-                        repos.append(candidate)
+                    let canonical = canonicalRepoPath(candidate)
+                    if seen.insert(canonical).inserted {
+                        repos.append(canonical)
                     }
                 } else {
                     for grand in fs.listDirectory(atPath: candidate).sorted() where !grand.hasPrefix(".") {
                         let nested = "\(candidate)/\(grand)"
-                        if fs.isDirectory(atPath: nested), fs.fileExists(atPath: "\(nested)/.git"), seen.insert(nested).inserted {
-                            repos.append(nested)
+                        if fs.isDirectory(atPath: nested), fs.fileExists(atPath: "\(nested)/.git") {
+                            let canonical = canonicalRepoPath(nested)
+                            if seen.insert(canonical).inserted {
+                                repos.append(canonical)
+                            }
                         }
                         if repos.count >= maxRepos { return repos }
                     }
@@ -120,7 +128,10 @@ public struct GitMaintenanceRule: SettingRule {
     private func registeredRepos(gitBin: String, runner: CommandRunner) -> Set<String> {
         let res = runner.run(gitBin, ["config", "--global", "--get-all", "maintenance.repo"])
         guard res.succeeded else { return [] }
-        return Set(res.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        return Set(res.stdout.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { Self.canonicalRepoPath($0) })
     }
 
     private func hasExistingMaintenanceSchedule(fs: FileSystemProviding) -> Bool {
@@ -178,15 +189,19 @@ public struct GitMaintenanceRule: SettingRule {
 
         var added: [String] = []
         var priorAutos: [String] = []
+        var priorStrategies: [String] = []
         var failures: [String] = []
         var startedNewSchedule = false
+        var scheduleReady = hadSchedule
 
-        for (idx, repo) in pending.enumerated() {
-            // Snapshot repo-local `maintenance.auto` before `maintenance register` sets it to `false`.
-            let priorRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
-            let priorAuto = priorRes.succeeded ? priorRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "__ABSENT__"
+        for repo in pending {
+            // Snapshot repo-local `maintenance.auto` AND `maintenance.strategy` before `maintenance start|register` mutates them.
+            let priorAutoRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
+            let priorAuto = priorAutoRes.succeeded ? priorAutoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "__ABSENT__"
+            let priorStratRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
+            let priorStrat = priorStratRes.succeeded ? priorStratRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "__ABSENT__"
 
-            let useStart = (idx == 0 && !hadSchedule)
+            let useStart = !scheduleReady
             let args = useStart
                 ? ["-C", repo, "maintenance", "start"]
                 : ["-C", repo, "maintenance", "register"]
@@ -194,7 +209,11 @@ public struct GitMaintenanceRule: SettingRule {
             if res.succeeded {
                 added.append(repo)
                 priorAutos.append(priorAuto.isEmpty ? "__ABSENT__" : priorAuto)
-                if useStart { startedNewSchedule = true }
+                priorStrategies.append(priorStrat.isEmpty ? "__ABSENT__" : priorStrat)
+                if useStart {
+                    startedNewSchedule = true
+                    scheduleReady = true
+                }
             } else {
                 failures.append("\(repo): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
@@ -203,10 +222,11 @@ public struct GitMaintenanceRule: SettingRule {
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .gitMaintenanceUnregister,
-                summary: "Unregister \(added.count) repo(s) from git maintenance and restore maintenance.auto",
+                summary: "Unregister \(added.count) repo(s) from git maintenance and restore maintenance.auto/strategy",
                 payload: [
                     "repos": added.joined(separator: "\n"),
                     "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
+                    "priorMaintenanceStrategy": priorStrategies.joined(separator: "\n"),
                     "stopSchedule": startedNewSchedule ? "true" : "false",
                 ]
             ))

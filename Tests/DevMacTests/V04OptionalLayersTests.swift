@@ -115,7 +115,8 @@ final class V04OptionalLayersTests: XCTestCase {
                 let realPath = fs.rootDir + "/home/.ssh/authorized_keys"
                 return liveRunner.run("/usr/bin/ssh-keygen", ["-lf", realPath])
             }
-            if exe == "/usr/sbin/sshd", args == ["-T"] {
+            if (exe == "/usr/sbin/sshd" && args.first == "-T")
+                || (exe == "/usr/bin/sudo" && args.contains("/usr/sbin/sshd") && args.contains("-T")) {
                 return CommandResult(exitCode: 0, stdout: sshdEffectiveOutput, stderr: "")
             }
             if exe == "/usr/bin/sudo", args.contains("/usr/bin/install"), args.count >= 9 {
@@ -384,16 +385,24 @@ final class V04OptionalLayersTests: XCTestCase {
             "GOMODCACHE": "/Volumes/DevSSD/devmac-cache.noindex/go/mod",
         ]
 
+        let goEnvFile = fs.expandTilde("~/Library/Application Support/go/env")
+        func syncGoEnvFile() {
+            let text = goEnvStore.keys.sorted().map { "\($0)=\(goEnvStore[$0]!)" }.joined(separator: "\n") + "\n"
+            try? fs.writeString(text, toPath: goEnvFile)
+        }
+        syncGoEnvFile()
+
         try fs.writeString("[build]\nbuild-dir=\"/Volumes/DevSSD/devmac-build.noindex/cargo/{workspace-path-hash}\"\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
 
         let runner = MockCommandRunner { exe, args in
             if exe == "/usr/sbin/diskutil", args == ["info", "-plist", "/Volumes/DevSSD"] { return CommandResult(exitCode: 0, stdout: apfsPlist, stderr: "") }
             if exe == "/usr/bin/which", args == ["go"] { return goAvailable ? CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/go\n", stderr: "") : CommandResult(exitCode: 1, stdout: "", stderr: "") }
             if exe == "/opt/homebrew/bin/go", args.first == "env" {
-                if args == ["env", "GOENV"] { return CommandResult(exitCode: 0, stdout: fs.expandTilde("~/Library/Application Support/go/env") + "\n", stderr: "") }
+                if args == ["env", "GOENV"] { return CommandResult(exitCode: 0, stdout: goEnvFile + "\n", stderr: "") }
                 if args.count == 2 { return CommandResult(exitCode: 0, stdout: (goEnvStore[args[1]] ?? "") + "\n", stderr: "") }
                 if args.count == 3, args[1] == "-w", let eq = args[2].firstIndex(of: "=") {
                     goEnvStore[String(args[2][..<eq])] = String(args[2][args[2].index(after: eq)...])
+                    syncGoEnvFile()
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
             }
@@ -462,9 +471,12 @@ final class V04OptionalLayersTests: XCTestCase {
         let updatedSSH = try fs.readString(atPath: fs.expandTilde("~/.ssh/config"))
         let hostProd = try XCTUnwrap(updatedSSH.range(of: "Host prod-box"))
         let hostStar = try XCTUnwrap(updatedSSH.range(of: "Host *"))
-        let includeRange = try XCTUnwrap(updatedSSH.range(of: "Include ~/.ssh/config.d/devmac.conf"))
+        let includeRange = try XCTUnwrap(updatedSSH.range(of: "Include ~/.config/devmac/ssh_mux.conf"))
         XCTAssertLessThan(hostProd.lowerBound, hostStar.lowerBound)
         XCTAssertLessThan(hostStar.lowerBound, includeRange.lowerBound)
+        let dropInText = try fs.readString(atPath: fs.expandTilde("~/.config/devmac/ssh_mux.conf"))
+        XCTAssertTrue(dropInText.contains("IgnoreUnknown UseKeychain"))
+        XCTAssertTrue(dropInText.contains("ControlPath ~/.ssh/cm-%C"))
 
         // Second run MUST be a clean no-op with zero new receipt records!
         let second = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["net.ssh-mux", "dev.quiet-cli-env"])
@@ -515,7 +527,7 @@ final class V04OptionalLayersTests: XCTestCase {
                 if args == ["config", "--global", "--get-all", "maintenance.repo"] {
                     return CommandResult(exitCode: 0, stdout: registered.joined(separator: "\n"), stderr: "")
                 }
-                if args.contains("maintenance.auto"), args.contains("--get") {
+                if (args.contains("maintenance.auto") || args.contains("maintenance.strategy")), args.contains("--get") {
                     return CommandResult(exitCode: 1, stdout: "", stderr: "") // absent prior
                 }
                 if args.contains("start") || args.contains("register") {
@@ -540,5 +552,6 @@ final class V04OptionalLayersTests: XCTestCase {
         XCTAssertFalse(rev.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertEqual(Set(unsetGoKeys), ["GOCACHE", "GOMODCACHE"])
         XCTAssertTrue(gitCalls.contains(where: { $0.contains("--unset") && $0.contains("maintenance.auto") }))
+        XCTAssertTrue(gitCalls.contains(where: { $0.contains("--unset") && $0.contains("maintenance.strategy") }))
     }
 }

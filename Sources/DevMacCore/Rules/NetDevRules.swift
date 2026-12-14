@@ -60,8 +60,20 @@ public struct NetSocketTuningRule: SettingRule {
         if audit(context: context).status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
-        let priorSomax = RuleHelpers.readSysctl("kern.ipc.somaxconn", runner: context.runner) ?? "128"
-        let priorPort = RuleHelpers.readSysctl("net.inet.ip.portrange.first", runner: context.runner) ?? "49152"
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        guard let priorSomax = RuleHelpers.readSysctl("kern.ipc.somaxconn", runner: context.runner),
+              Int(priorSomax) != nil,
+              let priorPort = RuleHelpers.readSysctl("net.inet.ip.portrange.first", runner: context.runner),
+              Int(priorPort) != nil else {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not read exact current values of kern.ipc.somaxconn and net.inet.ip.portrange.first via sysctl; refusing to mutate without exact rollback values."
+            )
+        }
         let cmds = [
             "sudo install -m 0644 \(Self.launchDaemonPath)",
             "sudo launchctl bootstrap system \(Self.launchDaemonPath)",
@@ -76,15 +88,14 @@ public struct NetSocketTuningRule: SettingRule {
                 commands: cmds
             )
         }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
-        }
         do {
             let existed = context.fs.fileExists(atPath: Self.launchDaemonPath)
+            let priorLoaded = context.runner.run("/bin/launchctl", ["print", "system/\(Self.launchDaemonLabel)"]).succeeded
             var revertPayload: [String: String] = [
                 "path": Self.launchDaemonPath,
                 "label": Self.launchDaemonLabel,
                 "existed": existed ? "true" : "false",
+                "priorLoaded": priorLoaded ? "true" : "false",
                 "restoreSysctl": "kern.ipc.somaxconn=\(priorSomax)\nnet.inet.ip.portrange.first=\(priorPort)",
             ]
             if existed {
@@ -137,11 +148,13 @@ public struct NetSocketTuningRule: SettingRule {
 }
 
 public struct NetSSHMuxRule: SettingRule {
+    public static let dropInRelPath = "~/.config/devmac/ssh_mux.conf"
+
     public let metadata = SettingMetadata(
         id: "net.ssh-mux",
         category: .netDev,
         title: "Configure SSH connection multiplexing & macOS Keychain defaults",
-        summary: "Writes ~/.ssh/config.d/devmac.conf (0600) with ControlMaster/ControlPersist/UseKeychain and appends a `Host *` + `Include` block at the bottom of ~/.ssh/config so per-host overrides above always win while unrelated hosts still match.",
+        summary: "Writes ~/.config/devmac/ssh_mux.conf (0600) with ControlMaster/ControlPersist/IgnoreUnknown UseKeychain and appends a `Host *` + `Include` block at the bottom of ~/.ssh/config so per-host overrides above always win (immune to early `Include config.d/*`).",
         module: .netDev,
         automation: .autoUser,
         reversible: true
@@ -155,11 +168,12 @@ public struct NetSSHMuxRule: SettingRule {
         # Included after a trailing `Host *` boundary in ~/.ssh/config so explicit per-Host blocks above always win.
         Host *
           ControlMaster auto
-          ControlPath ~/.ssh/cm-%r@%h:%p
+          ControlPath ~/.ssh/cm-%C
           ControlPersist 10m
           ServerAliveInterval 30
           ServerAliveCountMax 3
           AddKeysToAgent yes
+          IgnoreUnknown UseKeychain
           UseKeychain yes
         """
     }
@@ -167,15 +181,23 @@ public struct NetSSHMuxRule: SettingRule {
     /// Trailing `Host *` resets any preceding `Host`/`Match` scope in `~/.ssh/config` before `Include`!
     public static let includeBlockBody: String = """
     Host *
-      Include ~/.ssh/config.d/devmac.conf
+      Include ~/.config/devmac/ssh_mux.conf
     """
 
     public func audit(context: SettingContext) -> AuditReportItem {
-        let dropIn = context.fs.expandTilde("~/.ssh/config.d/devmac.conf")
+        let dropIn = context.fs.expandTilde(Self.dropInRelPath)
         let sshConfig = context.fs.expandTilde("~/.ssh/config")
-        let hasDropIn = (try? context.fs.readString(atPath: dropIn))?.contains("ControlMaster auto") == true
-        let sshSection = (try? context.fs.readString(atPath: sshConfig)).flatMap { ManagedBlock.extract(section: "ssh-mux", from: $0) }
-        let hasProperInclude = sshSection?.contains("Host *") == true && sshSection?.contains("Include ~/.ssh/config.d/devmac.conf") == true
+        let sshConfigContent: String
+        switch RuleHelpers.inspectExistingUTF8(atPath: sshConfig, fs: context.fs) {
+        case .absent: sshConfigContent = ""
+        case .content(let text): sshConfigContent = text
+        case .unreadable(let err):
+            return AuditReportItem(metadata: metadata, status: .error, detail: err)
+        }
+        let expectedDropIn = Self.dropInContent() + "\n"
+        let hasDropIn = (try? context.fs.readString(atPath: dropIn)) == expectedDropIn
+        let sshSection = ManagedBlock.extract(section: "ssh-mux", from: sshConfigContent)
+        let hasProperInclude = sshSection == Self.includeBlockBody
         if hasDropIn && hasProperInclude {
             return AuditReportItem(
                 metadata: metadata,
@@ -186,22 +208,25 @@ public struct NetSSHMuxRule: SettingRule {
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "SSH multiplexing drop-in not configured (drop-in=\(hasDropIn ? "yes" : "no"), bottom Host * + Include=\(hasProperInclude ? "yes" : "no")).",
+            detail: "SSH multiplexing drop-in not configured or out of date (drop-in=\(hasDropIn ? "ok" : "needs-update"), bottom Host * + Include=\(hasProperInclude ? "ok" : "needs-update")).",
             remediation: "Run `devmac apply --net-dev`."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .error {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: auditItem.detail)
+        }
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
         let sshDir = context.fs.expandTilde("~/.ssh")
-        let configD = "\(sshDir)/config.d"
-        let dropIn = "\(configD)/devmac.conf"
+        let dropIn = context.fs.expandTilde(Self.dropInRelPath)
         let sshConfig = "\(sshDir)/config"
         let cmds = [
-            "Write \(dropIn) (mode 0600, ControlMaster auto, ControlPersist 10m, UseKeychain yes)",
-            "Append managed `Host *` + `Include ~/.ssh/config.d/devmac.conf` block at bottom of \(sshConfig) (mode 0600)",
+            "Write \(dropIn) (mode 0600, ControlMaster auto, ControlPath ~/.ssh/cm-%C, IgnoreUnknown UseKeychain)",
+            "Append managed `Host *` + `Include \(Self.dropInRelPath)` block at bottom of \(sshConfig) (mode 0600)",
         ]
         if dryRun {
             return ActionOutcome(
@@ -213,34 +238,44 @@ public struct NetSSHMuxRule: SettingRule {
             )
         }
         do {
+            let existingConfig: String
+            switch RuleHelpers.inspectExistingUTF8(atPath: sshConfig, fs: context.fs) {
+            case .absent: existingConfig = ""
+            case .content(let text): existingConfig = text
+            case .unreadable(let err):
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: err)
+            }
             if !context.fs.isDirectory(atPath: sshDir) {
                 try context.fs.createDirectory(atPath: sshDir, posixPermissions: 0o700)
                 records.append(RevertRecord(ruleID: metadata.id, kind: .removeDirectoryIfEmpty, summary: "Remove \(sshDir) if empty", payload: ["path": sshDir]))
             }
-            if !context.fs.isDirectory(atPath: configD) {
-                try context.fs.createDirectory(atPath: configD, posixPermissions: 0o700)
-                records.append(RevertRecord(ruleID: metadata.id, kind: .removeDirectoryIfEmpty, summary: "Remove \(configD) if empty", payload: ["path": configD]))
+
+            let expectedDropIn = Self.dropInContent() + "\n"
+            if (try? context.fs.readString(atPath: dropIn)) != expectedDropIn {
+                try RuleHelpers.writeManagedFile(
+                    ruleID: metadata.id,
+                    path: dropIn,
+                    content: expectedDropIn,
+                    posixPermissions: 0o600,
+                    summary: "Restore or remove \(dropIn)",
+                    context: context,
+                    records: &records
+                )
             }
 
-            try RuleHelpers.snapshotFileForRevert(
-                ruleID: metadata.id,
-                path: dropIn,
-                context: context,
-                records: &records,
-                summary: "Restore or remove \(dropIn)"
-            )
-            try context.fs.writeString(Self.dropInContent() + "\n", toPath: dropIn, posixPermissions: 0o600)
-
-            let existingConfig = (try? context.fs.readString(atPath: sshConfig)) ?? ""
             let updatedConfig = ManagedBlock.upsert(section: "ssh-mux", body: Self.includeBlockBody, in: existingConfig)
-            try RuleHelpers.snapshotFileForRevert(
-                ruleID: metadata.id,
-                path: sshConfig,
-                context: context,
-                records: &records,
-                summary: "Restore \(sshConfig)"
-            )
-            try context.fs.writeString(updatedConfig, toPath: sshConfig, posixPermissions: 0o600)
+            if updatedConfig != existingConfig {
+                try RuleHelpers.writeManagedFile(
+                    ruleID: metadata.id,
+                    path: sshConfig,
+                    content: updatedConfig,
+                    posixPermissions: 0o600,
+                    managedSection: "ssh-mux",
+                    summary: "Restore \(sshConfig)",
+                    context: context,
+                    records: &records
+                )
+            }
 
             return ActionOutcome(
                 ruleID: metadata.id,

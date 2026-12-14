@@ -13,10 +13,22 @@ public struct AgentConcurrencyEnvRule: SettingRule {
 
     public init() {}
 
-    public func audit(context: SettingContext) -> AuditReportItem {
+    private func renderBody(context: SettingContext) -> (body: String, plan: AgentConcurrencyPlan) {
         let plan = context.hardware.agentConcurrencyPlan(agentic: context.profile.includes(.agentic))
-        let configured = RuleHelpers.shellEnvContains(section: "agent-budget", expectedSubstring: "GOMAXPROCS", context: context)
-            && RuleHelpers.shellEnvContains(section: "agent-budget", expectedSubstring: "MAKEFLAGS", context: context)
+        let body = """
+        export GOMAXPROCS="\(plan.gomaxprocs)"
+        export OMP_NUM_THREADS="\(plan.ompThreads)"
+        export OPENBLAS_NUM_THREADS="\(plan.openblasThreads)"
+        export MAKEFLAGS="-j\(plan.makeJobs)"
+        export CMAKE_BUILD_PARALLEL_LEVEL="\(plan.cmakeParallel)"
+        export UV_CONCURRENT_BUILDS="\(plan.uvConcurrentBuilds)"
+        """
+        return (body, plan)
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let (expectedBody, plan) = renderBody(context: context)
+        let configured = RuleHelpers.shellEnvSectionMatches(section: "agent-budget", expectedBody: expectedBody, preFormatted: false, context: context)
         if configured {
             return AuditReportItem(
                 metadata: metadata,
@@ -27,7 +39,7 @@ public struct AgentConcurrencyEnvRule: SettingRule {
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Cross-toolchain thread caps not configured (planned for \(context.hardware.performanceCores)P cores / \(context.hardware.memoryGiB) GiB RAM: GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads)).",
+            detail: "Cross-toolchain thread caps need configuration (planned for \(context.hardware.performanceCores)P cores / \(context.hardware.memoryGiB) GiB RAM: GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads)).",
             remediation: "Run `devmac apply --agent-budget`."
         )
     }
@@ -36,15 +48,7 @@ public struct AgentConcurrencyEnvRule: SettingRule {
         if audit(context: context).status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
-        let plan = context.hardware.agentConcurrencyPlan(agentic: context.profile.includes(.agentic))
-        let body = """
-        export GOMAXPROCS="\(plan.gomaxprocs)"
-        export OMP_NUM_THREADS="\(plan.ompThreads)"
-        export OPENBLAS_NUM_THREADS="\(plan.openblasThreads)"
-        export MAKEFLAGS="-j\(plan.makeJobs)"
-        export CMAKE_BUILD_PARALLEL_LEVEL="\(plan.cmakeParallel)"
-        export UV_CONCURRENT_BUILDS="\(plan.uvConcurrentBuilds)"
-        """
+        let (body, plan) = renderBody(context: context)
         let cmd = "Write agent-budget thread caps to \(context.shellEnvFile) (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs))"
         do {
             _ = try RuleHelpers.upsertShellEnvSection(
@@ -83,20 +87,33 @@ public struct AgentWorktreesRootRule: SettingRule {
 
     public init() {}
 
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let target = context.preferredWorktreesRoot
+    private func renderBody(context: SettingContext) -> (body: String, activeRoot: String, localDir: String) {
+        let extRoot = context.externalVolumePath.map { "\($0)/devmac-worktrees.noindex" }
         let localDir = context.fs.expandTilde("~/Worktrees.noindex")
-        let dirExists = context.fs.isDirectory(atPath: target)
-        let envOK = RuleHelpers.shellEnvContains(section: "agent-worktrees", expectedSubstring: "DEVMAC_WORKTREES_DIR", context: context)
+        let activeRoot = extRoot ?? localDir
+        let body = RuleHelpers.renderMountAwareEnv(
+            rootVarName: "_DEVMAC_WT_ROOT",
+            externalRoot: extRoot,
+            localFallbackRoot: localDir,
+            exports: [("DEVMAC_WORKTREES_DIR", nil)],
+            for: context.detectedShell
+        )
+        return (body, activeRoot, localDir)
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let (expectedBody, activeRoot, localDir) = renderBody(context: context)
+        let dirExists = context.fs.isDirectory(atPath: activeRoot) && context.fs.isDirectory(atPath: localDir)
+        let envOK = RuleHelpers.shellEnvSectionMatches(section: "agent-worktrees", expectedBody: expectedBody, preFormatted: true, context: context)
         let localTMExcluded = !context.fs.isDirectory(atPath: localDir)
             || context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]")
         if dirExists && envOK && localTMExcluded {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent worktrees root ready at \(target) (DEVMAC_WORKTREES_DIR active).")
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent worktrees root ready at \(activeRoot) (DEVMAC_WORKTREES_DIR active).")
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Agent worktrees root at \(target) is not fully configured (exists=\(dirExists ? "yes" : "no"), env=\(envOK ? "yes" : "no")).",
+            detail: "Agent worktrees root at \(activeRoot) is not fully configured (exists=\(dirExists ? "yes" : "no"), env=\(envOK ? "ok" : "needs-update"), tm=\(localTMExcluded ? "excluded" : "included")).",
             remediation: "Run `devmac apply --agent-budget`."
         )
     }
@@ -105,17 +122,12 @@ public struct AgentWorktreesRootRule: SettingRule {
         if audit(context: context).status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
-        let extRoot = context.externalVolumePath.map { "\($0)/devmac-worktrees.noindex" }
-        let localDir = context.fs.expandTilde("~/Worktrees.noindex")
-        let activeRoot = extRoot ?? localDir
-
-        let body = RuleHelpers.renderMountAwareEnv(
-            rootVarName: "_DEVMAC_WT_ROOT",
-            externalRoot: extRoot,
-            localFallbackRoot: localDir,
-            exports: [("DEVMAC_WORKTREES_DIR", nil)],
-            for: context.detectedShell
-        )
+        if let ext = context.externalVolumePath {
+            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
+            }
+        }
+        let (body, activeRoot, localDir) = renderBody(context: context)
         let cmds = [
             "mkdir -p \"\(activeRoot)\" \"\(localDir)\"",
             "tmutil addexclusion \"\(localDir)\"",
@@ -131,7 +143,7 @@ public struct AgentWorktreesRootRule: SettingRule {
             )
         }
         do {
-            for dir in Set([activeRoot, localDir]) {
+            for dir in Set([activeRoot, localDir]).sorted() {
                 if !context.fs.isDirectory(atPath: dir) {
                     try context.fs.createDirectory(atPath: dir)
                     records.append(RevertRecord(
@@ -142,25 +154,34 @@ public struct AgentWorktreesRootRule: SettingRule {
                     ))
                 }
             }
-            if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]") {
-                if context.runner.run("/usr/bin/tmutil", ["addexclusion", localDir]).succeeded {
-                    records.append(RevertRecord(
-                        ruleID: metadata.id,
-                        kind: .tmutilRemoveExclusions,
-                        summary: "Remove Time Machine exclusion on \(localDir)",
-                        payload: ["paths": localDir]
-                    ))
-                }
+            if !RuleHelpers.shellEnvSectionMatches(section: "agent-worktrees", expectedBody: body, preFormatted: true, context: context) {
+                _ = try RuleHelpers.upsertShellEnvSection(
+                    ruleID: metadata.id,
+                    section: "agent-worktrees",
+                    body: body,
+                    preFormatted: true,
+                    context: context,
+                    dryRun: false,
+                    records: &records
+                )
             }
-            _ = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "agent-worktrees",
-                body: body,
-                preFormatted: true,
-                context: context,
-                dryRun: false,
-                records: &records
-            )
+            if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]") {
+                let tmRes = context.runner.run("/usr/bin/tmutil", ["addexclusion", localDir])
+                guard tmRes.succeeded else {
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Created worktrees root, but `tmutil addexclusion \(localDir)` failed: \(tmRes.stderr.isEmpty ? tmRes.stdout : tmRes.stderr)"
+                    )
+                }
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .tmutilRemoveExclusions,
+                    summary: "Remove Time Machine exclusion on \(localDir)",
+                    payload: ["paths": localDir]
+                ))
+            }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,

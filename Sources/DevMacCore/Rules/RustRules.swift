@@ -110,11 +110,12 @@ public struct RustCargoConfigRule: SettingRule {
     }
 
     public static func renderWorkspaceWrapperScript(externalVolumePath: String) -> String {
-        """
+        let quotedExt = RuleHelpers.shellSingleQuoted(externalVolumePath)
+        return """
         #!/usr/bin/env bash
         # Managed by devmac — per-workspace external target routing for Cargo < 1.91
         set -euo pipefail
-        EXT_VOL="\(externalVolumePath)"
+        EXT_VOL=\(quotedExt)
         REAL_CARGO="${DEVMAC_REAL_CARGO:-$(PATH="${PATH#"$HOME/.local/bin:"}" command -v cargo)}"
         if [[ -z "${CARGO_TARGET_DIR:-}" && -d "$EXT_VOL" ]]; then
           ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
@@ -133,9 +134,12 @@ public struct RustCargoConfigRule: SettingRule {
         guard context.rustOptions.enabled else {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Optional Rust module not enabled (pass --rust to include).")
         }
-        let existing = (try? context.fs.readString(atPath: context.cargoConfigFile)) ?? ""
-        if ManagedBlock.contains(section: "rust", in: existing) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed devmac Rust block is active in \(context.cargoConfigFile).")
+        let existing: String
+        switch RuleHelpers.inspectExistingUTF8(atPath: context.cargoConfigFile, fs: context.fs) {
+        case .absent: existing = ""
+        case .content(let text): existing = text
+        case .unreadable(let err):
+            return AuditReportItem(metadata: metadata, status: .error, detail: err)
         }
         let cargoVer = Self.detectCargoVersion(runner: context.runner)
         let resolved = Self.resolveRoutingMode(
@@ -143,13 +147,49 @@ public struct RustCargoConfigRule: SettingRule {
             cargoVersion: cargoVer,
             hasExternalVolume: context.rustOptions.externalVolumePath != nil
         )
+        let cacheWrapperPath = context.rustOptions.cacheBackend.binaryName.flatMap { context.runner.which($0) }
+        let rendered = Self.renderCargoTOML(
+            context: context,
+            resolvedRouting: resolved,
+            cacheWrapperPath: cacheWrapperPath,
+            cargoVersion: cargoVer
+        )
         let plan = context.hardware.rustConcurrencyPlan(agentic: context.rustOptions.agenticConcurrency)
         let externalTables = ManagedBlock.externalTOMLTables(in: existing, ignoringSection: "rust")
-        if !externalTables.isEmpty {
+        let conflicts = externalTables.intersection(rendered.tables).sorted()
+
+        if let currentSection = ManagedBlock.extract(section: "rust", from: existing) {
+            let expectedSection = rendered.toml.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wrapperOK: Bool
+            if resolved == .workspaceWrapper, let ext = context.rustOptions.externalVolumePath {
+                let wrapperPath = context.fs.expandTilde("~/.local/bin/devmac-cargo")
+                wrapperOK = (try? context.fs.readString(atPath: wrapperPath)) == (Self.renderWorkspaceWrapperScript(externalVolumePath: ext) + "\n")
+            } else {
+                wrapperOK = true
+            }
+            if currentSection == expectedSection && conflicts.isEmpty && wrapperOK {
+                return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed devmac Rust block is active and up to date in \(context.cargoConfigFile).")
+            }
+            if !conflicts.isEmpty && !context.rustOptions.forceCargoConfigMerge {
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "Existing \(context.cargoConfigFile) defines conflicting TOML tables (\(conflicts.joined(separator: ", "))) alongside devmac block.",
+                    remediation: "Reconcile manually or pass `--force-cargo-merge`."
+                )
+            }
+            return AuditReportItem(
+                metadata: metadata,
+                status: .needsAction,
+                detail: "Managed devmac Rust block in \(context.cargoConfigFile) differs from current options (routing=\(resolved.rawValue), jobs=\(plan.cargoJobs), cache=\(context.rustOptions.cacheBackend.rawValue)).",
+                remediation: "Run `devmac apply --rust` to update."
+            )
+        }
+        if !conflicts.isEmpty {
             return AuditReportItem(
                 metadata: metadata,
                 status: .warning,
-                detail: "Existing \(context.cargoConfigFile) defines custom TOML tables (\(externalTables.sorted().joined(separator: ", "))). Plan: routing=\(resolved.rawValue), jobs=\(plan.cargoJobs), cache=\(context.rustOptions.cacheBackend.rawValue).",
+                detail: "Existing \(context.cargoConfigFile) defines custom TOML tables (\(conflicts.joined(separator: ", "))). Plan: routing=\(resolved.rawValue), jobs=\(plan.cargoJobs), cache=\(context.rustOptions.cacheBackend.rawValue).",
                 remediation: "Run `devmac apply --rust` to emit a non-destructive snippet at ~/.config/devmac/cargo-recommended.toml, or pass `--force-cargo-merge` to back up and replace cleanly."
             )
         }
@@ -169,6 +209,14 @@ public struct RustCargoConfigRule: SettingRule {
             if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
             }
+        }
+
+        let existing: String
+        switch RuleHelpers.inspectExistingUTF8(atPath: context.cargoConfigFile, fs: context.fs) {
+        case .absent: existing = ""
+        case .content(let text): existing = text
+        case .unreadable(let err):
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: err)
         }
 
         let cargoVer = Self.detectCargoVersion(runner: context.runner)
@@ -195,7 +243,6 @@ public struct RustCargoConfigRule: SettingRule {
             cargoVersion: cargoVer
         )
 
-        let existing = (try? context.fs.readString(atPath: context.cargoConfigFile)) ?? ""
         let externalTables = ManagedBlock.externalTOMLTables(in: existing, ignoringSection: "rust")
         let conflicts = externalTables.intersection(rendered.tables).sorted()
 
@@ -203,6 +250,7 @@ public struct RustCargoConfigRule: SettingRule {
 
         if !conflicts.isEmpty && !context.rustOptions.forceCargoConfigMerge {
             let recommendedPath = "\(context.devmacConfigDir)/cargo-recommended.toml"
+            let snippet = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: "")
             cmds.append("Write recommended Cargo snippet to \(recommendedPath)")
             if dryRun {
                 return ActionOutcome(
@@ -214,15 +262,17 @@ public struct RustCargoConfigRule: SettingRule {
                 )
             }
             do {
-                let snippet = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: "")
-                try RuleHelpers.snapshotFileForRevert(
-                    ruleID: metadata.id,
-                    path: recommendedPath,
-                    context: context,
-                    records: &records,
-                    summary: "Remove recommended Cargo snippet"
-                )
-                try context.fs.writeString(snippet, toPath: recommendedPath)
+                let existingSnippet = try? context.fs.readString(atPath: recommendedPath)
+                if existingSnippet != snippet {
+                    try RuleHelpers.writeManagedFile(
+                        ruleID: metadata.id,
+                        path: recommendedPath,
+                        content: snippet,
+                        summary: "Restore or remove recommended Cargo snippet",
+                        context: context,
+                        records: &records
+                    )
+                }
                 let note = cacheMissingNote.map { " \($0)" } ?? ""
                 return ActionOutcome(
                     ruleID: metadata.id,
@@ -239,15 +289,34 @@ public struct RustCargoConfigRule: SettingRule {
         let updatedConfig: String
         if !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge {
             // Preserve all unrelated user TOML tables ([net], [alias], [target.*], etc.) while replacing only conflicting tables.
-            let preserved = ManagedBlock.removeConflictingTOMLTables(Set(conflicts), from: existing)
+            let preserved = ManagedBlock.removeConflictingTOMLTables(Set(conflicts), ignoringSection: "rust", from: existing)
             updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: preserved)
         } else {
             updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: existing)
         }
 
-        cmds.append("Update managed block in \(context.cargoConfigFile) (routing=\(resolvedRouting.rawValue))")
         let wrapperPath = context.fs.expandTilde("~/.local/bin/devmac-cargo")
-        if resolvedRouting == .workspaceWrapper, context.rustOptions.externalVolumePath != nil {
+        let expectedWrapper: String? = (resolvedRouting == .workspaceWrapper)
+            ? context.rustOptions.externalVolumePath.map { Self.renderWorkspaceWrapperScript(externalVolumePath: $0) + "\n" }
+            : nil
+        let existingWrapper = try? context.fs.readString(atPath: wrapperPath)
+        let configNeedsWrite = updatedConfig != existing
+        let wrapperNeedsWrite = expectedWrapper != nil && existingWrapper != expectedWrapper
+
+        if !configNeedsWrite && !wrapperNeedsWrite {
+            let note = cacheMissingNote.map { " Note: \($0)" } ?? ""
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .alreadyConfigured,
+                detail: "Managed Rust config in \(context.cargoConfigFile) is already up to date.\(note)"
+            )
+        }
+
+        if configNeedsWrite {
+            cmds.append("Update managed block in \(context.cargoConfigFile) (routing=\(resolvedRouting.rawValue))")
+        }
+        if wrapperNeedsWrite {
             cmds.append("Install per-workspace wrapper at \(wrapperPath)")
         }
 
@@ -263,24 +332,28 @@ public struct RustCargoConfigRule: SettingRule {
         }
 
         do {
-            try RuleHelpers.snapshotFileForRevert(
-                ruleID: metadata.id,
-                path: context.cargoConfigFile,
-                context: context,
-                records: &records,
-                summary: "Restore ~/.cargo/config.toml"
-            )
-            try context.fs.writeString(updatedConfig, toPath: context.cargoConfigFile)
+            if configNeedsWrite {
+                try RuleHelpers.writeManagedFile(
+                    ruleID: metadata.id,
+                    path: context.cargoConfigFile,
+                    content: updatedConfig,
+                    managedSection: "rust",
+                    summary: "Restore ~/.cargo/config.toml",
+                    context: context,
+                    records: &records
+                )
+            }
 
-            if resolvedRouting == .workspaceWrapper, let ext = context.rustOptions.externalVolumePath {
-                try RuleHelpers.snapshotFileForRevert(
+            if wrapperNeedsWrite, let wrapperContent = expectedWrapper {
+                try RuleHelpers.writeManagedFile(
                     ruleID: metadata.id,
                     path: wrapperPath,
+                    content: wrapperContent,
+                    posixPermissions: 0o755,
+                    summary: "Restore ~/.local/bin/devmac-cargo",
                     context: context,
-                    records: &records,
-                    summary: "Restore ~/.local/bin/devmac-cargo"
+                    records: &records
                 )
-                try context.fs.writeString(Self.renderWorkspaceWrapperScript(externalVolumePath: ext) + "\n", toPath: wrapperPath, posixPermissions: 0o755)
             }
 
             let note = cacheMissingNote.map { " Note: \($0)" } ?? ""
@@ -365,11 +438,70 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         return (localDir, localDir, nil, context.rustOptions.cacheSizeGiB ?? 20)
     }
 
+    private func resolvedBaseDirs(fs: FileSystemProviding) -> String? {
+        var seen = Set<String>()
+        var canonical: [String] = []
+        for root in AppDetector.detectWorkspaceRoots(fs: fs) {
+            let resolved = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+            if seen.insert(resolved).inserted {
+                canonical.append(resolved)
+            }
+        }
+        // On Unix/macOS, sccache parses SCCACHE_BASEDIRS via std::env::split_paths (colon-delimited).
+        return canonical.isEmpty ? nil : canonical.joined(separator: ":")
+    }
+
+    private func renderEnvBody(context: SettingContext, extRoot: String?, sizeGiB: Int, baseDirs: String?) -> String? {
+        let backendName = context.rustOptions.cacheBackend.rawValue
+        let localCacheRoot = context.fs.expandTilde("~/DevBuild.noindex/cache")
+        switch context.rustOptions.cacheBackend {
+        case .sccache:
+            var extra: [(key: String, value: String)] = [
+                ("SCCACHE_CACHE_SIZE", "\(sizeGiB)G"),
+                ("SCCACHE_IDLE_TIMEOUT", "600"),
+            ]
+            if let base = baseDirs {
+                extra.append(("SCCACHE_BASEDIRS", base))
+            }
+            return RuleHelpers.renderMountAwareEnv(
+                rootVarName: "_DEVMAC_RUST_CACHE",
+                externalRoot: extRoot,
+                localFallbackRoot: localCacheRoot,
+                exports: [("SCCACHE_DIR", backendName)],
+                extraStaticExports: extra,
+                for: context.detectedShell
+            )
+        case .kache:
+            return RuleHelpers.renderMountAwareEnv(
+                rootVarName: "_DEVMAC_RUST_CACHE",
+                externalRoot: extRoot,
+                localFallbackRoot: localCacheRoot,
+                exports: [("KACHE_DIR", backendName)],
+                for: context.detectedShell
+            )
+        case .zccache:
+            return RuleHelpers.renderMountAwareEnv(
+                rootVarName: "_DEVMAC_RUST_CACHE",
+                externalRoot: extRoot,
+                localFallbackRoot: localCacheRoot,
+                exports: [("ZCCACHE_DIR", backendName)],
+                for: context.detectedShell
+            )
+        case .none:
+            return nil
+        }
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         guard context.rustOptions.enabled, context.rustOptions.cacheBackend != .none else {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Rust compiler cache not enabled.")
         }
-        let (cacheDir, _, _, sizeGiB) = computeCacheRootAndSize(context: context)
+        let (cacheDir, _, extRoot, sizeGiB) = computeCacheRootAndSize(context: context)
+        let baseDirs = resolvedBaseDirs(fs: context.fs)
+        guard let envBody = renderEnvBody(context: context, extRoot: extRoot, sizeGiB: sizeGiB, baseDirs: baseDirs) else {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Rust compiler cache not enabled.")
+        }
+
         if context.rustOptions.cacheBackend == .sccache,
            let mozillaSize = Self.readMozillaSccacheConfigSizeBytes(fs: context.fs) {
             let mozillaGiB = Int(mozillaSize / (1024 * 1024 * 1024))
@@ -381,30 +513,42 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     remediation: "Increase `size` in ~/Library/Application Support/Mozilla.sccache/config and restart `sccache --stop-server`."
                 )
             }
-            if RuleHelpers.isEnvConfigured(varName: "SCCACHE_BASEDIRS", expectedSubstring: "/", section: "rust-cache", context: context) {
-                return AuditReportItem(metadata: metadata, status: .configured, detail: "sccache configured via Mozilla.sccache/config (\(mozillaGiB) GiB) with SCCACHE_BASEDIRS active.")
+            if RuleHelpers.shellEnvSectionMatches(section: "rust-cache", expectedBody: envBody, preFormatted: true, context: context) {
+                return AuditReportItem(metadata: metadata, status: .configured, detail: "sccache configured via Mozilla.sccache/config (\(mozillaGiB) GiB) with rust-cache env active.")
             }
         }
-        let expectedRoot = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" } ?? context.fs.expandTilde("~/DevBuild.noindex/cache")
-        let expectedVar: String
-        switch context.rustOptions.cacheBackend {
-        case .sccache: expectedVar = "SCCACHE_DIR"
-        case .kache: expectedVar = "KACHE_DIR"
-        case .zccache: expectedVar = "ZCCACHE_DIR"
-        case .none: expectedVar = ""
-        }
-        let configuredEnv = RuleHelpers.shellEnvContains(section: "rust-cache", expectedSubstring: expectedRoot, context: context)
-            && RuleHelpers.shellEnvContains(section: "rust-cache", expectedSubstring: expectedVar, context: context)
+
+        let configuredEnv = RuleHelpers.shellEnvSectionMatches(section: "rust-cache", expectedBody: envBody, preFormatted: true, context: context)
         let sccacheBin = context.rustOptions.cacheBackend == .sccache ? context.runner.which("sccache") : nil
         let agentPath = context.fs.expandTilde(Self.sccacheAgentRelPath)
-        let agentReady = (sccacheBin == nil) || context.fs.fileExists(atPath: agentPath)
+        var agentReady = true
+        var agentDetail = ""
+        if let bin = sccacheBin {
+            let privateTmpDir = context.fs.expandTilde("~/Library/Caches/devmac-tmp")
+            let expectedPlist = Self.renderSccacheAgentPlist(
+                sccacheBinary: bin,
+                cacheDir: cacheDir,
+                cacheSizeGiB: sizeGiB,
+                privateTmpDir: privateTmpDir,
+                baseDirs: baseDirs
+            )
+            let existingPlist = try? context.fs.readString(atPath: agentPath)
+            let loaded = context.runner.run("/bin/launchctl", ["print", "gui/\(getuid())/\(Self.sccacheAgentLabel)"]).succeeded
+            if existingPlist != expectedPlist {
+                agentReady = false
+                agentDetail = " (sccache LaunchAgent plist needs update)"
+            } else if !loaded {
+                agentReady = false
+                agentDetail = " (sccache LaunchAgent is not loaded in launchd)"
+            }
+        }
         if configuredEnv && agentReady {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Rust cache (\(context.rustOptions.cacheBackend.rawValue)) configured at \(cacheDir) (\(sizeGiB)G).")
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Rust cache env not yet configured (planned: \(context.rustOptions.cacheBackend.rawValue) at \(cacheDir), \(sizeGiB)G).",
+            detail: "Rust cache env/agent needs configuration (planned: \(context.rustOptions.cacheBackend.rawValue) at \(cacheDir), \(sizeGiB)G)\(agentDetail).",
             remediation: "Run `devmac apply --rust`."
         )
     }
@@ -414,56 +558,47 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Rust compiler cache not enabled.")
         }
         let (cacheDir, _, extRoot, sizeGiB) = computeCacheRootAndSize(context: context)
-        let backendName = context.rustOptions.cacheBackend.rawValue
-        let workspaceRoots = AppDetector.detectWorkspaceRoots(fs: context.fs)
-        let baseDirs = workspaceRoots.isEmpty ? nil : workspaceRoots.joined(separator: ",")
+        let baseDirs = resolvedBaseDirs(fs: context.fs)
         let privateTmpDir = context.fs.expandTilde("~/Library/Caches/devmac-tmp")
-        let localCacheRoot = context.fs.expandTilde("~/DevBuild.noindex/cache")
-
-        let envBody: String
-        switch context.rustOptions.cacheBackend {
-        case .sccache:
-            var extra: [(key: String, value: String)] = [
-                ("SCCACHE_CACHE_SIZE", "\(sizeGiB)G"),
-                ("SCCACHE_IDLE_TIMEOUT", "600"),
-            ]
-            if let base = baseDirs {
-                extra.append(("SCCACHE_BASEDIRS", base))
-            }
-            envBody = RuleHelpers.renderMountAwareEnv(
-                rootVarName: "_DEVMAC_RUST_CACHE",
-                externalRoot: extRoot,
-                localFallbackRoot: localCacheRoot,
-                exports: [("SCCACHE_DIR", backendName)],
-                extraStaticExports: extra,
-                for: context.detectedShell
-            )
-        case .kache:
-            envBody = RuleHelpers.renderMountAwareEnv(
-                rootVarName: "_DEVMAC_RUST_CACHE",
-                externalRoot: extRoot,
-                localFallbackRoot: localCacheRoot,
-                exports: [("KACHE_DIR", backendName)],
-                for: context.detectedShell
-            )
-        case .zccache:
-            envBody = RuleHelpers.renderMountAwareEnv(
-                rootVarName: "_DEVMAC_RUST_CACHE",
-                externalRoot: extRoot,
-                localFallbackRoot: localCacheRoot,
-                exports: [("ZCCACHE_DIR", backendName)],
-                for: context.detectedShell
-            )
-        case .none:
+        guard let envBody = renderEnvBody(context: context, extRoot: extRoot, sizeGiB: sizeGiB, baseDirs: baseDirs) else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Cache backend set to none.")
         }
 
         let agentPath = context.fs.expandTilde(Self.sccacheAgentRelPath)
         let sccacheBin = context.rustOptions.cacheBackend == .sccache ? context.runner.which("sccache") : nil
+        let envMatches = RuleHelpers.shellEnvSectionMatches(section: "rust-cache", expectedBody: envBody, preFormatted: true, context: context)
+        let expectedPlist: String? = sccacheBin.map {
+            Self.renderSccacheAgentPlist(
+                sccacheBinary: $0,
+                cacheDir: cacheDir,
+                cacheSizeGiB: sizeGiB,
+                privateTmpDir: privateTmpDir,
+                baseDirs: baseDirs
+            )
+        }
+        let existingPlist = try? context.fs.readString(atPath: agentPath)
+        let uid = getuid()
+        let agentLoaded = sccacheBin == nil || context.runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(Self.sccacheAgentLabel)"]).succeeded
+        let plistNeedsWrite = expectedPlist != nil && existingPlist != expectedPlist
+        let needsBootstrap = sccacheBin != nil && (plistNeedsWrite || !agentLoaded)
 
-        var cmds = ["Configure mount-aware rust-cache env in \(context.shellEnvFile) (\(cacheDir))"]
-        if sccacheBin != nil {
+        if envMatches && !plistNeedsWrite && !needsBootstrap {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .alreadyConfigured,
+                detail: "Rust cache (\(context.rustOptions.cacheBackend.rawValue)) and LaunchAgent already configured."
+            )
+        }
+
+        var cmds: [String] = []
+        if !envMatches {
+            cmds.append("Configure mount-aware rust-cache env in \(context.shellEnvFile) (\(cacheDir))")
+        }
+        if plistNeedsWrite {
             cmds.append("Install stable-TMPDIR sccache LaunchAgent at \(agentPath)")
+        } else if needsBootstrap {
+            cmds.append("Bootstrap sccache LaunchAgent \(Self.sccacheAgentLabel)")
         }
 
         if dryRun {
@@ -471,51 +606,56 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would route \(context.rustOptions.cacheBackend.rawValue) cache to \(cacheDir) (\(sizeGiB)G)" + (sccacheBin != nil ? " and install stable-TMPDIR LaunchAgent." : "."),
+                detail: "Would route \(context.rustOptions.cacheBackend.rawValue) cache to \(cacheDir) (\(sizeGiB)G)" + (sccacheBin != nil ? " and ensure stable-TMPDIR LaunchAgent is active." : "."),
                 commands: cmds
             )
         }
 
         do {
             try context.fs.createDirectory(atPath: cacheDir)
-            _ = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "rust-cache",
-                body: envBody,
-                preFormatted: true,
-                context: context,
-                dryRun: false,
-                records: &records
-            )
-
-            if let bin = sccacheBin {
-                try context.fs.createDirectory(atPath: privateTmpDir, posixPermissions: 0o700)
-                let plist = Self.renderSccacheAgentPlist(
-                    sccacheBinary: bin,
-                    cacheDir: cacheDir,
-                    cacheSizeGiB: sizeGiB,
-                    privateTmpDir: privateTmpDir,
-                    baseDirs: baseDirs
+            if !envMatches {
+                _ = try RuleHelpers.upsertShellEnvSection(
+                    ruleID: metadata.id,
+                    section: "rust-cache",
+                    body: envBody,
+                    preFormatted: true,
+                    context: context,
+                    dryRun: false,
+                    records: &records
                 )
-                let existingPlist = try? context.fs.readString(atPath: agentPath)
-                if existingPlist != plist {
-                    try RuleHelpers.snapshotFileForRevert(
+            }
+
+            if let plist = expectedPlist {
+                try context.fs.createDirectory(atPath: privateTmpDir, posixPermissions: 0o700)
+                if plistNeedsWrite {
+                    try RuleHelpers.writeManagedFile(
                         ruleID: metadata.id,
                         path: agentPath,
+                        content: plist,
+                        summary: "Restore or remove sccache LaunchAgent plist",
                         context: context,
-                        records: &records,
-                        summary: "Remove sccache LaunchAgent plist"
+                        records: &records
                     )
-                    try context.fs.writeString(plist, toPath: agentPath)
-                    let uid = getuid()
+                }
+                if needsBootstrap {
                     _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.sccacheAgentLabel)"])
-                    _ = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", agentPath])
-                    records.append(RevertRecord(
-                        ruleID: metadata.id,
-                        kind: .launchAgentRemove,
-                        summary: "Unload and remove \(agentPath)",
-                        payload: ["path": agentPath, "label": Self.sccacheAgentLabel]
-                    ))
+                    let boot = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", agentPath])
+                    if plistNeedsWrite {
+                        records.append(RevertRecord(
+                            ruleID: metadata.id,
+                            kind: .launchAgentRemove,
+                            summary: "Unload and remove \(agentPath)",
+                            payload: ["path": agentPath, "label": Self.sccacheAgentLabel]
+                        ))
+                    }
+                    guard boot.succeeded else {
+                        return ActionOutcome(
+                            ruleID: metadata.id,
+                            title: metadata.title,
+                            status: .failed,
+                            detail: "Wrote \(agentPath) but `launchctl bootstrap` failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)"
+                        )
+                    }
                 }
             }
 
@@ -641,19 +781,8 @@ public struct RustExternalStatus: Codable, Sendable, Equatable {
 }
 
 public enum RustExternalManager {
-    private static func pausedStatePath(fs: FileSystemProviding) -> String {
-        fs.expandTilde("~/.config/devmac/rust-paused-build-dir.txt")
-    }
-
     public static func extractBuildDirLine(from cargoToml: String) -> String? {
-        for rawLine in cargoToml.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("build-dir"), let firstQuote = trimmed.firstIndex(of: "\""),
-               let lastQuote = trimmed.lastIndex(of: "\""), firstQuote < lastQuote {
-                return String(trimmed[trimmed.index(after: firstQuote)..<lastQuote])
-            }
-        }
-        return nil
+        ManagedBlock.extractCargoBuildString(key: "build-dir", from: cargoToml)
     }
 
     public static func status(fs: FileSystemProviding, runner: CommandRunner) -> RustExternalStatus {
@@ -661,8 +790,7 @@ public enum RustExternalManager {
         let cargoPath = fs.expandTilde("~/.cargo/config.toml")
         let toml = (try? fs.readString(atPath: cargoPath)) ?? ""
         let activeBuildDir = extractBuildDirLine(from: toml)
-        let paused = (try? fs.readString(atPath: pausedStatePath(fs: fs)))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pausedVal = (paused?.isEmpty == false) ? paused : nil
+        let pausedVal = ExternalOffloadManager.loadPausedState(fs: fs)?.cargoBuildDir
 
         var mounted: Bool? = nil
         if let dir = activeBuildDir ?? pausedVal, dir.hasPrefix("/Volumes/") {
@@ -695,51 +823,22 @@ public enum RustExternalManager {
         )
     }
 
-    /// Temporarily switches external `/Volumes/...` `build-dir` in `~/.cargo/config.toml`
-    /// to Spotlight-skipped local `~/DevBuild.noindex/cargo/{workspace-path-hash}` while unplugged.
-    public static func pauseExternalBuildDir(fs: FileSystemProviding, dryRun: Bool) throws -> String {
-        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
-        guard let toml = try? fs.readString(atPath: cargoPath),
-              let active = extractBuildDirLine(from: toml),
-              active.hasPrefix("/Volumes/") else {
-            return "No active external /Volumes/... build-dir found in \(cargoPath)."
-        }
-        let localFallback = fs.expandTilde("~/DevBuild.noindex/cargo/{workspace-path-hash}")
-        if dryRun {
-            return "Would pause external build-dir '\(active)' and switch to '\(localFallback)'."
-        }
-        try fs.createDirectory(atPath: fs.expandTilde("~/DevBuild.noindex/cargo"))
-        try fs.writeString(active + "\n", toPath: pausedStatePath(fs: fs))
-        let updated = toml.replacingOccurrences(of: "build-dir = \"\(active)\"", with: "build-dir = \"\(localFallback)\"")
-        try fs.writeString(updated, toPath: cargoPath)
-        return "Paused external build-dir '\(active)' -> local '\(localFallback)'. Run `devmac rust resume` when reconnected."
+    /// Delegates to the unified `ExternalOffloadManager.pause` lifecycle so `devmac rust pause`
+    /// and `devmac ext pause` share `ext-paused-state.json` and UUID/APFS safety checks.
+    public static func pauseExternalBuildDir(
+        fs: FileSystemProviding,
+        runner: CommandRunner = LiveCommandRunner(),
+        dryRun: Bool
+    ) throws -> ExternalTransitionResult {
+        try ExternalOffloadManager.pause(fs: fs, runner: runner, dryRun: dryRun)
     }
 
-    /// Restores a previously paused external `/Volumes/...` `build-dir`.
-    public static func resumeExternalBuildDir(fs: FileSystemProviding, dryRun: Bool) throws -> String {
-        let stateFile = pausedStatePath(fs: fs)
-        guard let saved = (try? fs.readString(atPath: stateFile))?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !saved.isEmpty else {
-            return "No paused external build-dir state found."
-        }
-        let comps = saved.split(separator: "/")
-        if comps.count >= 2 {
-            let volPath = "/Volumes/\(comps[1])"
-            if !fs.isDirectory(atPath: volPath) {
-                return "External volume \(volPath) is not mounted yet; mount it first before running `devmac rust resume`."
-            }
-        }
-        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
-        guard let toml = try? fs.readString(atPath: cargoPath),
-              let current = extractBuildDirLine(from: toml) else {
-            return "Could not find build-dir line in \(cargoPath) to restore."
-        }
-        if dryRun {
-            return "Would resume external build-dir '\(saved)' (replacing '\(current)')."
-        }
-        let updated = toml.replacingOccurrences(of: "build-dir = \"\(current)\"", with: "build-dir = \"\(saved)\"")
-        try fs.writeString(updated, toPath: cargoPath)
-        try? fs.removeItem(atPath: stateFile)
-        return "Resumed external build-dir '\(saved)'."
+    /// Delegates to the unified `ExternalOffloadManager.resume` lifecycle.
+    public static func resumeExternalBuildDir(
+        fs: FileSystemProviding,
+        runner: CommandRunner = LiveCommandRunner(),
+        dryRun: Bool
+    ) throws -> ExternalTransitionResult {
+        try ExternalOffloadManager.resume(fs: fs, runner: runner, dryRun: dryRun)
     }
 }

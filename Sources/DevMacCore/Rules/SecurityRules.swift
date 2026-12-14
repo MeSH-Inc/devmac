@@ -34,7 +34,9 @@ public struct DeveloperToolsTCCRule: SettingRule {
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
         let apps = AppDetector.detectInstalledApps(fs: context.fs, runner: context.runner)
         let suggestions = apps.map { "\($0.name) (\($0.kind.rawValue)): \($0.appPath)" }
-        var commands = ["sudo spctl developer-mode enable-terminal", "open \"\(Self.settingsURL)\""]
+        var commands = context.allowSudo
+            ? ["sudo spctl developer-mode enable-terminal", "open \"\(Self.settingsURL)\""]
+            : ["open \"\(Self.settingsURL)\""]
         var detail = "Toggle all detected terminals, IDEs, and multiplexers ON in System Settings > Privacy & Security > Developer Tools."
 
         if !dryRun && context.allowSudo {
@@ -96,10 +98,15 @@ public struct DevToolsSecurityRule: SettingRule {
         let dts = context.runner.run("/usr/sbin/DevToolsSecurity", ["-status"])
         let alreadyEnabled = dts.stdout.lowercased().contains("enabled")
         let grp = context.runner.run("/usr/sbin/dseditgroup", ["-o", "checkmember", "-m", context.fs.currentUser, "_developer"])
-        let alreadyInGroup = grp.stdout.lowercased().contains("yes ")
+        let grpOut = grp.stdout.lowercased()
+        let alreadyInGroup = grpOut.contains("yes ")
+        let confirmedNotInGroup = grpOut.contains("no ")
 
         if alreadyEnabled && alreadyInGroup {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "DevToolsSecurity and _developer membership already configured.")
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         var cmds: [String] = []
         if !alreadyEnabled { cmds.append("sudo DevToolsSecurity -enable") }
@@ -107,9 +114,6 @@ public struct DevToolsSecurityRule: SettingRule {
 
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable DevToolsSecurity / _developer group.", commands: cmds)
-        }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         if !alreadyEnabled {
             let r1 = context.runner.runSudo("/usr/sbin/DevToolsSecurity", ["-enable"])
@@ -127,6 +131,14 @@ public struct DevToolsSecurityRule: SettingRule {
             let r2 = context.runner.runSudo("/usr/sbin/dseditgroup", ["-o", "edit", "-a", context.fs.currentUser, "-t", "user", "_developer"])
             guard r2.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
+            }
+            if confirmedNotInGroup {
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .groupMembershipRestore,
+                    summary: "Remove \(context.fs.currentUser) from _developer group",
+                    payload: ["user": context.fs.currentUser, "group": "_developer"]
+                ))
             }
         }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled DevToolsSecurity and verified _developer group membership.", commands: cmds)
@@ -202,6 +214,9 @@ public struct TouchIDSudoRule: SettingRule {
         }
         let pamReattach = findPamReattach(fs: context.fs)
         let cmd = "sudo install -m 0444 -o root -g wheel <private-tmp> /etc/pam.d/sudo_local"
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
         if dryRun {
             let reattachNote = pamReattach != nil ? " (including detected pam_reattach.so for tmux)" : ""
             return ActionOutcome(
@@ -212,33 +227,37 @@ public struct TouchIDSudoRule: SettingRule {
                 commands: [cmd]
             )
         }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
-        }
         let existed = context.fs.fileExists(atPath: Self.sudoLocalPath)
         var priorContent = ""
-        if existed {
-            priorContent = (try? context.fs.readString(atPath: Self.sudoLocalPath)) ?? ""
-        }
-        var pamLines = ["# sudo_local: managed by devmac (survives macOS updates)"]
-        if let reattachPath = pamReattach {
-            pamLines.append("auth       optional       \(reattachPath)")
-        }
-        pamLines.append("auth       sufficient     pam_tid.so")
-        let pamContent = pamLines.joined(separator: "\n")
+        var payload: [String: String] = ["existed": existed ? "true" : "false"]
         do {
+            if existed {
+                let rawData = try context.fs.readData(atPath: Self.sudoLocalPath)
+                guard let decoded = String(data: rawData, encoding: .utf8) else {
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Existing \(Self.sudoLocalPath) is not valid UTF-8; refusing to overwrite."
+                    )
+                }
+                priorContent = decoded
+                let backupPath = "\(context.backupDirectory)/sudo_local.bak"
+                try context.fs.writeData(rawData, toPath: backupPath)
+                payload["backupPath"] = backupPath
+            }
+            var pamLines = ["# sudo_local: managed by devmac (survives macOS updates)"]
+            if let reattachPath = pamReattach {
+                pamLines.append("auth       optional       \(reattachPath)")
+            }
+            pamLines.append("auth       sufficient     pam_tid.so")
+            let pamContent = pamLines.joined(separator: "\n")
             let finalContent = existed ? (priorContent + "\n" + pamContent + "\n") : (pamContent + "\n")
             let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sudo_local", content: finalContent, context: context)
             defer { try? context.fs.removeItem(atPath: tempPath) }
             let res = context.runner.runSudo("/usr/bin/install", ["-m", "0444", "-o", "root", "-g", "wheel", tempPath, Self.sudoLocalPath])
             guard res.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
-            }
-            var payload: [String: String] = ["existed": existed ? "true" : "false"]
-            if existed {
-                let backupPath = "\(context.backupDirectory)/sudo_local.bak"
-                try context.fs.writeString(priorContent, toPath: backupPath)
-                payload["backupPath"] = backupPath
             }
             records.append(RevertRecord(
                 ruleID: metadata.id,
@@ -337,7 +356,7 @@ public struct TCCPreflightRule: SettingRule {
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
-            status: .guided,
+            status: dryRun ? .wouldApply : .guided,
             detail: "Optional review: grant Full Disk Access only for protected folders, and Accessibility/Automation only if agents drive UI.",
             commands: ["open \"\(Self.fullDiskURL)\""],
             guidedURLs: [Self.fullDiskURL, Self.accessibilityURL, Self.automationURL],

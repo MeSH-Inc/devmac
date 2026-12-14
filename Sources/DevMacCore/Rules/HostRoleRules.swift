@@ -110,6 +110,9 @@ public struct WorkstationPowerRule: SettingRule {
             restorePayload["powernap"] = priorNap
         }
         let cmd = "sudo pmset " + args.joined(separator: " ")
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -118,9 +121,6 @@ public struct WorkstationPowerRule: SettingRule {
                 detail: "Would apply workstation AC power settings (battery untouched).",
                 commands: [cmd]
             )
-        }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         let res = context.runner.runSudo("/usr/bin/pmset", args)
         guard res.succeeded else {
@@ -159,7 +159,6 @@ public struct HighPowerModeRule: SettingRule {
 
     public func audit(context: SettingContext) -> AuditReportItem {
         let ac = PMSetParser.parseCustomAC(runner: context.runner) ?? [:]
-        let current = PMSetParser.parseCurrent(runner: context.runner)
         let capOut = context.runner.run("/usr/bin/pmset", ["-g", "cap"]).stdout
         let supported = context.hardware.supportsHighPowerMode
             || HardwareInspector.supportsHighPowerMode(pmsetCapOutput: capOut, pmsetLiveOutput: "")
@@ -171,14 +170,21 @@ public struct HighPowerModeRule: SettingRule {
                 detail: "This Mac hardware does not expose macOS High Power Mode (`highpowermode` in `pmset -g cap`)."
             )
         }
-        let mode = ac["powermode"] ?? current["powermode"]
+        guard let ac = PMSetParser.parseCustomAC(runner: context.runner),
+              let mode = ac["powermode"] else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Could not read AC `powermode` from `pmset -g custom`."
+            )
+        }
         if mode == "2" {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "AC High Power Mode is active (powermode=2).")
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "AC powermode is '\(mode ?? "0 (Automatic)")' (expected 2 = High Power).",
+            detail: "AC powermode is '\(mode)' (expected 2 = High Power).",
             remediation: "sudo pmset -c powermode 2"
         )
     }
@@ -191,14 +197,16 @@ public struct HighPowerModeRule: SettingRule {
         if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
         }
-        let ac = PMSetParser.parseCustomAC(runner: context.runner) ?? [:]
-        let prior = ac["powermode"] ?? PMSetParser.parseCurrent(runner: context.runner)["powermode"] ?? "0"
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        guard let ac = PMSetParser.parseCustomAC(runner: context.runner),
+              let prior = ac["powermode"] else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Could not read exact AC `powermode` from `pmset -g custom`; refusing to mutate without exact rollback value.")
+        }
         let cmd = "sudo pmset -c powermode 2"
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable High Power Mode on AC power (battery untouched).", commands: [cmd])
-        }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         let res = context.runner.runSudo("/usr/bin/pmset", ["-c", "powermode", "2"])
         guard res.succeeded else {
@@ -279,11 +287,11 @@ public struct HeadlessPowerResilienceRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
         let cmd = "sudo pmset " + args.joined(separator: " ")
-        if dryRun {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable AC autorestart after power failure and Wake-on-LAN.", commands: [cmd])
-        }
         guard context.allowSudo else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        if dryRun {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable AC autorestart after power failure and Wake-on-LAN.", commands: [cmd])
         }
         let res = context.runner.runSudo("/usr/bin/pmset", args)
         guard res.succeeded else {
@@ -333,11 +341,11 @@ public struct HeadlessUpdateGuardRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Unattended OS auto-reboots already disabled.")
         }
         let cmd = "sudo defaults write \(Self.domain) \(Self.key) -bool false"
-        if dryRun {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would disable unattended macOS update reboots.", commands: [cmd])
-        }
         guard context.allowSudo else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        if dryRun {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would disable unattended macOS update reboots.", commands: [cmd])
         }
         let res = RuleHelpers.writeDefaultBool(
             ruleID: metadata.id,
@@ -453,11 +461,28 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         return list.succeeded && list.stdout.localizedCaseInsensitiveContains("On")
     }
 
-    /// Inspects effective `sshd -T` config when available to verify an earlier config directive isn't overriding our drop-in.
-    private static func verifyEffectiveSSHDHardening(runner: CommandRunner) -> (checked: Bool, effective: Bool, detail: String?) {
-        let res = runner.run("/usr/sbin/sshd", ["-T"])
-        guard res.succeeded, !res.stdout.isEmpty else {
-            return (false, true, nil)
+    private enum SSHVerification {
+        case confirmed
+        case mismatched(String)
+        case unavailable(String)
+    }
+
+    private static func dropInFileMatches(fs: FileSystemProviding) -> Bool {
+        guard let existing = try? fs.readString(atPath: Self.dropInPath) else { return false }
+        return existing.contains("PasswordAuthentication no")
+            && existing.contains("KbdInteractiveAuthentication no")
+            && existing.contains("PermitRootLogin no")
+    }
+
+    /// Inspects effective `sshd -T -C ...` config to verify an earlier directive isn't overriding our drop-in.
+    private static func verifyEffectiveSSHDHardening(context: SettingContext, useSudo: Bool) -> SSHVerification {
+        let args = ["-T", "-C", "user=\(context.fs.currentUser),host=localhost,addr=127.0.0.1"]
+        let res = useSudo
+            ? context.runner.runSudo("/usr/sbin/sshd", args)
+            : context.runner.run("/usr/sbin/sshd", args)
+        guard res.succeeded, !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let reason = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .unavailable(reason.isEmpty ? "sshd -T requires root privileges to read host keys" : reason)
         }
         var map: [String: String] = [:]
         for raw in res.stdout.components(separatedBy: .newlines) {
@@ -470,9 +495,9 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         let kbdOff = map["kbdinteractiveauthentication"] == "no"
         let rootOff = map["permitrootlogin"] == "no"
         if pwOff && kbdOff && rootOff {
-            return (true, true, nil)
+            return .confirmed
         }
-        return (true, false, "Effective `sshd -T` still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ may take precedence).")
+        return .mismatched("Effective `sshd -T` still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ or /etc/ssh/sshd_config may take precedence).")
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
@@ -483,24 +508,29 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                 detail: "Remote Login (sshd) is not active; SSH hardening drop-in not needed."
             )
         }
-        if let existing = try? context.fs.readString(atPath: Self.dropInPath),
-           existing.contains("PasswordAuthentication no"),
-           existing.contains("KbdInteractiveAuthentication no"),
-           existing.contains("PermitRootLogin no") {
-            let eff = Self.verifyEffectiveSSHDHardening(runner: context.runner)
-            if eff.checked && !eff.effective {
+        if Self.dropInFileMatches(fs: context.fs) {
+            switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: false) {
+            case .confirmed:
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .configured,
+                    detail: "Update-safe SSH key-only hardening drop-in is active at \(Self.dropInPath) and verified via `sshd -T`."
+                )
+            case .mismatched(let msg):
                 return AuditReportItem(
                     metadata: metadata,
                     status: .warning,
-                    detail: "\(Self.dropInPath) exists, but is shadowed by earlier SSH config: \(eff.detail ?? "")",
+                    detail: "\(Self.dropInPath) exists, but is shadowed by earlier SSH config: \(msg)",
                     remediation: "Inspect /etc/ssh/sshd_config and earlier /etc/ssh/sshd_config.d/* files (OpenSSH uses first-match-wins)."
                 )
+            case .unavailable(let reason):
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "\(Self.dropInPath) exists, but effective SSH daemon config could not be verified without root (\(reason)).",
+                    remediation: "Run `sudo /usr/sbin/sshd -T -C user=\(context.fs.currentUser),host=localhost,addr=127.0.0.1 | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) '` to confirm no earlier config directive overrides it."
+                )
             }
-            return AuditReportItem(
-                metadata: metadata,
-                status: .configured,
-                detail: "Update-safe SSH key-only hardening drop-in is active at \(Self.dropInPath)."
-            )
         }
         guard Self.hasValidAuthorizedKeys(fs: context.fs, runner: context.runner) else {
             return AuditReportItem(
@@ -519,18 +549,39 @@ public struct HeadlessSSHHardeningRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let auditItem = audit(context: context)
-        if auditItem.status == .notApplicable {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
+        guard Self.isRemoteLoginActive(runner: context.runner) else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Remote Login (sshd) is not active; SSH hardening drop-in not needed.")
         }
-        if auditItem.status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
+        if Self.dropInFileMatches(fs: context.fs) {
+            if !dryRun && context.allowSudo {
+                switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: true) {
+                case .confirmed:
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "SSH key-only hardening drop-in at \(Self.dropInPath) verified via `sudo sshd -T`.")
+                case .mismatched(let msg):
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: "\(Self.dropInPath) exists, but is shadowed by earlier SSH config: \(msg)")
+                case .unavailable(let reason):
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: "\(Self.dropInPath) exists, but effective `sudo sshd -T` verification failed: \(reason)")
+                }
+            }
+            let item = audit(context: context)
+            if item.status == .configured {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: item.detail)
+            }
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: item.detail)
         }
-        if auditItem.status == .warning {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        guard Self.hasValidAuthorizedKeys(fs: context.fs, runner: context.runner) else {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .warning,
+                detail: "Remote Login is active, but ~/.ssh/authorized_keys is missing or failed `ssh-keygen -lf` validation — refusing to disable password auth to prevent remote lockout."
+            )
         }
 
         let cmd = "sudo install -m 0644 \(Self.dropInPath) (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no)"
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -539,9 +590,6 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                 detail: "Would install system-wide key-only SSH hardening drop-in at \(Self.dropInPath) (verified via `ssh-keygen -lf ~/.ssh/authorized_keys`; test key login in a second shell before disconnecting).",
                 commands: [cmd]
             )
-        }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
 
         do {
@@ -570,23 +618,32 @@ public struct HeadlessSSHHardeningRule: SettingRule {
                 summary: "Restore or remove \(Self.dropInPath)",
                 payload: revertPayload
             ))
-            let eff = Self.verifyEffectiveSSHDHardening(runner: context.runner)
-            if eff.checked && !eff.effective {
+            switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: true) {
+            case .confirmed:
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .applied,
+                    detail: "Installed update-safe SSH key-only hardening drop-in at \(Self.dropInPath) and verified via `sudo sshd -T`.",
+                    commands: [cmd]
+                )
+            case .mismatched(let msg):
                 return ActionOutcome(
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .warning,
-                    detail: "Installed \(Self.dropInPath), but an earlier SSH config directive shadows it: \(eff.detail ?? "")",
+                    detail: "Installed \(Self.dropInPath), but an earlier SSH config directive shadows it: \(msg)",
+                    commands: [cmd]
+                )
+            case .unavailable(let reason):
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .warning,
+                    detail: "Installed \(Self.dropInPath), but effective `sudo sshd -T` verification could not run: \(reason)",
                     commands: [cmd]
                 )
             }
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .applied,
-                detail: "Installed update-safe SSH key-only hardening drop-in at \(Self.dropInPath).",
-                commands: [cmd]
-            )
         } catch {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
         }

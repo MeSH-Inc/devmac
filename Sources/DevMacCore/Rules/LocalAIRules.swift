@@ -77,7 +77,18 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Unsafe or unsupported RAM tier for GPU wired limit.")
         }
 
-        let prior = RuleHelpers.readSysctl("iogpu.wired_limit_mb", runner: context.runner) ?? "0"
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        guard let prior = RuleHelpers.readSysctl("iogpu.wired_limit_mb", runner: context.runner),
+              Int(prior) != nil else {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not read exact current `iogpu.wired_limit_mb` via sysctl; refusing to mutate without exact rollback value."
+            )
+        }
         let cmds = [
             "sudo install -m 0644 \(Self.launchDaemonPath)",
             "sudo launchctl bootstrap system \(Self.launchDaemonPath)",
@@ -92,16 +103,15 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 commands: cmds
             )
         }
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
-        }
 
         do {
             let existed = context.fs.fileExists(atPath: Self.launchDaemonPath)
+            let priorLoaded = context.runner.run("/bin/launchctl", ["print", "system/\(Self.launchDaemonLabel)"]).succeeded
             var revertPayload: [String: String] = [
                 "path": Self.launchDaemonPath,
                 "label": Self.launchDaemonLabel,
                 "existed": existed ? "true" : "false",
+                "priorLoaded": priorLoaded ? "true" : "false",
                 "restoreSysctl": "iogpu.wired_limit_mb=\(prior)",
             ]
             if existed {
@@ -162,22 +172,39 @@ public struct LocalAIModelOffloadRule: SettingRule {
 
     public init() {}
 
+    private func renderBody(context: SettingContext) -> (body: String, activeRoot: String, localModels: String) {
+        let extModels = context.externalVolumePath.map { "\($0)/devmac-models.noindex" }
+        let localModels = "\(context.localBuildRoot)/models"
+        let activeRoot = extModels ?? localModels
+        let body = RuleHelpers.renderMountAwareEnv(
+            rootVarName: "_DEVMAC_MODELS_ROOT",
+            externalRoot: extModels,
+            localFallbackRoot: localModels,
+            exports: [
+                ("OLLAMA_MODELS", "ollama"),
+                ("HF_HUB_CACHE", "huggingface-hub"),
+            ],
+            for: context.detectedShell
+        )
+        return (body, activeRoot, localModels)
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
-        let targetRoot = context.preferredModelsRoot
-        let configured = RuleHelpers.shellEnvContains(section: "local-ai-models", expectedSubstring: targetRoot, context: context)
-            && RuleHelpers.shellEnvContains(section: "local-ai-models", expectedSubstring: "HF_HUB_CACHE", context: context)
-            && RuleHelpers.shellEnvContains(section: "local-ai-models", expectedSubstring: "OLLAMA_MODELS", context: context)
-        if configured {
+        let (expectedBody, activeRoot, localModels) = renderBody(context: context)
+        let configured = RuleHelpers.shellEnvSectionMatches(section: "local-ai-models", expectedBody: expectedBody, preFormatted: true, context: context)
+        let localTMExcluded = !context.fs.isDirectory(atPath: localModels)
+            || context.runner.run("/usr/bin/tmutil", ["isexcluded", localModels]).stdout.contains("[Excluded]")
+        if configured && localTMExcluded {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
-                detail: "Mount-aware OLLAMA_MODELS & HF_HUB_CACHE routed to \(targetRoot) (HF auth token remains local)."
+                detail: "Mount-aware OLLAMA_MODELS & HF_HUB_CACHE routed to \(activeRoot) (HF auth token remains local)."
             )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Local AI model weight paths (OLLAMA_MODELS, HF_HUB_CACHE) not yet routed to \(targetRoot).",
+            detail: "Local AI model weight paths (OLLAMA_MODELS, HF_HUB_CACHE) need configuration for \(activeRoot).",
             remediation: "Run `devmac apply --local-ai` (optionally with `--ext-volume /Volumes/<APFS>`)."
         )
     }
@@ -191,20 +218,7 @@ public struct LocalAIModelOffloadRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
             }
         }
-        let extModels = context.externalVolumePath.map { "\($0)/devmac-models.noindex" }
-        let localModels = "\(context.localBuildRoot)/models"
-        let activeRoot = extModels ?? localModels
-
-        let body = RuleHelpers.renderMountAwareEnv(
-            rootVarName: "_DEVMAC_MODELS_ROOT",
-            externalRoot: extModels,
-            localFallbackRoot: localModels,
-            exports: [
-                ("OLLAMA_MODELS", "ollama"),
-                ("HF_HUB_CACHE", "huggingface-hub"),
-            ],
-            for: context.detectedShell
-        )
+        let (body, activeRoot, localModels) = renderBody(context: context)
         let cmds = ["Write mount-aware OLLAMA_MODELS & HF_HUB_CACHE to \(context.shellEnvFile) (\(activeRoot))"]
         if dryRun {
             return ActionOutcome(
@@ -218,25 +232,34 @@ public struct LocalAIModelOffloadRule: SettingRule {
         do {
             try context.fs.createDirectory(atPath: "\(activeRoot)/ollama")
             try context.fs.createDirectory(atPath: "\(activeRoot)/huggingface-hub")
-            _ = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "local-ai-models",
-                body: body,
-                preFormatted: true,
-                context: context,
-                dryRun: false,
-                records: &records
-            )
+            if !RuleHelpers.shellEnvSectionMatches(section: "local-ai-models", expectedBody: body, preFormatted: true, context: context) {
+                _ = try RuleHelpers.upsertShellEnvSection(
+                    ruleID: metadata.id,
+                    section: "local-ai-models",
+                    body: body,
+                    preFormatted: true,
+                    context: context,
+                    dryRun: false,
+                    records: &records
+                )
+            }
             try context.fs.createDirectory(atPath: localModels)
             if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localModels]).stdout.contains("[Excluded]") {
-                if context.runner.run("/usr/bin/tmutil", ["addexclusion", localModels]).succeeded {
-                    records.append(RevertRecord(
+                let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", localModels])
+                guard res.succeeded else {
+                    return ActionOutcome(
                         ruleID: metadata.id,
-                        kind: .tmutilRemoveExclusions,
-                        summary: "Remove Time Machine exclusion on \(localModels)",
-                        payload: ["paths": localModels]
-                    ))
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Configured model offload env, but `tmutil addexclusion \(localModels)` failed: \(res.stderr.isEmpty ? res.stdout : res.stderr)"
+                    )
                 }
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .tmutilRemoveExclusions,
+                    summary: "Remove Time Machine exclusion on \(localModels)",
+                    payload: ["paths": localModels]
+                ))
             }
             return ActionOutcome(
                 ruleID: metadata.id,

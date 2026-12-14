@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import DevMacCore
 
@@ -99,6 +100,10 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         return exists && isDir.boolValue
     }
 
+    func isSymlink(atPath path: String) -> Bool {
+        (try? fm.destinationOfSymbolicLink(atPath: mapPath(path))) != nil
+    }
+
     func isWritable(atPath path: String) -> Bool {
         fm.isWritableFile(atPath: mapPath(path))
     }
@@ -111,19 +116,25 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         try Data(contentsOf: URL(fileURLWithPath: mapPath(path)))
     }
 
-    func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {
+    private func resolveWriteTarget(_ path: String) -> URL {
         let mapped = mapPath(path)
-        let url = URL(fileURLWithPath: mapped)
+        if (try? fm.destinationOfSymbolicLink(atPath: mapped)) != nil {
+            return URL(fileURLWithPath: mapped).resolvingSymlinksInPath()
+        }
+        return URL(fileURLWithPath: mapped)
+    }
+
+    func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {
+        let url = resolveWriteTarget(path)
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)
         if let perms = posixPermissions {
-            try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: mapped)
+            try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: url.path)
         }
     }
 
     func writeData(_ data: Data, toPath path: String) throws {
-        let mapped = mapPath(path)
-        let url = URL(fileURLWithPath: mapped)
+        let url = resolveWriteTarget(path)
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
@@ -141,6 +152,35 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         if fm.fileExists(atPath: mapped) {
             try fm.removeItem(atPath: mapped)
         }
+    }
+
+    func removeRegularFile(atPath path: String) throws {
+        let mapped = mapPath(path)
+        var st = stat()
+        guard lstat(mapped, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            throw NSError(domain: "DevMacCore", code: 21, userInfo: [NSLocalizedDescriptionKey: "Refusing to delete directory '\(path)' where a regular file was expected."])
+        }
+        if unlink(mapped) != 0 && errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    func removeEmptyDirectory(atPath path: String) throws -> Bool {
+        let mapped = mapPath(path)
+        if rmdir(mapped) == 0 {
+            return true
+        }
+        if errno == ENOTEMPTY || errno == EEXIST {
+            return false
+        }
+        if errno == ENOENT {
+            return true
+        }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
 
     func listDirectory(atPath path: String) -> [String] {

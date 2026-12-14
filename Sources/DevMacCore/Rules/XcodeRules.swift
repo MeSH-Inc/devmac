@@ -130,9 +130,13 @@ public struct XcodeDerivedDataRule: SettingRule {
         }
 
         var excluded: [String] = []
+        var tmErrors: [String] = []
         for path in tmMissing {
-            if context.runner.run("/usr/bin/tmutil", ["addexclusion", path]).succeeded {
+            let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", path])
+            if res.succeeded {
                 excluded.append(path)
+            } else {
+                tmErrors.append("\(path): \(res.stderr.isEmpty ? res.stdout : res.stderr)")
             }
         }
         if !excluded.isEmpty {
@@ -142,6 +146,15 @@ public struct XcodeDerivedDataRule: SettingRule {
                 summary: "Remove Time Machine exclusions from Xcode/SwiftPM caches",
                 payload: ["paths": excluded.joined(separator: "\n")]
             ))
+        }
+        if !tmErrors.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Configured DerivedData, but failed excluding \(tmErrors.count) Xcode cache dir(s) from Time Machine: \(tmErrors.joined(separator: "; "))",
+                commands: cmds
+            )
         }
 
         return ActionOutcome(

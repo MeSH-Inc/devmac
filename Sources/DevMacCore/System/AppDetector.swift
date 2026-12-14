@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct DetectedApp: Codable, Sendable, Equatable {
@@ -113,19 +114,22 @@ public enum AppDetector {
         return existing
     }
 
-    /// Cache & build roots safe to exclude from Time Machine (excludes user source code repos!).
+    /// Cache & build roots safe to exclude from Time Machine (excludes user source code repos
+    /// and preserves ~/.cargo/config.toml, ~/.cargo/credentials.toml, and ~/.gradle/gradle.properties).
     public static func detectTimeMachineCacheDirectories(fs: FileSystemProviding) -> [String] {
         let candidates = [
             "~/DevBuild.noindex",
             "~/Library/Developer/Xcode/DerivedData",
             "~/Library/Developer/CoreSimulator/Caches",
-            "~/.cargo",
+            "~/.cargo/registry",
+            "~/.cargo/git",
             "~/.rustup",
             "~/.npm",
             "~/.pnpm-store",
             "~/.yarn",
             "~/.cache",
-            "~/.gradle",
+            "~/.gradle/caches",
+            "~/.gradle/wrapper",
             "~/go/pkg",
             "~/Library/Caches/ms-playwright",
             "~/Library/Caches/Homebrew",
@@ -145,10 +149,27 @@ public enum AppDetector {
         return existing
     }
 
-    /// Returns the most likely primary source workspace root(s) for SCCACHE_BASEDIRS.
+    /// Returns the most likely primary source workspace root(s) for SCCACHE_BASEDIRS and git maintenance,
+    /// deduplicating case-insensitive APFS aliases (e.g. `~/projects` vs `~/Projects`) and symlinks via `(dev, ino)`.
     public static func detectWorkspaceRoots(fs: FileSystemProviding) -> [String] {
         let candidates = ["~/Developer", "~/apps", "~/src", "~/code", "~/projects", "~/Projects", "~/workspace", "~/work"]
-        return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
+        var roots: [String] = []
+        var seenIDs = Set<String>()
+        for raw in candidates {
+            let expanded = fs.expandTilde(raw)
+            guard fs.isDirectory(atPath: expanded) else { continue }
+            var st = stat()
+            let key: String
+            if stat(expanded, &st) == 0 {
+                key = "\(st.st_dev):\(st.st_ino)"
+            } else {
+                key = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+            }
+            if seenIDs.insert(key).inserted {
+                roots.append(expanded)
+            }
+        }
+        return roots
     }
 
     /// Auto-detects installed Layer 2 toolchains so `devmac wizard` highlights relevant packs upfront.

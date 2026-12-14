@@ -11,6 +11,7 @@ public enum RevertActionKind: String, Codable, Sendable {
     case tmutilRemoveExclusions = "tmutil-remove-exclusions"
     case tmutilRemoveVolumeExclusion = "tmutil-remove-volume-exclusion"
     case devToolsSecurityRestore = "devtools-security-restore"
+    case groupMembershipRestore = "group-membership-restore"
     case sudoLocalRestore = "sudo-local-restore"
     case sudoFileRestore = "sudo-file-restore"
     case launchDaemonRemove = "launch-daemon-remove"
@@ -23,7 +24,7 @@ public struct RevertRecord: Codable, Sendable, Equatable {
     public let ruleID: String
     public let kind: RevertActionKind
     public let summary: String
-    public let payload: [String: String]
+    public var payload: [String: String]
 
     public init(
         ruleID: String,
@@ -49,7 +50,9 @@ public struct StateReceipt: Codable, Sendable, Equatable {
     public let enabledModules: [OptInModule]
     public let macOSVersion: String
     public let backupDirectory: String
-    public let records: [RevertRecord]
+    public var records: [RevertRecord]
+    /// Zero-based indices into `records` that have already been reverted cleanly (prevents replaying completed steps on retry).
+    public var completedRecordIndices: [Int]
     public var revertedAtISO8601: String?
 
     public var isReverted: Bool {
@@ -66,6 +69,7 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         case macOSVersion
         case backupDirectory
         case records
+        case completedRecordIndices
         case revertedAtISO8601
     }
 
@@ -78,6 +82,7 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         macOSVersion: String,
         backupDirectory: String,
         records: [RevertRecord],
+        completedRecordIndices: [Int] = [],
         revertedAtISO8601: String? = nil
     ) {
         self.schemaVersion = Self.currentSchemaVersion
@@ -89,6 +94,7 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         self.macOSVersion = macOSVersion
         self.backupDirectory = backupDirectory
         self.records = records
+        self.completedRecordIndices = completedRecordIndices
         self.revertedAtISO8601 = revertedAtISO8601
     }
 
@@ -112,6 +118,7 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         self.macOSVersion = try c.decode(String.self, forKey: .macOSVersion)
         self.backupDirectory = try c.decode(String.self, forKey: .backupDirectory)
         self.records = try c.decode([RevertRecord].self, forKey: .records)
+        self.completedRecordIndices = try c.decodeIfPresent([Int].self, forKey: .completedRecordIndices) ?? []
         self.revertedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .revertedAtISO8601)
     }
 }

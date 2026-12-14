@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum DetectedShell: String, Sendable, Equatable {
     case zsh
@@ -14,8 +15,27 @@ public enum DetectedShell: String, Sendable, Equatable {
 }
 
 public enum DefaultsReadResult: Sendable, Equatable {
-    case present(String)
+    case present(value: String, plistType: String?)
     case absent
+    case unreadable(String)
+}
+
+public enum ExistingUTF8ReadResult: Sendable, Equatable {
+    case absent
+    case content(String)
+    case unreadable(String)
+}
+
+public enum PersistedGoEnvResult: Sendable, Equatable {
+    case present(value: String, goEnvPath: String)
+    case absent(goEnvPath: String)
+    case disabled
+    case unreadable(String)
+}
+
+public enum PersistedGoEnvMapResult: Sendable, Equatable {
+    case values(goEnvPath: String, map: [String: String])
+    case disabled
     case unreadable(String)
 }
 
@@ -58,13 +78,16 @@ public struct SettingContext: Sendable {
         self.role = role
         self.preset = preset
 
-        let resolvedExt = externalVolumePath ?? rustOptions.externalVolumePath
+        let rawExt = externalVolumePath ?? rustOptions.externalVolumePath
+        let resolvedExt = rawExt.map { RuleHelpers.normalizeMountPath($0) }
         self.externalVolumePath = resolvedExt
         self.gpuWiredLimitGiB = gpuWiredLimitGiB
 
         var mergedRust = rustOptions
         if mergedRust.externalVolumePath == nil, let resolvedExt {
             mergedRust.externalVolumePath = resolvedExt
+        } else if let rExt = mergedRust.externalVolumePath {
+            mergedRust.externalVolumePath = RuleHelpers.normalizeMountPath(rExt)
         }
         self.rustOptions = mergedRust
 
@@ -73,7 +96,6 @@ public struct SettingContext: Sendable {
         self.noShellRC = noShellRC
 
         var modules = enabledModules.subtracting(HostRole.allRoleModules).union(role.impliedModules)
-        // Preserve explicit workstation/headless only if caller passed them directly with default .laptop role (e.g. unit tests)
         if role == .laptop {
             modules.formUnion(enabledModules.intersection(HostRole.allRoleModules))
         }
@@ -111,7 +133,7 @@ public struct SettingContext: Sendable {
         switch detectedShell {
         case .zsh: return fs.expandTilde("~/.zshrc")
         case .bash: return fs.expandTilde("~/.bash_profile")
-        case .fish: return nil // fish auto-loads ~/.config/fish/conf.d/*.fish natively
+        case .fish: return nil
         }
     }
 
@@ -127,7 +149,6 @@ public struct SettingContext: Sendable {
         fs.expandTilde("~/DevBuild.noindex")
     }
 
-    /// Preferred cache root (external APFS volume if configured, else local Spotlight-excluded ~/DevBuild.noindex/cache).
     public var preferredCacheRoot: String {
         if let ext = externalVolumePath {
             return "\(ext)/devmac-cache.noindex"
@@ -135,7 +156,6 @@ public struct SettingContext: Sendable {
         return "\(localBuildRoot)/cache"
     }
 
-    /// Preferred build root (external APFS volume if configured, else local ~/DevBuild.noindex).
     public var preferredBuildRoot: String {
         if let ext = externalVolumePath {
             return "\(ext)/devmac-build.noindex"
@@ -143,7 +163,6 @@ public struct SettingContext: Sendable {
         return localBuildRoot
     }
 
-    /// Preferred model weight root (external APFS volume if configured, else local ~/DevBuild.noindex/models).
     public var preferredModelsRoot: String {
         if let ext = externalVolumePath {
             return "\(ext)/devmac-models.noindex"
@@ -151,7 +170,6 @@ public struct SettingContext: Sendable {
         return "\(localBuildRoot)/models"
     }
 
-    /// Preferred agent worktrees root (external APFS volume if configured, else ~/Worktrees.noindex).
     public var preferredWorktreesRoot: String {
         if let ext = externalVolumePath {
             return "\(ext)/devmac-worktrees.noindex"
@@ -169,6 +187,20 @@ public protocol SettingRule: Sendable {
 // MARK: - Shared Helpers for Rules
 
 public enum RuleHelpers {
+    public static func normalizeMountPath(_ raw: String) -> String {
+        guard raw.count > 1 else { return raw }
+        var s = raw
+        while s.count > 1 && s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    public static func sha256Hex(of data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Escapes a literal string for safe inclusion inside POSIX double quotes (`"..."`).
     public static func shellDoubleQuoted(_ raw: String) -> String {
         var out = ""
@@ -191,7 +223,6 @@ public enum RuleHelpers {
     }
 
     /// Escapes a literal string for safe inclusion inside Fish single quotes (`'...'`).
-    /// In Fish, only `\` and `'` are special inside single quotes.
     public static func fishSingleQuoted(_ raw: String) -> String {
         var out = ""
         for ch in raw {
@@ -219,7 +250,7 @@ public enum RuleHelpers {
         return "\"\(out)\""
     }
 
-    /// Serializes a property list dictionary cleanly via `PropertyListSerialization` (prevents XML injection/malformed entities).
+    /// Serializes a property list dictionary cleanly via `PropertyListSerialization`.
     public static func encodeXMLPlist(_ dictionary: [String: Any]) throws -> String {
         let data = try PropertyListSerialization.data(fromPropertyList: dictionary, format: .xml, options: 0)
         guard let str = String(data: data, encoding: .utf8) else {
@@ -228,8 +259,23 @@ public enum RuleHelpers {
         return str
     }
 
-    /// Creates a temporary file inside a user-private `0700` directory (`~/.config/devmac/tmp`)
-    /// rather than world-writable `/tmp`, preventing symlink/TOCTOU risks before `sudo install`.
+    /// Reads an existing UTF-8 file, distinguishing missing (`nil`) from unreadable/non-UTF-8 (throws!).
+    public static func readExistingUTF8OrNil(atPath path: String, fs: FileSystemProviding) throws -> String? {
+        guard fs.fileExists(atPath: path) else { return nil }
+        return try fs.readString(atPath: path)
+    }
+
+    /// Non-throwing structured reader that distinguishes absent vs UTF-8 content vs unreadable/non-UTF-8 file.
+    public static func inspectExistingUTF8(atPath path: String, fs: FileSystemProviding) -> ExistingUTF8ReadResult {
+        guard fs.fileExists(atPath: path) else { return .absent }
+        do {
+            return .content(try fs.readString(atPath: path))
+        } catch {
+            return .unreadable("Existing file \(path) could not be decoded as UTF-8: \(error.localizedDescription)")
+        }
+    }
+
+    /// Creates a temporary file inside a user-private `0700` directory (`~/.config/devmac/tmp`).
     public static func writePrivateTempFile(
         prefix: String,
         content: String,
@@ -259,9 +305,19 @@ public enum RuleHelpers {
         path: String,
         context: SettingContext,
         records: inout [RevertRecord],
-        summary: String
+        summary: String,
+        managedSection: String? = nil
     ) throws {
-        if records.contains(where: { $0.kind == .restoreFile && $0.payload["path"] == path }) {
+        if let existingIdx = records.firstIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path }) {
+            if let managedSection {
+                var sections = (records[existingIdx].payload["managedSection"] ?? "")
+                    .split(separator: ",")
+                    .map(String.init)
+                if !sections.contains(managedSection) {
+                    sections.append(managedSection)
+                    records[existingIdx].payload["managedSection"] = sections.joined(separator: ",")
+                }
+            }
             return
         }
         let existed = context.fs.fileExists(atPath: path)
@@ -269,6 +325,9 @@ public enum RuleHelpers {
             "path": path,
             "existed": existed ? "true" : "false",
         ]
+        if let managedSection {
+            payload["managedSection"] = managedSection
+        }
         if existed {
             let safeName = path
                 .replacingOccurrences(of: "/", with: "__")
@@ -284,6 +343,43 @@ public enum RuleHelpers {
             summary: summary,
             payload: payload
         ))
+    }
+
+    /// Records the post-apply SHA-256 digest of a file into its `.restoreFile` receipt record so revert
+    /// never silently destroys edits made by the user after apply.
+    public static func finalizeFileSnapshot(
+        path: String,
+        context: SettingContext,
+        records: inout [RevertRecord]
+    ) {
+        guard let idx = records.lastIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path }),
+              let data = try? context.fs.readData(atPath: path) else {
+            return
+        }
+        records[idx].payload["postApplySHA256"] = sha256Hex(of: data)
+    }
+
+    /// Writes a user file with pre-write backup AND post-write SHA-256 fingerprint recorded in `records`.
+    public static func writeManagedFile(
+        ruleID: String,
+        path: String,
+        content: String,
+        posixPermissions: Int? = nil,
+        managedSection: String? = nil,
+        summary: String,
+        context: SettingContext,
+        records: inout [RevertRecord]
+    ) throws {
+        try snapshotFileForRevert(
+            ruleID: ruleID,
+            path: path,
+            context: context,
+            records: &records,
+            summary: summary,
+            managedSection: managedSection
+        )
+        try context.fs.writeString(content, toPath: path, posixPermissions: posixPermissions)
+        finalizeFileSnapshot(path: path, context: context, records: &records)
     }
 
     /// Converts simple POSIX `export KEY="VALUE"` lines into fish `set -gx KEY "VALUE"` when shell == .fish.
@@ -306,9 +402,7 @@ public enum RuleHelpers {
         }.joined(separator: "\n")
     }
 
-    /// Renders a mount-aware shell block that uses `externalRoot` when mounted and silently falls back
-    /// to `localFallbackRoot` when unplugged. Uses literal quoting for spaces/special chars and declares
-    /// Fish variables in the outer scope (avoiding `if`-block scope loss).
+    /// Renders a mount-aware shell block using literal quoting and outer-scope Fish variables.
     public static func renderMountAwareEnv(
         rootVarName: String,
         externalRoot: String?,
@@ -344,7 +438,6 @@ public enum RuleHelpers {
             }
         case .fish:
             let localLit = fishSingleQuoted(localFallbackRoot)
-            // Declare in outer scope BEFORE conditional so `set` inside `if ... end` persists after `end`!
             lines.append("set -l \(rootVarName) \(localLit)")
             if let ext = externalRoot {
                 let extLit = fishSingleQuoted(ext)
@@ -366,6 +459,32 @@ public enum RuleHelpers {
         return lines.joined(separator: "\n")
     }
 
+    /// Checks whether a named managed shell section matches the exact expected rendered body (prevents stale drift!).
+    public static func shellEnvSectionMatches(
+        section: String,
+        expectedBody: String,
+        preFormatted: Bool = false,
+        context: SettingContext
+    ) -> Bool {
+        guard let env = try? context.fs.readString(atPath: context.shellEnvFile),
+              let existingBody = ManagedBlock.extract(section: section, from: env) else {
+            return false
+        }
+        let desired = (preFormatted ? expectedBody : renderShellBody(posixLines: expectedBody, for: context.detectedShell))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard existingBody.trimmingCharacters(in: .whitespacesAndNewlines) == desired else {
+            return false
+        }
+        if context.noShellRC || context.shellRCFile == nil {
+            return true
+        }
+        if let rcFile = context.shellRCFile,
+           let rc = try? context.fs.readString(atPath: rcFile) {
+            return ManagedBlock.contains(section: "shell", in: rc)
+        }
+        return false
+    }
+
     /// Updates a named section in `~/.config/devmac/env.{zsh,sh}` (or fish conf.d)
     /// and hooks `~/.zshrc` / `~/.bash_profile` unless `context.noShellRC` is set.
     public static func upsertShellEnvSection(
@@ -381,7 +500,7 @@ public enum RuleHelpers {
         let formattedBody = preFormatted ? body : renderShellBody(posixLines: body, for: shell)
         let envFile = context.shellEnvFile
 
-        let existingEnv = (try? context.fs.readString(atPath: envFile)) ?? """
+        let existingEnv = try readExistingUTF8OrNil(atPath: envFile, fs: context.fs) ?? """
         # Managed by devmac — safe to inspect, reverted via `devmac revert`
         """
         let updatedEnv = ManagedBlock.upsert(section: section, body: formattedBody, in: existingEnv)
@@ -390,7 +509,7 @@ public enum RuleHelpers {
         var rcChanged = false
         var updatedRC = ""
         if !context.noShellRC, let rcFile = context.shellRCFile {
-            let existingRC = (try? context.fs.readString(atPath: rcFile)) ?? ""
+            let existingRC = try readExistingUTF8OrNil(atPath: rcFile, fs: context.fs) ?? ""
             let envRel = shell == .bash ? "$HOME/.config/devmac/env.sh" : "$HOME/.config/devmac/env.zsh"
             let hookBody = """
             # Load devmac developer environment settings
@@ -409,29 +528,30 @@ public enum RuleHelpers {
         }
 
         if envChanged {
-            try snapshotFileForRevert(
+            try writeManagedFile(
                 ruleID: ruleID,
                 path: envFile,
+                content: updatedEnv,
+                managedSection: section,
+                summary: "Restore \(envFile)",
                 context: context,
-                records: &records,
-                summary: "Restore \(envFile)"
+                records: &records
             )
-            try context.fs.writeString(updatedEnv, toPath: envFile)
         }
         if rcChanged, let rcFile = context.shellRCFile {
-            try snapshotFileForRevert(
+            try writeManagedFile(
                 ruleID: ruleID,
                 path: rcFile,
+                content: updatedRC,
+                managedSection: "shell",
+                summary: "Restore \(rcFile)",
                 context: context,
-                records: &records,
-                summary: "Restore \(rcFile)"
+                records: &records
             )
-            try context.fs.writeString(updatedRC, toPath: rcFile)
         }
         return true
     }
 
-    /// Checks strictly inside the named managed section of `context.shellEnvFile` (never matches unrelated sections).
     public static func shellEnvContains(section: String, expectedSubstring: String, context: SettingContext) -> Bool {
         guard let env = try? context.fs.readString(atPath: context.shellEnvFile),
               let sectionBody = ManagedBlock.extract(section: section, from: env) else {
@@ -450,8 +570,6 @@ public enum RuleHelpers {
         return false
     }
 
-    /// Checks whether an environment setting is already active either in the live process environment,
-    /// modular `~/.config/zsh/conf.d/*.zsh`, `~/.config/fish/conf.d/*.fish`, or devmac's named managed section.
     public static func isEnvConfigured(
         varName: String,
         expectedSubstring: String,
@@ -482,24 +600,52 @@ public enum RuleHelpers {
         return false
     }
 
-    /// Reads the persisted per-user Go env file (`go env GOENV`) rather than effective defaults or shell env vars.
-    public static func readPersistedGoEnv(key: String, goBin: String, runner: CommandRunner, fs: FileSystemProviding) -> String? {
-        let goEnvPathRes = runner.run(goBin, ["env", "GOENV"])
-        let goEnvPath = goEnvPathRes.succeeded
-            ? goEnvPathRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            : fs.expandTilde("~/Library/Application Support/go/env")
-        guard !goEnvPath.isEmpty, let content = try? fs.readString(atPath: goEnvPath) else {
-            return nil
+    /// Reads ONLY persisted per-user Go configuration from `go env GOENV` (never shell-inherited env values).
+    public static func inspectPersistedGoEnv(goBin: String, runner: CommandRunner, fs: FileSystemProviding) -> PersistedGoEnvMapResult {
+        if let envGoEnv = fs.environmentVariable("GOENV"), envGoEnv.lowercased() == "off" {
+            return .disabled
         }
+        let goEnvPathRes = runner.run(goBin, ["env", "GOENV"])
+        guard goEnvPathRes.succeeded else {
+            return .unreadable("Could not resolve GOENV path via `go env GOENV`")
+        }
+        let goEnvPath = goEnvPathRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if goEnvPath.isEmpty || goEnvPath.lowercased() == "off" {
+            return .disabled
+        }
+        guard fs.fileExists(atPath: goEnvPath) else {
+            return .values(goEnvPath: goEnvPath, map: [:])
+        }
+        guard let content = try? fs.readString(atPath: goEnvPath) else {
+            return .unreadable("Could not read GOENV file at \(goEnvPath)")
+        }
+        var map: [String: String] = [:]
         for raw in content.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
             let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-            if k == key {
-                return String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            var v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if (v.hasPrefix("'") && v.hasSuffix("'")) || (v.hasPrefix("\"") && v.hasSuffix("\"")), v.count >= 2 {
+                v = String(v.dropFirst().dropLast())
             }
+            map[k] = v
         }
-        return nil
+        return .values(goEnvPath: goEnvPath, map: map)
+    }
+
+    /// Reads a single key from persisted `go env GOENV` configuration.
+    public static func inspectPersistedGoEnv(key: String, goBin: String, runner: CommandRunner, fs: FileSystemProviding) -> PersistedGoEnvResult {
+        switch inspectPersistedGoEnv(goBin: goBin, runner: runner, fs: fs) {
+        case .disabled:
+            return .disabled
+        case .unreadable(let err):
+            return .unreadable(err)
+        case .values(let goEnvPath, let map):
+            if let val = map[key] {
+                return .present(value: val, goEnvPath: goEnvPath)
+            }
+            return .absent(goEnvPath: goEnvPath)
+        }
     }
 
     /// Resolves a usable `git` binary, respecting Xcode CLT so Apple's `/usr/bin/git` stub is never invoked without CLT.
@@ -521,7 +667,17 @@ public enum RuleHelpers {
     public static func inspectDefault(domain: String, key: String, runner: CommandRunner) -> DefaultsReadResult {
         let res = runner.run("/usr/bin/defaults", ["read", domain, key])
         if res.succeeded {
-            return .present(res.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+            let val = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let typeRes = runner.run("/usr/bin/defaults", ["read-type", domain, key])
+            var detectedType: String? = nil
+            if typeRes.succeeded {
+                let lower = typeRes.stdout.lowercased()
+                if lower.contains("boolean") { detectedType = "bool" }
+                else if lower.contains("integer") { detectedType = "int" }
+                else if lower.contains("float") || lower.contains("real") { detectedType = "float" }
+                else if lower.contains("string") { detectedType = "string" }
+            }
+            return .present(value: val, plistType: detectedType)
         }
         let err = res.stderr.lowercased()
         if err.contains("does not exist") || err.contains("not found") || err.contains("missing") || err.isEmpty {
@@ -531,7 +687,7 @@ public enum RuleHelpers {
     }
 
     public static func readDefault(domain: String, key: String, runner: CommandRunner) -> String? {
-        if case .present(let val) = inspectDefault(domain: domain, key: key, runner: runner) {
+        if case .present(let val, _) = inspectDefault(domain: domain, key: key, runner: runner) {
             return val
         }
         return nil
@@ -556,10 +712,15 @@ public enum RuleHelpers {
             return CommandResult(exitCode: 1, stdout: "", stderr: "Refusing to overwrite unreadable default \(domain) \(key): \(msg)")
         }
         let priorString: String
+        var priorType: String? = nil
         switch priorState {
-        case .present(let v): priorString = v
-        case .absent: priorString = "__ABSENT__"
-        case .unreadable: priorString = "__ABSENT__"
+        case .present(let v, let t):
+            priorString = v
+            priorType = t
+        case .absent:
+            priorString = "__ABSENT__"
+        case .unreadable:
+            priorString = "__ABSENT__"
         }
 
         let args = ["write", domain, key, "-\(type)", serializedValue]
@@ -573,6 +734,7 @@ public enum RuleHelpers {
                 "type": type,
                 "prior": priorString,
             ]
+            if let priorType { payload["priorType"] = priorType }
             if useSudo { payload["sudo"] = "true" }
             records.append(RevertRecord(
                 ruleID: ruleID,

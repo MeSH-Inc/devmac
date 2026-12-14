@@ -76,15 +76,21 @@ public struct TimeMachineExclusionsRule: SettingRule {
                 payload: ["paths": excluded.joined(separator: "\n")]
             ))
         }
-        if !errors.isEmpty && excluded.isEmpty {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: errors.joined(separator: "; "))
+        if !errors.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Excluded \(excluded.count) dir(s), failed on \(errors.count): \(errors.joined(separator: "; "))",
+                commands: cmds,
+                suggestedItems: excluded
+            )
         }
-        let suffix = errors.isEmpty ? "" : " (\(errors.count) failed)"
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: .applied,
-            detail: "Excluded \(excluded.count) cache/build directories from Time Machine\(suffix).",
+            detail: "Excluded \(excluded.count) cache/build directories from Time Machine.",
             commands: cmds,
             suggestedItems: excluded
         )

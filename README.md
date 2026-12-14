@@ -65,10 +65,10 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 | `devmac receipts` | List saved apply receipts and their active/reverted state |
 | `devmac list` | Tabulate rules, 3 optional layers, explicit tradeoffs & preset expansions (`--all` shows the full 59-rule matrix) |
 | `devmac volumes` | Inspect mounted external drives for APFS qualification (rejects ExFAT/FAT32 and read-only drives) |
-| `devmac ext <status\|pause\|resume>` | Inspect or atomically pause/resume all external APFS offload bindings (Cargo, Xcode, sccache, Go) when unplugging a MacBook |
-| `devmac rust <status\|pause\|resume>` | Inspect Rust routing and `sccache` telemetry, or pause/resume external SSD `build-dir` |
+| `devmac ext <status\|pause\|resume>` | Inspect or incrementally pause/resume persistent external APFS offload bindings (Cargo, Xcode, sccache, Go) with UUID verification when unplugging a MacBook |
+| `devmac rust <status\|pause\|resume>` | Inspect Rust routing and `sccache` telemetry, or pause/resume external SSD bindings (delegates to unified `ext` lifecycle) |
 | `devmac disk-audit` | Read-only breakdown of APFS local snapshots, boot free-space headroom, build caches, simulators, AVDs, container VMs & AI models |
-| `devmac gc [--dry-run\|--apply]` | Strictly disposable cache pruning (`uv`, `pnpm`, `cargo-sweep`); defaults to `--dry-run` (add `--include-extended` for `brew cleanup` / unavailable Xcode simulators) |
+| `devmac gc [--dry-run\|--apply]` | Strictly disposable cache pruning (`uv`, `pnpm store`); defaults to `--dry-run` (add `--include-extended` for `brew cleanup` / unavailable Xcode simulators) |
 | `devmac ack [<rule-id>\|--clear]` | Acknowledge completed manual GUI checks (`security.dev-tools`, `spotlight.privacy-guide`) |
 | `devmac open-panes [pane]` | Open System Settings panes (`spotlight --copy --reveal`, `devtools`, `local-network`, `fda`, `accessibility`, `automation`, `all`) |
 | `devmac unquarantine <path>...` | Recursively strip `com.apple.quarantine` from downloaded tools or fixtures |
@@ -100,7 +100,7 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 
 | Flag | Rules | Purpose & Tradeoff |
 |---|---|---|
-| `--ext-volume /Volumes/<APFS>` | `ext.volume-prep` | Shared external APFS SSD offload (rejects ExFAT/FAT32/NTFS & `<10 GiB` free), creates `.noindex` layout for builds/caches/models/worktrees, disables Spotlight & Time Machine on the volume. Shell env caches auto-fallback to `~/DevBuild.noindex` on unplug; persistent bindings switch atomically via `devmac ext pause\|resume`. |
+| `--ext-volume /Volumes/<APFS>` | `ext.volume-prep` | Shared external APFS SSD offload (rejects ExFAT/FAT32/NTFS & `<10 GiB` free), creates `.noindex` layout for builds/caches/models/worktrees, disables Spotlight & Time Machine on the volume. Shell env caches auto-fallback to `~/DevBuild.noindex` on unplug; persistent bindings switch incrementally via `devmac ext pause\|resume` with APFS/UUID checks. |
 | `--rust` | `rust.*` | Cargo 1.91+ `build.build-dir` (`{workspace-path-hash}`), `sccache`/`kache`/`zccache` + stable-`TMPDIR` LaunchAgent, hardware concurrency caps, Cargo cache GC & SSD-friendly debug profile. |
 | `--xcode` | `xcode.*` | Relocates `DerivedData` to `.noindex`/ext APFS, RAM-aware `IDEBuildOperationMaxNumberOfConcurrentCompileTasks`, build duration timer, SwiftPM/CoreSimulator TM exclusions & stale simulator audit. |
 | `--caches` | `caches.*` | Mount-aware offload for `GOCACHE`/`GOMODCACHE`, `UV_CACHE_DIR` (`UV_LINK_MODE=clone`), `PIP_CACHE_DIR`, `npm`, `bun`, shared `PLAYWRIGHT_BROWSERS_PATH`, `HOMEBREW_CACHE`, and CMake `sccache`/`ccache` launchers (preserves `pnpm` same-volume hardlinks). |
@@ -113,11 +113,11 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 | Flag | Rules | Purpose & Tradeoff |
 |---|---|---|
 | `--agent-budget` | `agent.*` | Hardware-sized `GOMAXPROCS`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `UV_CONCURRENT_BUILDS`, `Worktrees.noindex` root + TM exclusion, `maxproc` & zombie headless-browser audit. |
-| `--net-dev` | `net.*` | Boot-persistent localhost socket tuning (`kern.ipc.somaxconn=4096`, `net.inet.ip.portrange.first=32768`), `~/.ssh/config.d/devmac.conf` multiplexing (`0600`) appended at bottom of `~/.ssh/config` so per-host overrides win, and `/etc/hosts` `.local` mDNS 5s-stall audit. |
+| `--net-dev` | `net.*` | Boot-persistent localhost socket tuning (`kern.ipc.somaxconn=4096`, `net.inet.ip.portrange.first=32768`), `~/.config/devmac/ssh_mux.conf` multiplexing (`0600`, `IgnoreUnknown UseKeychain`, `ControlPath ~/.ssh/cm-%C`) appended after a trailing `Host *` boundary at the bottom of `~/.ssh/config`, and `/etc/hosts` `.local` mDNS 5s-stall audit. |
 | `--git-pro` | `git.*` | `diff.algorithm=histogram`, `merge.conflictStyle=zdiff3`, `rerere.enabled=true`, `fetch.prune=true`, `branch.sort=-committerdate`, background `git maintenance` for detected workspace repos (previewed & reversible), and `osxkeychain`/SSH-signing audit. |
 | `--desktop-qol` | `desktop.*` | Five independently skippable UX rules: `desktop.finder`, `desktop.key-repeat`, `desktop.typing` (fast repeat + smart-quotes/dashes off + Full Keyboard Access), `desktop.save-local` (save to disk not iCloud, expanded panels, current-folder Finder search, `~/Screenshots`), and `desktop.snappy-ui` (Dock delay `0`, `Ctrl+Cmd+Drag`). |
 | `--quiet-cli` | `dev.quiet-cli-env` | Exports `DO_NOT_TRACK=1`, Next/Turbo/Nuxt/Astro/Expo/Storybook/.NET/HashiCorp telemetry opt-outs, and disables pip/npm update-banner/fund noise. |
-| `--storage-gc` | `storage.gc-agent` | Weekly Sunday 03:30 user LaunchAgent pruning strictly disposable caches (`uv`, `pnpm store`, `cargo-sweep`) logging to `~/.config/devmac/logs/gc.log`. Never deletes installed brew formulas, simulators, or source files. |
+| `--storage-gc` | `storage.gc-agent` | Weekly Sunday 03:30 user LaunchAgent pruning strictly disposable caches (`uv`, `pnpm store`) logging to `~/.config/devmac/logs/gc.log`. Never deletes installed brew formulas, simulators, or source files. |
 
 ### Transparent Composable Presets (`--preset`)
 
@@ -143,7 +143,7 @@ Live `devmac apply` and `devmac wizard` save this Mac's declared posture to `~/.
 
 - Bare `devmac status` and `devmac audit` automatically detect drift against your declared posture (e.g., after macOS point updates).
 - Pass `--config /path/to/host-profile.json` to version and apply shared team or fleet manifests across Macs.
-- Pass `--no-manifest` to ignore the saved manifest on a single run.
+- Pass `--no-manifest` to ignore the saved manifest on a single run (also skips overwriting `profile.json` unless you explicitly pass `--save-manifest`).
 
 ## Shell & Dotfile Support
 

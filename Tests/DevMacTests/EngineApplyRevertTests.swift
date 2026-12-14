@@ -438,7 +438,7 @@ final class EngineApplyRevertTests: XCTestCase {
     func testMaxFilesRespectsExistingZshConfDUlimitWithoutTouchingZshrc() throws {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
-        let originalZshrc = "# managed by fluffyzsh\n"
+        let originalZshrc = "# managed by modular zsh conf.d\n"
         try fs.writeString(originalZshrc, toPath: fs.expandTilde("~/.zshrc"))
         try fs.writeString("ulimit -n 65536 2>/dev/null || true\n", toPath: fs.expandTilde("~/.config/zsh/conf.d/25-dev-hygiene.zsh"))
 
@@ -600,15 +600,36 @@ final class EngineApplyRevertTests: XCTestCase {
         let after = DevMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
         XCTAssertEqual(after.items.first?.status, .configured)
 
-        // Rust external pause & resume
+        // Rust external pause & resume (unified with ExternalOffloadManager + APFS/UUID validation)
         try fs.createDirectory(atPath: "/Volumes/DevSSD")
         try fs.writeString("[build]\nbuild-dir = \"/Volumes/DevSSD/devmac-build.noindex/{workspace-path-hash}\"\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
-        let pausedMsg = try RustExternalManager.pauseExternalBuildDir(fs: fs, dryRun: false)
-        XCTAssertTrue(pausedMsg.contains("Paused external build-dir"))
+        let apfsPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>MountPoint</key><string>/Volumes/DevSSD</string>
+            <key>VolumeName</key><string>DevSSD</string>
+            <key>VolumeUUID</key><string>UUID-RUST-1234</string>
+            <key>FilesystemName</key><string>APFS</string>
+            <key>Internal</key><false/>
+            <key>WritableVolume</key><true/>
+            <key>APFSContainerFree</key><integer>200000000000</integer>
+            <key>APFSContainerSize</key><integer>500000000000</integer>
+        </dict></plist>
+        """
+        let extRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", "/Volumes/DevSSD"] {
+                return CommandResult(exitCode: 0, stdout: apfsPlist, stderr: "")
+            }
+            if exe == "/usr/bin/which" { return CommandResult(exitCode: 1, stdout: "", stderr: "") }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let paused = try RustExternalManager.pauseExternalBuildDir(fs: fs, runner: extRunner, dryRun: false)
+        XCTAssertTrue(paused.succeeded)
         XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("DevBuild.noindex/cargo/{workspace-path-hash}"))
 
-        let resumedMsg = try RustExternalManager.resumeExternalBuildDir(fs: fs, dryRun: false)
-        XCTAssertTrue(resumedMsg.contains("Resumed external build-dir"))
+        let resumed = try RustExternalManager.resumeExternalBuildDir(fs: fs, runner: extRunner, dryRun: false)
+        XCTAssertTrue(resumed.succeeded)
         XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("/Volumes/DevSSD/devmac-build.noindex/{workspace-path-hash}"))
     }
 }

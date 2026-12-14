@@ -43,13 +43,19 @@ public struct MaxFilesLimitRule: SettingRule {
         """
     }
 
-    private func currentLaunchdSoftLimit(runner: CommandRunner) -> Int? {
+    private func currentLaunchdLimits(runner: CommandRunner) -> (soft: String, hard: String, softInt: Int?)? {
         let res = runner.run("/bin/launchctl", ["limit", "maxfiles"])
         guard res.succeeded else { return nil }
         let tokens = res.stdout.split(whereSeparator: { $0.isWhitespace })
         // Format: "maxfiles    256            unlimited"
-        guard tokens.count >= 2 else { return nil }
-        return Int(tokens[1])
+        guard tokens.count >= 3 else { return nil }
+        let soft = String(tokens[1])
+        let hard = String(tokens[2])
+        return (soft, hard, Int(soft))
+    }
+
+    private func currentLaunchdSoftLimit(runner: CommandRunner) -> Int? {
+        currentLaunchdLimits(runner: runner)?.softInt
     }
 
     private func shellAlreadyRaisesUlimit(context: SettingContext) -> Bool {
@@ -94,14 +100,27 @@ public struct MaxFilesLimitRule: SettingRule {
         if needsShellEdit {
             cmds.append("Write ulimit -n \(Self.softLimit) to ~/.config/devmac/env.zsh")
         }
-        cmds.append("sudo install -m 0644 \(Self.launchDaemonPath)")
-        cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
+        if context.allowSudo {
+            cmds.append("sudo install -m 0644 \(Self.launchDaemonPath)")
+            cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
+        }
         if dryRun {
+            if !context.allowSudo && !needsShellEdit {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .skipped,
+                    detail: "Shell ulimit already configured; skipped system LaunchDaemon because --no-sudo was specified."
+                )
+            }
+            let detail = context.allowSudo
+                ? ("Would raise launchd maxfiles to \(Self.softLimit)/\(Self.hardLimit)" + (needsShellEdit ? " and configure shell ulimit -n \(Self.softLimit)." : " (shell ulimit already configured)."))
+                : "Would configure shell `ulimit -n \(Self.softLimit)` (skipping system LaunchDaemon because --no-sudo was specified)."
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would raise launchd maxfiles to \(Self.softLimit)/\(Self.hardLimit)" + (needsShellEdit ? " and configure shell ulimit -n \(Self.softLimit)." : " (shell ulimit already configured)."),
+                detail: detail,
                 commands: cmds
             )
         }
@@ -139,21 +158,45 @@ public struct MaxFilesLimitRule: SettingRule {
         }
 
         do {
+            let priorLimits = currentLaunchdLimits(runner: context.runner)
+            let existed = context.fs.fileExists(atPath: Self.launchDaemonPath)
+            let priorLoaded = context.runner.run("/bin/launchctl", ["print", "system/\(Self.launchDaemonLabel)"]).succeeded
+            var payload: [String: String] = [
+                "path": Self.launchDaemonPath,
+                "label": Self.launchDaemonLabel,
+                "existed": existed ? "true" : "false",
+                "priorLoaded": priorLoaded ? "true" : "false",
+            ]
+            if let priorLimits {
+                payload["restoreMaxfiles"] = "\(priorLimits.soft) \(priorLimits.hard)"
+            }
+            if existed {
+                let backupPath = "\(context.backupDirectory)/\(Self.launchDaemonLabel).plist.bak"
+                let data = try context.fs.readData(atPath: Self.launchDaemonPath)
+                try context.fs.writeData(data, toPath: backupPath)
+                payload["backupPath"] = backupPath
+            }
             let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "maxfiles", content: Self.plistContent() + "\n", context: context)
             defer { try? context.fs.removeItem(atPath: tempPath) }
             let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
             guard install.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
             }
-            _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
-            _ = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
-            _ = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(Self.softLimit)", "\(Self.hardLimit)"])
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .launchDaemonRemove,
-                summary: "Unload and remove \(Self.launchDaemonPath)",
-                payload: ["path": Self.launchDaemonPath, "label": Self.launchDaemonLabel]
+                summary: "Restore or remove \(Self.launchDaemonPath)",
+                payload: payload
             ))
+            _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
+            let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
+            guard boot.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Installed \(Self.launchDaemonPath) but `launchctl bootstrap` failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)")
+            }
+            let lim = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(Self.softLimit)", "\(Self.hardLimit)"])
+            guard lim.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Bootstrapped LaunchDaemon but `launchctl limit maxfiles` failed: \(lim.stderr.isEmpty ? lim.stdout : lim.stderr)")
+            }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,

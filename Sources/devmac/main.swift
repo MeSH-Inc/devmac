@@ -2,23 +2,6 @@ import Foundation
 import Darwin
 import DevMacCore
 
-func resolveEffectiveInvocation(
-    _ raw: CLIInvocation,
-    fs: FileSystemProviding
-) throws -> (invocation: CLIInvocation, manifestSource: String?) {
-    let store = HostManifestStore(fs: fs)
-    if let explicitPath = raw.configPath {
-        let expanded = fs.expandTilde(explicitPath)
-        let manifest = try store.load(fromPath: expanded)
-        return (raw.applyingManifest(manifest), expanded)
-    }
-    if raw.useSavedManifest && !raw.hasExplicitPostureFlags && store.exists() {
-        let manifest = try store.load()
-        return (raw.applyingManifest(manifest), store.defaultPath)
-    }
-    return (raw, nil)
-}
-
 func runMain() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
     let parsedInvocation: CLIInvocation
@@ -76,7 +59,7 @@ func runMain() -> Int32 {
         let manifestStore = HostManifestStore(fs: fs)
         let resolved: (invocation: CLIInvocation, manifestSource: String?)
         do {
-            resolved = try resolveEffectiveInvocation(parsedInvocation, fs: fs)
+            resolved = try CLIResolver.resolveEffectiveInvocation(parsedInvocation, fs: fs)
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             return 1
@@ -99,7 +82,12 @@ func runMain() -> Int32 {
             enabledModules: inv.enabledModules
         )
         let auditSummary = DevMacEngine.audit(context: context, onlyIDs: inv.onlyIDs, skipIDs: inv.skipIDs)
-        let extStatus = ExternalOffloadManager.status(fs: fs, runner: runner)
+        let extStatus = ExternalOffloadManager.status(
+            fs: fs,
+            runner: runner,
+            configuredExternalVolume: inv.externalVolumePath,
+            useSavedManifest: parsedInvocation.useSavedManifest && parsedInvocation.configPath == nil
+        )
         let bootVol = VolumeInspector.inspectVolume(atPath: "/", runner: runner, fs: fs)
         let snapRes = runner.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"])
         let snapCount = snapRes.succeeded
@@ -286,18 +274,26 @@ func runMain() -> Int32 {
             return 0
         case "pause":
             do {
-                let msg = try RustExternalManager.pauseExternalBuildDir(fs: fs, dryRun: parsedInvocation.dryRun)
-                print(msg)
-                return 0
+                let res = try RustExternalManager.pauseExternalBuildDir(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
+                if parsedInvocation.jsonOutput {
+                    TerminalUI.printJSON(res)
+                } else {
+                    TerminalUI.printExternalTransition(res)
+                }
+                return res.succeeded ? 0 : 1
             } catch {
                 fputs("Error: \(error.localizedDescription)\n", stderr)
                 return 1
             }
         case "resume":
             do {
-                let msg = try RustExternalManager.resumeExternalBuildDir(fs: fs, dryRun: parsedInvocation.dryRun)
-                print(msg)
-                return 0
+                let res = try RustExternalManager.resumeExternalBuildDir(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
+                if parsedInvocation.jsonOutput {
+                    TerminalUI.printJSON(res)
+                } else {
+                    TerminalUI.printExternalTransition(res)
+                }
+                return res.succeeded ? 0 : 1
             } catch {
                 fputs("Error: \(error.localizedDescription)\n", stderr)
                 return 1
@@ -310,7 +306,7 @@ func runMain() -> Int32 {
     case .audit:
         let resolved: (invocation: CLIInvocation, manifestSource: String?)
         do {
-            resolved = try resolveEffectiveInvocation(parsedInvocation, fs: fs)
+            resolved = try CLIResolver.resolveEffectiveInvocation(parsedInvocation, fs: fs)
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             return 1
@@ -349,7 +345,7 @@ func runMain() -> Int32 {
     case .apply:
         let resolved: (invocation: CLIInvocation, manifestSource: String?)
         do {
-            resolved = try resolveEffectiveInvocation(parsedInvocation, fs: fs)
+            resolved = try CLIResolver.resolveEffectiveInvocation(parsedInvocation, fs: fs)
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             return 1
@@ -422,13 +418,22 @@ func runMain() -> Int32 {
     case .revert:
         let store = ReceiptStore(fs: fs)
         if parsedInvocation.revertAll {
-            let active = store.listReceipts().filter { !$0.receipt.isReverted }
+            let (allReceipts, receiptErrors) = store.listReceiptsWithErrors()
+            if !receiptErrors.isEmpty {
+                fputs("Error: Refusing to run `devmac revert --all` while unreadable/corrupt receipt file(s) exist:\n", stderr)
+                for err in receiptErrors {
+                    fputs("  • \(err.path): \(err.message)\n", stderr)
+                }
+                fputs("Inspect with `devmac receipts` or revert a specific receipt with `devmac revert --receipt <path>`.\n", stderr)
+                return 1
+            }
+            let active = allReceipts.filter { !$0.receipt.isReverted }
             guard !active.isEmpty else {
                 fputs("Error: No active unreverted receipts found. Run `devmac receipts` to inspect history.\n", stderr)
                 return 1
             }
             var summaries: [RevertSummary] = []
-            var anyFailed = false
+            var anyIncomplete = false
             for stored in active {
                 let summary = DevMacEngine.revert(
                     receipt: stored.receipt,
@@ -439,8 +444,11 @@ func runMain() -> Int32 {
                     dryRun: parsedInvocation.dryRun
                 )
                 summaries.append(summary)
-                if summary.outcomes.contains(where: { $0.status == .failed }) {
-                    anyFailed = true
+                let skipped = summary.outcomes.contains(where: { $0.status == .skipped })
+                if summary.hasFailuresOrConflicts || skipped {
+                    anyIncomplete = true
+                    // Stop immediately: never revert older receipts out of order beneath an incomplete newer receipt!
+                    break
                 }
             }
             if parsedInvocation.jsonOutput {
@@ -450,8 +458,11 @@ func runMain() -> Int32 {
                     TerminalUI.printRevert(s)
                     print("")
                 }
+                if anyIncomplete && summaries.count < active.count {
+                    fputs("Stopped revert --all after incomplete receipt '\(summaries.last?.receiptID ?? "")' to preserve rollback ordering.\n", stderr)
+                }
             }
-            return anyFailed ? 1 : 0
+            return anyIncomplete ? 1 : 0
         }
 
         let target: StoredReceipt
@@ -483,8 +494,7 @@ func runMain() -> Int32 {
         } else {
             TerminalUI.printRevert(summary)
         }
-        let failed = summary.outcomes.contains(where: { $0.status == .failed })
-        return failed ? 1 : 0
+        return summary.hasFailuresOrConflicts ? 1 : 0
 
     case .openPanes:
         let requested = parsedInvocation.positionalArgs.isEmpty ? ["all"] : parsedInvocation.positionalArgs

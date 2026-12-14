@@ -43,7 +43,7 @@ Default to `standard` or `agentic` — both base profiles make zero Gatekeeper/s
   - `--local-ai`: Apple Silicon `iogpu.wired_limit_mb` (defaults to `min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs; skipped on `<=16 GiB` unless `--gpu-wired-gb` is explicit), model offload, and Ollama flash-attention/q8_0 KV cache.
 - **Layer 3 · Craft, Ergonomics & System Tuning:**
   - `--agent-budget`: hardware-sized cross-toolchain thread caps + `Worktrees.noindex` + `maxproc`/browser audit.
-  - `--net-dev`: `kern.ipc.somaxconn=4096` + wider ephemeral ports + `~/.ssh/config.d/devmac.conf` multiplexing (included at bottom of `~/.ssh/config` so per-host rules win) + `.local` mDNS audit.
+  - `--net-dev`: `kern.ipc.somaxconn=4096` + wider ephemeral ports + `~/.config/devmac/ssh_mux.conf` multiplexing (`IgnoreUnknown UseKeychain`, included after a trailing `Host *` boundary at the bottom of `~/.ssh/config` so per-host rules win) + `.local` mDNS audit.
   - `--git-pro`: `histogram` diff, `zdiff3` conflicts, `rerere`, and background `git maintenance` for detected workspace repos.
   - `--desktop-qol`: Finder, Vim key-repeat, fast typing/smart-quotes off, save-to-disk default, and snappy UI. Always mention press-and-hold diacritics (`--skip desktop.key-repeat`) and smart-quotes (`--skip desktop.typing`).
   - `--quiet-cli` and `--storage-gc`: CLI telemetry/banner opt-out and weekly safe cache-only pruning (`devmac gc` always defaults to `--dry-run`).

@@ -62,9 +62,13 @@ public struct ContainerVMTMExclusionsRule: SettingRule {
             )
         }
         var excluded: [String] = []
+        var errors: [String] = []
         for path in missing {
-            if context.runner.run("/usr/bin/tmutil", ["addexclusion", path]).succeeded {
+            let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", path])
+            if res.succeeded {
                 excluded.append(path)
+            } else {
+                errors.append("\(path): \(res.stderr.isEmpty ? res.stdout : res.stderr)")
             }
         }
         if !excluded.isEmpty {
@@ -75,11 +79,21 @@ public struct ContainerVMTMExclusionsRule: SettingRule {
                 payload: ["paths": excluded.joined(separator: "\n")]
             ))
         }
+        if !errors.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Excluded \(excluded.count) container VM dir(s), failed on \(errors.count): \(errors.joined(separator: "; "))",
+                commands: cmds,
+                suggestedItems: excluded
+            )
+        }
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
-            status: excluded.isEmpty ? .failed : .applied,
-            detail: excluded.isEmpty ? "Failed excluding container VM directories." : "Excluded \(excluded.count) container VM disk directory(s) from Time Machine.",
+            status: .applied,
+            detail: "Excluded \(excluded.count) container VM disk directory(s) from Time Machine.",
             commands: cmds,
             suggestedItems: excluded
         )

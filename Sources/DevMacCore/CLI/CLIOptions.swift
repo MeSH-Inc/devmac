@@ -32,6 +32,7 @@ public struct CLIInvocation: Sendable, Equatable {
     public var configPath: String?
     public var useSavedManifest: Bool
     public var saveManifest: Bool
+    public var saveManifestExplicitlySet: Bool
     public var externalVolumePath: String?
     public var gpuWiredLimitGiB: Int?
     public var dryRun: Bool
@@ -51,17 +52,19 @@ public struct CLIInvocation: Sendable, Equatable {
     public var jsonOutput: Bool
     public var onlyIDs: Set<String>
     public var skipIDs: Set<String>
-    /// Explicitly chosen non-role modules (kept separate from `role.impliedModules` so `--role` overrides stay clean).
+    /// Explicitly chosen non-role, non-preset modules (kept separate from `role` and `preset` so overrides stay clean).
     public var explicitModules: Set<OptInModule>
     public var rustOptions: RustOptions
-    // Tracks individual Rust fields explicitly passed on the CLI for non-destructive manifest merging.
     public var rustExplicitFields: Set<String>
     public var receiptPath: String?
     public var positionalArgs: [String]
 
-    /// Effective enabled modules derived cleanly from `role.impliedModules` + `explicitModules`.
+    /// Effective enabled modules derived cleanly from `role` + `preset` + `explicitModules`.
     public var enabledModules: Set<OptInModule> {
         var set = explicitModules.subtracting(HostRole.allRoleModules)
+        if let preset {
+            set.formUnion(preset.extraModules)
+        }
         set.formUnion(role.impliedModules)
         if externalVolumePath != nil {
             set.insert(.extVolume)
@@ -72,7 +75,6 @@ public struct CLIInvocation: Sendable, Equatable {
         return set
     }
 
-    /// True if the caller explicitly specified posture flags on the command line.
     public var hasExplicitPostureFlags: Bool {
         profileExplicitlySet
             || roleExplicitlySet
@@ -92,6 +94,7 @@ public struct CLIInvocation: Sendable, Equatable {
         configPath: String? = nil,
         useSavedManifest: Bool = true,
         saveManifest: Bool = true,
+        saveManifestExplicitlySet: Bool = false,
         externalVolumePath: String? = nil,
         gpuWiredLimitGiB: Int? = nil,
         dryRun: Bool = false,
@@ -126,7 +129,9 @@ public struct CLIInvocation: Sendable, Equatable {
         self.configPath = configPath
         self.useSavedManifest = useSavedManifest
         self.saveManifest = saveManifest
-        self.externalVolumePath = externalVolumePath
+        self.saveManifestExplicitlySet = saveManifestExplicitlySet
+        let normalizedExt = externalVolumePath.map { RuleHelpers.normalizeMountPath($0) }
+        self.externalVolumePath = normalizedExt
         self.gpuWiredLimitGiB = gpuWiredLimitGiB
         self.dryRun = dryRun
         self.explicitApply = explicitApply
@@ -148,7 +153,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.explicitModules = enabledModules.subtracting(HostRole.allRoleModules)
         var syncedRust = rustOptions
         if syncedRust.externalVolumePath == nil {
-            syncedRust.externalVolumePath = externalVolumePath
+            syncedRust.externalVolumePath = normalizedExt
         }
         self.rustOptions = syncedRust
         self.rustExplicitFields = rustExplicitFields
@@ -169,22 +174,20 @@ public struct CLIInvocation: Sendable, Equatable {
         if copy.preset == nil {
             copy.preset = manifest.preset
         }
-        // Only merge non-role, non-CLI-only modules so explicit `--role laptop` overrides cleanly strip headless/workstation.
         let manifestNonRole = Set(manifest.enabledModules)
             .subtracting(HostRole.allRoleModules)
             .subtracting([.disableBootSpotlight])
         copy.explicitModules.formUnion(manifestNonRole)
 
         if copy.externalVolumePath == nil {
-            copy.externalVolumePath = manifest.externalVolumePath
+            copy.externalVolumePath = manifest.externalVolumePath.map { RuleHelpers.normalizeMountPath($0) }
         }
         if copy.gpuWiredLimitGiB == nil {
             copy.gpuWiredLimitGiB = manifest.gpuWiredLimitGiB
         }
 
-        // Field-by-field Rust merge so setting one CLI Rust option preserves other saved Rust choices.
         var mergedRust = manifest.rustOptions
-        mergedRust.forceCargoConfigMerge = false // Never inherit destructive force-merge from manifest
+        mergedRust.forceCargoConfigMerge = false
         if copy.rustOptions.enabled { mergedRust.enabled = true }
         if copy.rustExplicitFields.contains("routingMode") { mergedRust.routingMode = copy.rustOptions.routingMode }
         if copy.rustExplicitFields.contains("cacheBackend") { mergedRust.cacheBackend = copy.rustOptions.cacheBackend }
@@ -204,6 +207,43 @@ public struct CLIInvocation: Sendable, Equatable {
     }
 }
 
+/// Shared manifest resolution helper living in DevMacCore so CLI & unit tests exercise the exact same path.
+public enum CLIResolver {
+    public static func resolveEffectiveInvocation(
+        _ raw: CLIInvocation,
+        fs: FileSystemProviding
+    ) throws -> (invocation: CLIInvocation, manifestSource: String?) {
+        var resolved = raw
+        var source: String? = nil
+        let store = HostManifestStore(fs: fs)
+
+        if let explicitPath = raw.configPath {
+            let expanded = fs.expandTilde(explicitPath)
+            let manifest = try store.load(fromPath: expanded)
+            resolved = raw.applyingManifest(manifest)
+            source = expanded
+        } else if raw.useSavedManifest && store.exists() {
+            // ALWAYS merge saved manifest unless `--no-manifest` is passed, so incremental flags
+            // (`devmac apply --git-pro` or `devmac apply --only ext.volume-prep`) preserve saved posture!
+            let manifest = try store.load()
+            resolved = raw.applyingManifest(manifest)
+            source = store.defaultPath
+        }
+
+        // One-off `--no-manifest` invocations never overwrite an existing saved profile.json.
+        if !resolved.useSavedManifest && !resolved.saveManifestExplicitlySet {
+            resolved.saveManifest = false
+        }
+
+        // If `--only` explicitly selects any `rust.*` rule, enable rustOptions so the rule doesn't silently skip.
+        if resolved.onlyIDs.contains(where: { $0.hasPrefix("rust.") }) {
+            resolved.rustOptions.enabled = true
+        }
+
+        return (resolved, source)
+    }
+}
+
 public enum CLIParseError: Error, LocalizedError, Equatable {
     case unknownSubcommand(String)
     case unknownFlag(String)
@@ -219,7 +259,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
         case .unknownFlag(let flag):
             return "Unknown option '\(flag)'. Run `devmac --help` for usage."
         case .missingValue(let flag):
-            return "Option '\(flag)' requires a value."
+            return "Option '\(flag)' requires a value (for values starting with '-', use `\(flag)=<value>`)."
         case .unexpectedValue(let flag, let value):
             return "Flag '\(flag)' is a boolean switch and does not accept a value ('\(value)')."
         case .invalidValue(let flag, let value, let allowed):
@@ -240,18 +280,19 @@ public enum CLIParser {
         "--rust-cache-gb", "--receipt",
     ]
 
-    /// Splits `--flag=value` tokens ONLY for options that accept values; rejects `=value` on boolean switches.
-    private static func normalizeEqualsArgs(_ rawArgs: [String]) throws -> [String] {
-        var result: [String] = []
+    /// Splits `--flag=value` tokens ONLY for options that accept values; marks inline values so literal
+    /// hyphen-prefixed paths remain possible via `--flag=-value` while space-separated `--flag --dry-run` is rejected!
+    private static func normalizeEqualsArgs(_ rawArgs: [String]) throws -> [(token: String, fromEquals: Bool)] {
+        var result: [(String, Bool)] = []
         var passthrough = false
         for arg in rawArgs {
             if passthrough {
-                result.append(arg)
+                result.append((arg, false))
                 continue
             }
             if arg == "--" {
                 passthrough = true
-                result.append(arg)
+                result.append((arg, false))
                 continue
             }
             if arg.hasPrefix("--"), let eqIdx = arg.firstIndex(of: "=") {
@@ -263,10 +304,10 @@ public enum CLIParser {
                 if val.isEmpty {
                     throw CLIParseError.missingValue(flag)
                 }
-                result.append(flag)
-                result.append(val)
+                result.append((flag, false))
+                result.append((val, true))
             } else {
-                result.append(arg)
+                result.append((arg, false))
             }
         }
         return result
@@ -290,7 +331,6 @@ public enum CLIParser {
 
         var inv = CLIInvocation(subcommand: sub)
 
-        // For `awake`, preserve raw command tokens verbatim without `--flag=value` splitting.
         if sub == .awake {
             var i = 1
             while i < rawArgs.count {
@@ -316,15 +356,16 @@ public enum CLIParser {
             guard i < args.count else {
                 throw CLIParseError.missingValue(flag)
             }
-            let val = args[i]
-            if val.hasPrefix("-") && flag != "--ext-volume" && flag != "--config" && flag != "--receipt" {
+            let item = args[i]
+            // NEVER let a missing value silently swallow another flag like `--dry-run`, `--yes`, or `--help`!
+            if !item.fromEquals && item.token.hasPrefix("-") {
                 throw CLIParseError.missingValue(flag)
             }
-            return val
+            return item.token
         }
 
         while i < args.count {
-            let arg = args[i]
+            let arg = args[i].token
             switch arg {
             case "-h", "--help":
                 inv.subcommand = .help
@@ -358,13 +399,13 @@ public enum CLIParser {
                 if !inv.roleExplicitlySet {
                     inv.role = preset.role
                 }
-                inv.explicitModules.formUnion(preset.extraModules)
             case "--config":
                 inv.configPath = try nextValue(for: arg)
             case "--no-manifest":
                 inv.useSavedManifest = false
             case "--no-save-manifest":
                 inv.saveManifest = false
+                inv.saveManifestExplicitlySet = true
             case "--dry-run", "-n":
                 inv.dryRun = true
             case "--apply":
@@ -422,7 +463,7 @@ public enum CLIParser {
 
             // Layer 2 · Toolchains & Shared APFS Offload
             case "--ext-volume":
-                let val = try nextValue(for: arg)
+                let val = RuleHelpers.normalizeMountPath(try nextValue(for: arg))
                 inv.externalVolumePath = val
                 inv.rustOptions.externalVolumePath = val
                 inv.explicitModules.insert(.extVolume)
@@ -461,7 +502,7 @@ public enum CLIParser {
             case "--storage-gc":
                 inv.explicitModules.insert(.storageGC)
 
-            // Rust fine-tuning options (imply --rust)
+            // Rust fine-tuning options
             case "--rust-routing":
                 let val = try nextValue(for: arg)
                 guard let mode = RustRoutingMode(rawValue: val) else {
@@ -515,7 +556,6 @@ public enum CLIParser {
             i += 1
         }
 
-        // Strict validation of --only / --skip rule IDs so typos never silently pass.
         if let bad = RuleRegistry.validateRuleIDs(inv.onlyIDs).first {
             throw CLIParseError.unknownRuleID(flag: "--only", id: bad.unknown, suggestion: bad.suggestion)
         }
@@ -536,16 +576,16 @@ public enum CLIParser {
         SUBCOMMANDS:
           wizard                   Auto-detect-first 4-step interactive setup wizard (default on TTY)
           status                   One-screen dashboard: saved posture, drift, ext-volume health & APFS headroom
-          audit                    Read-only drift & health check (auto-loads ~/.config/devmac/profile.json if bare)
+          audit                    Read-only drift & health check (merges ~/.config/devmac/profile.json unless --no-manifest)
           apply                    Preview & apply profile + optional layers (saves receipt & profile.json)
           revert                   Revert the latest active receipt (or --all / --receipt <path>)
           receipts                 List saved apply receipts and their active/reverted state
           list                     Show rules & 3-layer optional taxonomy + preset expansions (use --all)
           volumes                  Inspect mounted external drives for APFS qualification
           ext <status|pause|resume>
-                                   Inspect or atomically pause/resume all external APFS offload bindings
+                                   Inspect or incrementally pause/resume persistent external APFS offload bindings
           rust <status|pause|resume>
-                                   Inspect Rust routing/sccache stats or pause/resume external build-dir
+                                   Inspect Rust routing/sccache stats or pause/resume via shared ext manager
           disk-audit               Read-only breakdown of APFS snapshots, build caches, simulators, VMs & models
           gc [--dry-run|--apply]   Disposable cache pruning (defaults to --dry-run; add --include-extended for brew/simulators)
           ack [<rule-id>|--clear]  Acknowledge completed manual GUI checks so audit stays quiet
@@ -560,7 +600,7 @@ public enum CLIParser {
               --preset <laptop|agent-workstation|ci-mini|ai-studio>
                                                   Transparent composable preset (expands into role + modules)
               --config <path>                     Load declarative host manifest JSON (merged with explicit flags)
-              --no-manifest                       Ignore saved ~/.config/devmac/profile.json
+              --no-manifest                       Ignore saved ~/.config/devmac/profile.json (and do not overwrite it)
               --no-save-manifest                  Do not update ~/.config/devmac/profile.json after live apply
           -n, --dry-run                           Preview exact actions without modifying the system
               --apply                             Execute live cache pruning (for `devmac gc`)
@@ -569,7 +609,7 @@ public enum CLIParser {
               --no-sudo                           Skip rules requiring sudo (apply user-level tweaks only)
               --no-shell-rc                       Write ~/.config/devmac/env.* without modifying ~/.zshrc or ~/.bash_profile
               --open-panes                        Automatically open System Settings deep-links for guided rules
-              --only <id1,id2>                    Run only specific rule IDs (validated strictly)
+              --only <id1,id2>                    Run only specific rule IDs (validated strictly; never overwrites profile.json)
               --skip <id1,id2>                    Exclude specific rule IDs (validated strictly)
               --strict                            For `audit`: exit 1 if any automated fix is still pending
               --all                               For `list`: show full 3-layer matrix; for `revert`: revert all receipts
@@ -595,20 +635,20 @@ public enum CLIParser {
 
         LAYER 3 · CRAFT, ERGONOMICS & SYSTEM TUNING:
               --agent-budget                      Cross-toolchain multi-agent thread caps, Worktrees.noindex & process audit
-              --net-dev                           Localhost somaxconn/ephemeral ports, ~/.ssh/config.d mux & .local mDNS audit
+              --net-dev                           Localhost somaxconn/ephemeral ports, ~/.config/devmac/ssh_mux.conf & .local mDNS audit
               --git-pro                           Background `git maintenance`, histogram diffs, zdiff3 conflicts & rerere
               --desktop-qol                       Finder, Vim key-repeat, fast typing/smart-quotes off, save-local & snappy UI
               --quiet-cli                         Cross-ecosystem CLI telemetry & update-nag suppression (`DO_NOT_TRACK=1`, ...)
-              --storage-gc                        Weekly disposable-cache pruning LaunchAgent (uv/pnpm/cargo-sweep)
+              --storage-gc                        Weekly disposable-cache pruning LaunchAgent (uv/pnpm)
 
-        RUST FINE-TUNING OPTIONS (imply --rust):
-              --rust-routing <mode>               auto | build-dir | wrapper | global-target | none (default: auto)
-              --rust-cache <backend>              sccache | kache | zccache | none (default: sccache)
-              --rust-cache-gb <N>                 Override compiler cache size cap in GiB
-              --no-rust-ssd-profile               Do not add SSD-friendly split-debuginfo/line-tables-only dev profile
-              --rust-no-incremental               Set CARGO_INCREMENTAL=0 (maximizes sccache hits in ephemeral worktrees)
-              --single-dev                        Use single-developer job count instead of multi-agent concurrency caps
-              --force-cargo-merge                 Back up and replace conflicting ~/.cargo/config.toml tables (never persisted in profile.json)
+        RUST FINE-TUNING OPTIONS (pair with --rust):
+              --rust-routing <mode>               auto | build-dir | wrapper | global-target | none (implies --rust)
+              --rust-cache <backend>              sccache | kache | zccache | none (implies --rust)
+              --rust-cache-gb <N>                 Override compiler cache size cap in GiB (implies --rust)
+              --rust-no-incremental               Set CARGO_INCREMENTAL=0 (implies --rust)
+              --no-rust-ssd-profile               Modifier: omit SSD-friendly split-debuginfo/line-tables-only dev profile
+              --single-dev                        Modifier: use single-developer job count instead of multi-agent caps
+              --force-cargo-merge                 Modifier: back up and replace conflicting ~/.cargo/config.toml tables (never saved in profile.json)
 
         EXAMPLES:
           devmac list --all
@@ -678,12 +718,17 @@ public enum ShellCompletions {
                     '--include-extended[Also run brew cleanup & unavailable simulator removal in gc]' \\
                     '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \\
                     '--no-sudo[Skip sudo rules]' \\
+                    '--allow-root[Override guard against running as root]' \\
                     '--no-shell-rc[Do not touch ~/.zshrc or ~/.bash_profile]' \\
                     '--open-panes[Open System Settings panes]' \\
+                    '--copy[Copy detected Spotlight paths to clipboard]' \\
+                    '--reveal[Reveal detected Spotlight paths in Finder]' \\
+                    '--clear[Clear acknowledged manual GUI checks]' \\
                     '--only[Run specific rule IDs]:rule:(\(ruleIDs))' \\
                     '--skip[Skip specific rule IDs]:rule:(\(ruleIDs))' \\
                     '--strict[Exit non-zero if fixes needed]' \\
                     '--all[Show all rules or revert all receipts]' \\
+                    '--receipt[Specific receipt JSON file for revert]:file:_files' \\
                     '--always-on[Alias for --role workstation]' \\
                     '--high-power[Enable AC High Power Mode]' \\
                     '--disable-boot-spotlight[Headless CI: disable Spotlight on /]' \\
@@ -703,6 +748,11 @@ public enum ShellCompletions {
                     '--storage-gc[Enable weekly disposable-cache pruning LaunchAgent]' \\
                     '--rust-routing[Cargo routing mode]:mode:(auto build-dir wrapper global-target none)' \\
                     '--rust-cache[Compiler cache backend]:backend:(sccache kache zccache none)' \\
+                    '--rust-cache-gb[Override Rust cache cap in GiB]:gb:' \\
+                    '--no-rust-ssd-profile[Omit SSD-friendly dev debug profile]' \\
+                    '--rust-no-incremental[Set CARGO_INCREMENTAL=0]' \\
+                    '--single-dev[Use single-dev Rust job count]' \\
+                    '--force-cargo-merge[Replace conflicting ~/.cargo/config.toml tables]' \\
                     '--json[JSON output]'
                   ;;
               esac
@@ -751,7 +801,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --no-shell-rc --open-panes --only --skip --strict --all --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --force-cargo-merge --json" -- "$cur") )
                   ;;
               esac
             }
@@ -774,9 +824,15 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l include-extended")
             lines.append("complete -c devmac -l yes -s y")
             lines.append("complete -c devmac -l no-sudo")
+            lines.append("complete -c devmac -l allow-root")
             lines.append("complete -c devmac -l no-shell-rc")
+            lines.append("complete -c devmac -l open-panes")
+            lines.append("complete -c devmac -l copy")
+            lines.append("complete -c devmac -l reveal")
+            lines.append("complete -c devmac -l clear")
             lines.append("complete -c devmac -l strict")
             lines.append("complete -c devmac -l all")
+            lines.append("complete -c devmac -l receipt -r")
             lines.append("complete -c devmac -l always-on")
             lines.append("complete -c devmac -l high-power")
             lines.append("complete -c devmac -l disable-boot-spotlight")
@@ -796,6 +852,11 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l storage-gc")
             lines.append("complete -c devmac -l rust-cache -xa 'sccache kache zccache none'")
             lines.append("complete -c devmac -l rust-routing -xa 'auto build-dir wrapper global-target none'")
+            lines.append("complete -c devmac -l rust-cache-gb -r")
+            lines.append("complete -c devmac -l no-rust-ssd-profile")
+            lines.append("complete -c devmac -l rust-no-incremental")
+            lines.append("complete -c devmac -l single-dev")
+            lines.append("complete -c devmac -l force-cargo-merge")
             lines.append("complete -c devmac -l json")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from ext rust' -xa 'status pause resume'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")
