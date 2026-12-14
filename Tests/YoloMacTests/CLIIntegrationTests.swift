@@ -45,20 +45,27 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(help.exitCode, 0)
         XCTAssertTrue(help.stdout.contains("SUBCOMMANDS:"))
 
-        let list = try runCLI(["list", "--profile=yolo", "--rust", "--json"])
+        let list = try runCLI(["list", "--all", "--json"])
         XCTAssertEqual(list.exitCode, 0)
         let decoded = try JSONSerialization.jsonObject(with: Data(list.stdout.utf8)) as? [[String: Any]]
-        XCTAssertGreaterThanOrEqual(decoded?.count ?? 0, 25)
+        XCTAssertEqual(decoded?.count, RuleRegistry.allRules().count)
+        XCTAssertGreaterThanOrEqual(decoded?.count ?? 0, 24)
 
         let comp = try runCLI(["completions", "zsh"])
         XCTAssertEqual(comp.exitCode, 0)
         XCTAssertTrue(comp.stdout.contains("#compdef yolomac"))
+        XCTAssertTrue(comp.stdout.contains("--always-on"))
+        XCTAssertTrue(comp.stdout.contains("--desktop-qol"))
     }
 
     func testInvalidArgsAndNonTTYGuardsExitWithCode2() throws {
         let badFlag = try runCLI(["audit", "--totally-invalid"])
         XCTAssertEqual(badFlag.exitCode, 2)
         XCTAssertTrue(badFlag.stderr.contains("Unknown option"))
+
+        let retiredProfile = try runCLI(["apply", "--profile=yolo"])
+        XCTAssertEqual(retiredProfile.exitCode, 2)
+        XCTAssertTrue(retiredProfile.stderr.contains("--always-on"))
 
         let badRule = try runCLI(["apply", "--only=limits.maxfilez"])
         XCTAssertEqual(badRule.exitCode, 2)

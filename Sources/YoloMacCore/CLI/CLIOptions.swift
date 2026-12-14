@@ -29,6 +29,7 @@ public struct CLIInvocation: Sendable, Equatable {
     public var noShellRC: Bool
     public var strictExit: Bool
     public var revertAll: Bool
+    public var listAll: Bool
     public var copyToClipboard: Bool
     public var revealInFinder: Bool
     public var clearState: Bool
@@ -36,7 +37,7 @@ public struct CLIInvocation: Sendable, Equatable {
     public var jsonOutput: Bool
     public var onlyIDs: Set<String>
     public var skipIDs: Set<String>
-    public var explicitOptIns: Set<String>
+    public var enabledModules: Set<OptInModule>
     public var rustOptions: RustOptions
     public var receiptPath: String?
     public var positionalArgs: [String]
@@ -52,6 +53,7 @@ public struct CLIInvocation: Sendable, Equatable {
         noShellRC: Bool = false,
         strictExit: Bool = false,
         revertAll: Bool = false,
+        listAll: Bool = false,
         copyToClipboard: Bool = false,
         revealInFinder: Bool = false,
         clearState: Bool = false,
@@ -59,7 +61,7 @@ public struct CLIInvocation: Sendable, Equatable {
         jsonOutput: Bool = false,
         onlyIDs: Set<String> = [],
         skipIDs: Set<String> = [],
-        explicitOptIns: Set<String> = [],
+        enabledModules: Set<OptInModule> = [],
         rustOptions: RustOptions = RustOptions(),
         receiptPath: String? = nil,
         positionalArgs: [String] = []
@@ -74,6 +76,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.noShellRC = noShellRC
         self.strictExit = strictExit
         self.revertAll = revertAll
+        self.listAll = listAll
         self.copyToClipboard = copyToClipboard
         self.revealInFinder = revealInFinder
         self.clearState = clearState
@@ -81,7 +84,11 @@ public struct CLIInvocation: Sendable, Equatable {
         self.jsonOutput = jsonOutput
         self.onlyIDs = onlyIDs
         self.skipIDs = skipIDs
-        self.explicitOptIns = explicitOptIns
+        var modules = enabledModules
+        if rustOptions.enabled {
+            modules.insert(.rust)
+        }
+        self.enabledModules = modules
         self.rustOptions = rustOptions
         self.receiptPath = receiptPath
         self.positionalArgs = positionalArgs
@@ -93,7 +100,8 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
     case unknownFlag(String)
     case missingValue(String)
     case invalidValue(flag: String, value: String, allowed: String)
-    case unknownRuleID(flag: String, id: String, suggestion: String?)
+    case removedProfile(String)
+    case unknownRuleID(flag: String, id: String, suggestion: String?, retiredNote: String? = nil)
 
     public var errorDescription: String? {
         switch self {
@@ -105,15 +113,20 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
             return "Option '\(flag)' requires a value."
         case .invalidValue(let flag, let value, let allowed):
             return "Invalid value '\(value)' for '\(flag)'. Allowed: \(allowed)."
-        case .unknownRuleID(let flag, let id, let suggestion):
+        case .removedProfile(let message):
+            return message
+        case .unknownRuleID(let flag, let id, let suggestion, let retiredNote):
+            if let note = retiredNote {
+                return "Rule ID '\(id)' passed to \(flag) is no longer present. \(note)"
+            }
             let hint = suggestion.map { " Did you mean '\($0)'?" } ?? ""
-            return "Unknown rule ID '\(id)' passed to \(flag).\(hint) Run `yolomac list --profile yolo --rust` to view all rule IDs."
+            return "Unknown rule ID '\(id)' passed to \(flag).\(hint) Run `yolomac list --all` to view all rule IDs."
         }
     }
 }
 
 public enum CLIParser {
-    public static let versionString = "0.1.0"
+    public static let versionString = "0.2.0"
 
     /// Splits `--flag=value` tokens into `["--flag", "value"]` (stops splitting after `--`).
     private static func normalizeEqualsArgs(_ rawArgs: [String]) -> [String] {
@@ -199,6 +212,11 @@ public enum CLIParser {
                 return inv
             case "--profile", "-p":
                 let val = try nextValue(for: arg)
+                if val.lowercased() == "yolo" {
+                    throw CLIParseError.removedProfile(
+                        "Profile 'yolo' was split into explicit opt-in flags: use `--profile agentic --always-on` (docked/overnight hosts), `--desktop-qol` (Finder & key-repeat), and/or `--disable-boot-spotlight` (headless build boxes)."
+                    )
+                }
                 guard let profile = Profile(rawValue: val) else {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: Profile.allCases.map(\.rawValue).joined(separator: ", "))
                 }
@@ -218,6 +236,7 @@ public enum CLIParser {
                 inv.strictExit = true
             case "--all":
                 inv.revertAll = true
+                inv.listAll = true
             case "--copy":
                 inv.copyToClipboard = true
             case "--reveal":
@@ -242,13 +261,19 @@ public enum CLIParser {
                     throw CLIParseError.missingValue(arg)
                 }
                 inv.skipIDs.formUnion(ids)
+            case "--always-on":
+                inv.enabledModules.insert(.alwaysOn)
+            case "--desktop-qol":
+                inv.enabledModules.insert(.desktopQoL)
             case "--disable-boot-spotlight":
-                inv.explicitOptIns.insert("spotlight.global-disable")
+                inv.enabledModules.insert(.disableBootSpotlight)
             case "--rust":
                 inv.rustOptions.enabled = true
+                inv.enabledModules.insert(.rust)
             case "--ext-volume":
                 let val = try nextValue(for: arg)
                 inv.rustOptions.enabled = true
+                inv.enabledModules.insert(.rust)
                 inv.rustOptions.externalVolumePath = val
             case "--rust-routing":
                 let val = try nextValue(for: arg)
@@ -256,6 +281,7 @@ public enum CLIParser {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: RustRoutingMode.allCases.map(\.rawValue).joined(separator: ", "))
                 }
                 inv.rustOptions.enabled = true
+                inv.enabledModules.insert(.rust)
                 inv.rustOptions.routingMode = mode
             case "--rust-cache":
                 let val = try nextValue(for: arg)
@@ -263,6 +289,7 @@ public enum CLIParser {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: RustCacheBackend.allCases.map(\.rawValue).joined(separator: ", "))
                 }
                 inv.rustOptions.enabled = true
+                inv.enabledModules.insert(.rust)
                 inv.rustOptions.cacheBackend = backend
             case "--rust-cache-gb":
                 let val = try nextValue(for: arg)
@@ -270,11 +297,13 @@ public enum CLIParser {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: "integer GiB between 1 and 2048")
                 }
                 inv.rustOptions.enabled = true
+                inv.enabledModules.insert(.rust)
                 inv.rustOptions.cacheSizeGiB = gb
             case "--no-rust-ssd-profile":
                 inv.rustOptions.ssdFriendlyDebugProfile = false
             case "--rust-no-incremental":
                 inv.rustOptions.enabled = true
+                inv.enabledModules.insert(.rust)
                 inv.rustOptions.ephemeralNonIncremental = true
             case "--single-dev":
                 inv.rustOptions.agenticConcurrency = false
@@ -293,10 +322,10 @@ public enum CLIParser {
 
         // Strict validation of --only / --skip rule IDs so typos never silently pass.
         if let bad = RuleRegistry.validateRuleIDs(inv.onlyIDs).first {
-            throw CLIParseError.unknownRuleID(flag: "--only", id: bad.unknown, suggestion: bad.suggestion)
+            throw CLIParseError.unknownRuleID(flag: "--only", id: bad.unknown, suggestion: bad.suggestion, retiredNote: bad.retiredNote)
         }
         if let bad = RuleRegistry.validateRuleIDs(inv.skipIDs).first {
-            throw CLIParseError.unknownRuleID(flag: "--skip", id: bad.unknown, suggestion: bad.suggestion)
+            throw CLIParseError.unknownRuleID(flag: "--skip", id: bad.unknown, suggestion: bad.suggestion, retiredNote: bad.retiredNote)
         }
 
         return inv
@@ -311,24 +340,24 @@ public enum CLIParser {
 
         SUBCOMMANDS:
           wizard                   Interactive one-time setup wizard (default when run with no args)
-          audit                    Read-only health check of Spotlight, Security/TCC, Storage, Limits & Rust
-          apply                    Apply selected profile (supports --dry-run, saves state receipt for revert)
+          audit                    Read-only health check of Spotlight, Security/TCC, Storage, Limits & modules
+          apply                    Apply selected profile + opt-in modules (supports --dry-run, saves revert receipt)
           revert                   Revert the latest unreverted receipt (or --all / --receipt <path>)
           receipts                 List saved apply receipts and their active/reverted state
-          list                     Tabulate all settings, profiles, and automation modes
+          list                     Tabulate rules, profiles, opt-in modules, and automation modes (use --all for full matrix)
           volumes                  Inspect mounted external drives for APFS qualification
           rust <status|pause|resume>
                                    Inspect Rust routing/sccache state or pause/resume external SSD build-dir
           ack [<rule-id>|--clear]  Acknowledge completed manual GUI checks so audit stays quiet
           open-panes [pane]        Open System Settings panes (spotlight|devtools|local-network|fda|accessibility|automation|all)
                                    Supports `--copy` (copy detected paths) and `--reveal` (open Finder) for spotlight
-          unquarantine <path>...   Strip com.apple.quarantine recursively from path(s)
+          unquarantine <path>...   Strip com.apple.quarantine recursively from specific trusted path(s)
           awake -- <cmd>           Run a build or agent loop under `caffeinate -dims` without changing pmset
           completions <zsh|bash|fish>
                                    Print shell completion script
 
-        PROFILES & CORE OPTIONS:
-          -p, --profile <standard|agentic|yolo>   Target profile (default: standard)
+        CORE PROFILES & OPTIONS:
+          -p, --profile <standard|agentic>        Base profile (default: standard; zero security weakening)
           -n, --dry-run                           Preview exact actions without modifying the system
           -y, --yes                               Skip confirmation prompt on apply
               --no-sudo                           Skip rules requiring sudo (apply user-level tweaks only)
@@ -337,14 +366,19 @@ public enum CLIParser {
               --only <id1,id2>                    Run only specific rule IDs (validated strictly)
               --skip <id1,id2>                    Exclude specific rule IDs (validated strictly)
               --strict                            For `audit`: exit 1 if any automated fix is still pending
-              --all                               For `revert`: revert all unreverted receipts in reverse order
-              --disable-boot-spotlight            Explicitly opt in to disabling Spotlight on / (breaks Cmd+Space)
+              --all                               For `list`: show all profiles & opt-in modules; for `revert`: revert all active receipts
               --json                              Emit machine-readable JSON output
               --receipt <path>                    Specific receipt JSON file for `revert`
               --allow-root                        Override safety check against running `sudo yolomac`
 
-        OPTIONAL EXTERNAL-SSD & AGENTIC RUST OPTIONS:
-              --rust                              Enable the high-velocity agentic Rust module
+        ORTHOGONAL OPT-IN MODULES (pick only what fits your Mac's role & taste):
+              --always-on                         Keep AC-powered Mac awake (pmset -c sleep 0 displaysleep 30; battery untouched)
+              --desktop-qol                       Developer Finder defaults (extensions/dotfiles/pathbar) + editor key-repeat
+                                                  (disables press-and-hold accents; use `--skip desktop.key-repeat` to keep accents)
+              --disable-boot-spotlight            Headless/CI build-box only: disable Spotlight on / (breaks Cmd+Space & Settings search)
+              --rust                              Enable the external-SSD & high-velocity agentic Rust module
+
+        OPTIONAL EXTERNAL-SSD & AGENTIC RUST OPTIONS (implies --rust):
               --ext-volume </Volumes/Name>        Route Rust builds & cache to an external APFS SSD (rejects ExFAT)
               --rust-routing <mode>               auto | build-dir | wrapper | global-target | none (default: auto)
               --rust-cache <backend>              sccache | kache | zccache | none (default: sccache)
@@ -355,8 +389,12 @@ public enum CLIParser {
               --force-cargo-merge                 Back up and replace conflicting ~/.cargo/config.toml tables
 
         EXAMPLES:
+          yolomac list --all
           yolomac audit --profile agentic --rust
           yolomac apply --profile=agentic --dry-run
+          yolomac apply --profile agentic --desktop-qol --dry-run
+          yolomac apply --profile agentic --always-on --dry-run
+          yolomac apply --profile agentic --always-on --disable-boot-spotlight --dry-run
           yolomac apply --profile agentic --rust --ext-volume /Volumes/DevSSD --rust-cache sccache --dry-run
           yolomac rust pause && yolomac rust resume
           yolomac receipts && yolomac revert --dry-run
@@ -383,7 +421,7 @@ public enum ShellCompletions {
               local -a subcommands rules profiles rust_cmds
               subcommands=(\(subcommands))
               rules=(\(ruleIDs))
-              profiles=(standard agentic yolo)
+              profiles=(standard agentic)
               rust_cmds=(status pause resume)
 
               if (( CURRENT == 2 )); then
@@ -406,7 +444,7 @@ public enum ShellCompletions {
                   ;;
                 *)
                   _arguments \\
-                    '(-p --profile)'{-p,--profile}'[Target profile]:profile:(standard agentic yolo)' \\
+                    '(-p --profile)'{-p,--profile}'[Base profile]:profile:(standard agentic)' \\
                     '(-n --dry-run)'{-n,--dry-run}'[Preview without mutating]' \\
                     '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \\
                     '--no-sudo[Skip sudo rules]' \\
@@ -415,7 +453,10 @@ public enum ShellCompletions {
                     '--only[Run specific rule IDs]:rule:(\(ruleIDs))' \\
                     '--skip[Skip specific rule IDs]:rule:(\(ruleIDs))' \\
                     '--strict[Exit non-zero if fixes needed]' \\
-                    '--all[Revert all unreverted receipts]' \\
+                    '--all[Show all rules or revert all receipts]' \\
+                    '--always-on[Keep AC-powered Mac awake (pmset -c sleep 0)]' \\
+                    '--desktop-qol[Developer Finder & editor key-repeat defaults]' \\
+                    '--disable-boot-spotlight[Headless build box: disable Spotlight on /]' \\
                     '--rust[Enable agentic Rust module]' \\
                     '--ext-volume[External APFS SSD mount]:directory:_directories' \\
                     '--rust-routing[Cargo routing mode]:mode:(auto build-dir wrapper global-target none)' \\
@@ -441,7 +482,7 @@ public enum ShellCompletions {
               fi
               case "$prev" in
                 --profile|-p)
-                  COMPREPLY=( $(compgen -W "standard agentic yolo" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "standard agentic" -- "$cur") )
                   ;;
                 --only|--skip|ack)
                   COMPREPLY=( $(compgen -W "\(ruleIDs)" -- "$cur") )
@@ -462,7 +503,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --dry-run --yes --no-sudo --no-shell-rc --open-panes --only --skip --strict --all --rust --ext-volume --rust-routing --rust-cache --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --dry-run --yes --no-sudo --no-shell-rc --open-panes --only --skip --strict --all --always-on --desktop-qol --disable-boot-spotlight --rust --ext-volume --rust-routing --rust-cache --json" -- "$cur") )
                   ;;
               esac
             }
@@ -474,13 +515,16 @@ public enum ShellCompletions {
             for sub in CLISubcommand.allCases where sub != .help && sub != .version {
                 lines.append("complete -c yolomac -n '__fish_use_subcommand' -a '\(sub.rawValue)'")
             }
-            lines.append("complete -c yolomac -l profile -s p -xa 'standard agentic yolo'")
+            lines.append("complete -c yolomac -l profile -s p -xa 'standard agentic'")
             lines.append("complete -c yolomac -l dry-run -s n")
             lines.append("complete -c yolomac -l yes -s y")
             lines.append("complete -c yolomac -l no-sudo")
             lines.append("complete -c yolomac -l no-shell-rc")
             lines.append("complete -c yolomac -l strict")
             lines.append("complete -c yolomac -l all")
+            lines.append("complete -c yolomac -l always-on")
+            lines.append("complete -c yolomac -l desktop-qol")
+            lines.append("complete -c yolomac -l disable-boot-spotlight")
             lines.append("complete -c yolomac -l rust")
             lines.append("complete -c yolomac -l rust-cache -xa 'sccache kache zccache none'")
             lines.append("complete -c yolomac -l rust-routing -xa 'auto build-dir wrapper global-target none'")

@@ -240,17 +240,98 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertTrue(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/cargo-recommended.toml")))
     }
 
-    func testBootSpotlightNeverRunsWithoutExplicitOptInEvenInYoloProfile() throws {
+    func testOrthogonalModulesAreOptInAndSpotlightGlobalRequiresExplicitFlag() throws {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
         let runner = MockCommandRunner()
 
-        let yoloCtx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .yolo)
-        let selected = RuleRegistry.selectRules(profile: .yolo, rustEnabled: false, explicitOptIns: yoloCtx.explicitOptIns)
-        XCTAssertFalse(selected.contains(where: { $0.metadata.id == "spotlight.global-disable" }))
+        // Base `agentic` profile must NOT include any opt-in module rules or removed quarantine rules.
+        let baseSelected = RuleRegistry.selectRules(profile: .agentic)
+        let baseIDs = Set(baseSelected.map(\.metadata.id))
+        XCTAssertFalse(baseIDs.contains("spotlight.global-disable"))
+        XCTAssertFalse(baseIDs.contains("power.ac-awake"))
+        XCTAssertFalse(baseIDs.contains("desktop.finder"))
+        XCTAssertFalse(baseIDs.contains("desktop.key-repeat"))
+        XCTAssertFalse(baseIDs.contains("rust.cargo-config"))
+        XCTAssertFalse(RuleRegistry.allRuleIDs().contains("security.brew-no-quarantine"))
+        XCTAssertFalse(RuleRegistry.allRuleIDs().contains("security.ls-quarantine-off"))
 
-        let explicitSelected = RuleRegistry.selectRules(profile: .yolo, rustEnabled: false, explicitOptIns: ["spotlight.global-disable"])
+        // Enabling `--always-on` and `--desktop-qol` selects their exact rules without enabling boot Spotlight disable.
+        let withModules = RuleRegistry.selectRules(
+            profile: .agentic,
+            enabledModules: [.alwaysOn, .desktopQoL],
+            skipIDs: ["desktop.key-repeat"]
+        )
+        let moduleIDs = Set(withModules.map(\.metadata.id))
+        XCTAssertTrue(moduleIDs.contains("power.ac-awake"))
+        XCTAssertTrue(moduleIDs.contains("desktop.finder"))
+        XCTAssertFalse(moduleIDs.contains("desktop.key-repeat"))
+        XCTAssertFalse(moduleIDs.contains("spotlight.global-disable"))
+
+        // Boot Spotlight disable requires explicit `.disableBootSpotlight` module both for selection and apply.
+        let explicitSelected = RuleRegistry.selectRules(profile: .agentic, enabledModules: [.disableBootSpotlight])
         XCTAssertTrue(explicitSelected.contains(where: { $0.metadata.id == "spotlight.global-disable" }))
+
+        let unguardedCtx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
+        var records: [RevertRecord] = []
+        let skipped = SpotlightGlobalDisableRule().apply(context: unguardedCtx, dryRun: false, records: &records)
+        XCTAssertEqual(skipped.status, .skipped)
+    }
+
+    func testDesktopQoLSplitAndLegacyYoloReceiptDecoding() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        var defaultsStore: [String: String] = [:]
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/defaults", args.first == "read", args.count >= 3 {
+                if let v = defaultsStore["\(args[1])::\(args[2])"] {
+                    return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "")
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
+            }
+            if exe == "/usr/bin/defaults", args.first == "write", args.count >= 5 {
+                defaultsStore["\(args[1])::\(args[2])"] = args[4]
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if exe == "/usr/bin/defaults", args.first == "delete", args.count >= 3 {
+                defaultsStore.removeValue(forKey: "\(args[1])::\(args[2])")
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(
+            fs: fs,
+            runner: runner,
+            hardware: sampleHardware,
+            profile: .standard,
+            enabledModules: [.desktopQoL]
+        )
+        let applied = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["desktop.finder", "desktop.key-repeat"])
+        XCTAssertFalse(applied.outcomes.contains(where: { $0.status == .failed }))
+        XCTAssertEqual(defaultsStore["com.apple.finder::AppleShowAllFiles"], "true")
+        XCTAssertEqual(defaultsStore["NSGlobalDomain::ApplePressAndHoldEnabled"], "false")
+
+        let receipt = try ReceiptStore(fs: fs).loadLatest()
+        let reverted = YoloMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        XCTAssertFalse(reverted.outcomes.contains(where: { $0.status == .failed }))
+        XCTAssertNil(defaultsStore["com.apple.finder::AppleShowAllFiles"])
+        XCTAssertNil(defaultsStore["NSGlobalDomain::ApplePressAndHoldEnabled"])
+
+        // Legacy v0.1.0 receipt JSON containing `"profile": "yolo"` must still decode cleanly for revert.
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "id": "20261214-000000-abcd1234",
+          "createdAtISO8601": "2026-12-14T00:00:00Z",
+          "profile": "yolo",
+          "macOSVersion": "26.7.4",
+          "backupDirectory": "/tmp/backup",
+          "records": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(StateReceipt.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.profile, .agentic)
     }
 
     func testOlderCargoFallsBackToWorkspaceWrapperAndOmitsMissingCacheBinary() throws {
@@ -484,9 +565,9 @@ final class EngineApplyRevertTests: XCTestCase {
         // Live env var should satisfy audit even without yolomac shell file
         let fs2 = try SandboxFileSystem()
         defer { fs2.cleanup() }
-        fs2.envVars["HOMEBREW_CASK_OPTS"] = "--no-quarantine"
+        fs2.envVars["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         let ctx2 = SettingContext(fs: fs2, runner: runner, hardware: sampleHardware, profile: .agentic)
-        XCTAssertEqual(BrewNoQuarantineRule().audit(context: ctx2).status, .configured)
+        XCTAssertEqual(HomebrewAgentEnvRule().audit(context: ctx2).status, .configured)
     }
 
     func testTouchIDSudoIncludesPamReattachAndPrivateStaging() throws {

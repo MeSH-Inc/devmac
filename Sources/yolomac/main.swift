@@ -50,15 +50,15 @@ func runMain() -> Int32 {
     case .list:
         let rules = RuleRegistry.selectRules(
             profile: invocation.profile,
-            rustEnabled: invocation.rustOptions.enabled,
+            enabledModules: invocation.enabledModules,
             onlyIDs: invocation.onlyIDs,
             skipIDs: invocation.skipIDs,
-            explicitOptIns: invocation.explicitOptIns
+            includeAll: invocation.listAll
         )
         if invocation.jsonOutput {
             TerminalUI.printJSON(rules.map(\.metadata))
         } else {
-            TerminalUI.printRuleList(rules)
+            TerminalUI.printRuleList(rules, showingAll: invocation.listAll)
         }
         return 0
 
@@ -105,8 +105,12 @@ func runMain() -> Int32 {
             return 0
         }
         if let bad = RuleRegistry.validateRuleIDs(Set(invocation.positionalArgs)).first {
-            let hint = bad.suggestion.map { " Did you mean '\($0)'?" } ?? ""
-            fputs("Error: Unknown rule ID '\(bad.unknown)'.\(hint)\n", stderr)
+            if let note = bad.retiredNote {
+                fputs("Error: Rule ID '\(bad.unknown)' is no longer present. \(note)\n", stderr)
+            } else {
+                let hint = bad.suggestion.map { " Did you mean '\($0)'?" } ?? ""
+                fputs("Error: Unknown rule ID '\(bad.unknown)'.\(hint)\n", stderr)
+            }
             return 2
         }
         do {
@@ -162,14 +166,14 @@ func runMain() -> Int32 {
             openGuidedPanes: false,
             allowSudo: invocation.allowSudo,
             noShellRC: invocation.noShellRC,
-            explicitOptIns: invocation.explicitOptIns
+            enabledModules: invocation.enabledModules
         )
         let summary = YoloMacEngine.audit(
             context: context,
             onlyIDs: invocation.onlyIDs,
             skipIDs: invocation.skipIDs
         )
-        let showHint = !invocation.profileExplicitlySet && !invocation.rustOptions.enabled && invocation.onlyIDs.isEmpty
+        let showHint = !invocation.profileExplicitlySet && invocation.enabledModules.isEmpty && invocation.onlyIDs.isEmpty
         if invocation.jsonOutput {
             TerminalUI.printJSON(summary)
         } else {
@@ -189,7 +193,7 @@ func runMain() -> Int32 {
             openGuidedPanes: invocation.openPanes,
             allowSudo: invocation.allowSudo,
             noShellRC: invocation.noShellRC,
-            explicitOptIns: invocation.explicitOptIns
+            enabledModules: invocation.enabledModules
         )
 
         if !invocation.dryRun && !invocation.assumeYes && !invocation.jsonOutput {

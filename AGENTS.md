@@ -28,7 +28,14 @@ Summarize only actionable items (`needs-action`, `warning`, `error`, `guided-req
 2. **Automated system-level changes** (`sudo` required)
 3. **Manual System Settings actions** (cannot be automated under SIP/TCC)
 
-Default to `standard` or `agentic`. Do not suggest `yolo` or `--disable-boot-spotlight` unless the user explicitly asks for them (disabling boot-volume Spotlight breaks Cmd+Space app and Settings search).
+Default to `standard` or `agentic` — both profiles make zero Gatekeeper/security weakenings and have no destructive UX tradeoffs. Only propose orthogonal opt-in modules when they match the user's host role and explicit preferences:
+
+- `--rust` (+ `--ext-volume /Volumes/<APFS>`): Rust developers or multi-worktree setups offloading build artifacts/caches.
+- `--always-on` (`power.ac-awake`): docked workstations, Mac mini/Studio nodes, or overnight agent runners. For daily-driver laptops, recommend per-command `yolomac awake -- <cmd>` instead of global AC `pmset` changes.
+- `--desktop-qol` (`desktop.finder`, `desktop.key-repeat`): personal keyboard/Vim-first Macs. Always mention that `desktop.key-repeat` disables macOS press-and-hold diacritics (`é`/`ñ`) and can be excluded with `--skip desktop.key-repeat`.
+- `--disable-boot-spotlight` (`spotlight.global-disable`): **only** headless/SSH-only CI or build boxes (or users who explicitly ask for it knowing it breaks Cmd+Space app launch, Finder, Mail, and System Settings search).
+
+Note: `yolomac` intentionally does **not** set `HOMEBREW_CASK_OPTS="--no-quarantine"` (removed in Homebrew 5.0+) or `LSQuarantine=false` (ignored on modern macOS). If a specific downloaded CLI or browser driver hits quarantine, use `yolomac unquarantine <path>`.
 
 ### 2. Check existing dotfiles and Cargo config before applying
 
@@ -68,9 +75,10 @@ yolomac open-panes devtools spotlight --copy
 
 Remind the user of three macOS-specific details that commonly trip people up:
 
-1. **Spotlight Privacy hidden dotfiles:** in macOS's folder picker, press `Cmd+Shift+.` to reveal hidden directories or `Cmd+Shift+G` to paste paths like `~/.cargo`, `~/.npm`, `~/.cache`, and `~/.rustup`.
-2. **Developer Tools & multiplexers:** toggle ON every terminal and IDE that runs builds/tests. If the user runs `tmux` or `zellij`, add the multiplexer binary itself too, otherwise child processes do not inherit the `syspolicyd`/XProtect exemption.
-3. **Touch ID inside `tmux`:** macOS's native `pam_tid.so` does not prompt inside `tmux` unless `pam-reattach` (`brew install pam-reattach`) is installed.
+- **TCC pre-flight (`security.tcc-preflight`):** never tell users to blindly grant Full Disk Access to every app. Explain that FDA is only needed if tools read macOS-protected folders, and Accessibility/Automation are only needed if agents drive GUI apps.
+- **Spotlight Privacy hidden dotfiles:** in macOS's folder picker, press `Cmd+Shift+.` to reveal hidden directories or `Cmd+Shift+G` to paste paths like `~/.cargo`, `~/.npm`, `~/.cache`, and `~/.rustup`.
+- **Developer Tools & multiplexers:** toggle ON every terminal and IDE that runs builds/tests. If the user runs `tmux` or `zellij`, add the multiplexer binary itself too, otherwise child processes do not inherit the `syspolicyd`/XProtect exemption.
+- **Touch ID inside `tmux`:** macOS's native `pam_tid.so` does not prompt inside `tmux` unless `pam-reattach` (`brew install pam-reattach`) is installed.
 
 Once the user confirms the manual panes are set, offer `yolomac ack security.dev-tools spotlight.privacy-guide` so future audits report them cleanly.
 

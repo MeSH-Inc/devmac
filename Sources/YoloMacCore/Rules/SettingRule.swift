@@ -22,7 +22,7 @@ public struct SettingContext: Sendable {
     public let openGuidedPanes: Bool
     public let allowSudo: Bool
     public let noShellRC: Bool
-    public let explicitOptIns: Set<String>
+    public let enabledModules: Set<OptInModule>
     public let backupDirectory: String
 
     public init(
@@ -34,7 +34,7 @@ public struct SettingContext: Sendable {
         openGuidedPanes: Bool = false,
         allowSudo: Bool = true,
         noShellRC: Bool = false,
-        explicitOptIns: Set<String> = [],
+        enabledModules: Set<OptInModule> = [],
         backupDirectory: String = ""
     ) {
         self.fs = fs
@@ -45,7 +45,11 @@ public struct SettingContext: Sendable {
         self.openGuidedPanes = openGuidedPanes
         self.allowSudo = allowSudo
         self.noShellRC = noShellRC
-        self.explicitOptIns = explicitOptIns
+        var modules = enabledModules
+        if rustOptions.enabled {
+            modules.insert(.rust)
+        }
+        self.enabledModules = modules
         self.backupDirectory = backupDirectory
     }
 

@@ -53,7 +53,10 @@ enum TerminalUI {
 
     static func printAudit(_ summary: AuditSummary, showProfileHint: Bool = false) {
         printBanner(hardware: summary.hardware)
-        print(bold("Audit Profile: ") + cyan(summary.profile.rawValue))
+        let modulesSuffix = summary.enabledModules.isEmpty
+            ? ""
+            : "  " + bold("Modules: ") + yellow(summary.enabledModules.map(\.cliFlag).joined(separator: ", "))
+        print(bold("Audit Profile: ") + cyan(summary.profile.rawValue) + modulesSuffix)
         print("")
 
         var lastCategory: SettingCategory? = nil
@@ -91,7 +94,7 @@ enum TerminalUI {
                 + dim(" (verify via `yolomac open-panes`, then silence with `yolomac ack <rule-id>`)"))
         }
         if showProfileHint {
-            print(dim("Tip: run `yolomac audit --profile agentic --rust` to also check agentic and Rust build settings."))
+            print(dim("Tip: run `yolomac audit --profile agentic --rust` to also check agentic and Rust rules, or `yolomac list --all` to see all profiles and optional modules."))
         }
     }
 
@@ -136,7 +139,10 @@ enum TerminalUI {
     static func printApply(_ summary: ApplySummary, hardware: HardwareProfile) {
         printBanner(hardware: hardware)
         let mode = summary.dryRun ? yellow("DRY-RUN PREVIEW (no changes made)") : green("LIVE APPLY")
-        print(bold("Mode: ") + mode + "  " + bold("Profile: ") + cyan(summary.profile.rawValue))
+        let modulesSuffix = summary.enabledModules.isEmpty
+            ? ""
+            : "  " + bold("Modules: ") + yellow(summary.enabledModules.map(\.cliFlag).joined(separator: ", "))
+        print(bold("Mode: ") + mode + "  " + bold("Profile: ") + cyan(summary.profile.rawValue) + modulesSuffix)
         print("")
 
         for outcome in summary.outcomes {
@@ -179,8 +185,11 @@ enum TerminalUI {
         }
     }
 
-    static func printRuleList(_ rules: [SettingRule]) {
-        print(bold("yolomac Settings Matrix (\(rules.count) rules)"))
+    static func printRuleList(_ rules: [SettingRule], showingAll: Bool = false) {
+        let heading = showingAll
+            ? "yolomac Settings Matrix (\(rules.count) rules — all profiles & opt-in modules)"
+            : "yolomac Settings Matrix (\(rules.count) rules)"
+        print(bold(heading))
         print("")
         var lastCat: SettingCategory? = nil
         for rule in rules {
@@ -190,9 +199,19 @@ enum TerminalUI {
                 print(bold("== \(m.category.rawValue) =="))
                 lastCat = m.category
             }
-            let optInTag = m.explicitOptInOnly ? red(" [explicit-opt-in]") : ""
-            print("  \(bold(m.id.padding(toLength: 28, withPad: " ", startingAt: 0))) \(cyan(m.profile.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0))) \(dim(m.automation.badge.padding(toLength: 11, withPad: " ", startingAt: 0))) \(m.title)\(optInTag)")
+            let paddedScope = m.scopeLabel.padding(toLength: 25, withPad: " ", startingAt: 0)
+            let styledScope: String
+            if let module = m.module {
+                styledScope = module == .disableBootSpotlight ? red(paddedScope) : yellow(paddedScope)
+            } else {
+                styledScope = cyan(paddedScope)
+            }
+            print("  \(bold(m.id.padding(toLength: 28, withPad: " ", startingAt: 0))) \(styledScope) \(dim(m.automation.badge.padding(toLength: 11, withPad: " ", startingAt: 0))) \(m.title)")
             print("    \(dim(m.summary))")
+        }
+        if !showingAll {
+            print("")
+            print(dim("Tip: run `yolomac list --all` to inspect all profiles and orthogonal opt-in modules (--always-on, --desktop-qol, --rust, --disable-boot-spotlight)."))
         }
     }
 

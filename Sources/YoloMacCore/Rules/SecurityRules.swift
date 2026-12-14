@@ -306,8 +306,8 @@ public struct TCCPreflightRule: SettingRule {
     public let metadata = SettingMetadata(
         id: "security.tcc-preflight",
         category: .security,
-        title: "Pre-flight TCC permissions for agent hosts (FDA, Accessibility, Automation)",
-        summary: "Prevents unattended agent loops from hanging on modal macOS permission popups without disabling SIP or tampering with TCC.db.",
+        title: "Review optional TCC permissions for agent hosts (FDA, Accessibility, Automation)",
+        summary: "Guided review only (never mutates TCC.db): grant only what your workflow needs — Full Disk Access for protected dirs, Accessibility/Automation only if agents drive GUI apps.",
         profile: .agentic,
         automation: .guidedGUI,
         reversible: true
@@ -322,8 +322,8 @@ public struct TCCPreflightRule: SettingRule {
         return AuditReportItem(
             metadata: metadata,
             status: .guidedRequired,
-            detail: "Verify Full Disk Access (and Accessibility/Automation if driving UI) for your terminal/IDE host apps.",
-            remediation: "Review Privacy & Security panes for your agent host apps.",
+            detail: "Optional per-workflow review: grant Full Disk Access only if tools read protected dirs, and Accessibility/Automation only if agents drive GUI apps.",
+            remediation: "Review only needed panes via `yolomac open-panes fda|accessibility|automation`, then `yolomac ack security.tcc-preflight`.",
             guidedURLs: [Self.fullDiskURL, Self.accessibilityURL, Self.automationURL],
             suggestedItems: apps
         )
@@ -338,68 +338,11 @@ public struct TCCPreflightRule: SettingRule {
             ruleID: metadata.id,
             title: metadata.title,
             status: .guided,
-            detail: "Review Full Disk Access, Accessibility, and Automation for the listed host apps to eliminate mid-run modal popups.",
+            detail: "Optional review: grant Full Disk Access only for protected folders, and Accessibility/Automation only if agents drive UI.",
             commands: ["open \"\(Self.fullDiskURL)\""],
             guidedURLs: [Self.fullDiskURL, Self.accessibilityURL, Self.automationURL],
             suggestedItems: apps
         )
-    }
-}
-
-public struct BrewNoQuarantineRule: SettingRule {
-    public let metadata = SettingMetadata(
-        id: "security.brew-no-quarantine",
-        category: .security,
-        title: "Export HOMEBREW_CASK_OPTS=\"--no-quarantine\"",
-        summary: "Prevents Homebrew-installed CLI tools and GUI dev apps from being stalled by com.apple.quarantine prompts.",
-        profile: .agentic,
-        automation: .autoUser,
-        reversible: true
-    )
-
-    public init() {}
-
-    public func audit(context: SettingContext) -> AuditReportItem {
-        if RuleHelpers.isEnvConfigured(varName: "HOMEBREW_CASK_OPTS", expectedSubstring: "--no-quarantine", section: "quarantine", context: context) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is active.")
-        }
-        return AuditReportItem(
-            metadata: metadata,
-            status: .needsAction,
-            detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is not configured.",
-            remediation: "Run `yolomac apply --profile agentic`."
-        )
-    }
-
-    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is already configured.")
-        }
-        let body = """
-        export HOMEBREW_CASK_OPTS="--no-quarantine"
-        """
-        do {
-            let changed = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "quarantine",
-                body: body,
-                context: context,
-                dryRun: dryRun,
-                records: &records
-            )
-            if !changed {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured in \(context.shellEnvFile).")
-            }
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: dryRun ? .wouldApply : .applied,
-                detail: dryRun ? "Would export HOMEBREW_CASK_OPTS=\"--no-quarantine\" in \(context.shellEnvFile)" : "Exported HOMEBREW_CASK_OPTS=\"--no-quarantine\" in \(context.shellEnvFile).",
-                commands: ["export HOMEBREW_CASK_OPTS=\"--no-quarantine\""]
-            )
-        } catch {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
-        }
     }
 }
 
@@ -440,58 +383,6 @@ public struct FirewallAuditRule: SettingRule {
             title: metadata.title,
             status: item.status == .warning ? .warning : .alreadyConfigured,
             detail: item.detail
-        )
-    }
-}
-
-public struct LSQuarantineOffRule: SettingRule {
-    public let metadata = SettingMetadata(
-        id: "security.ls-quarantine-off",
-        category: .security,
-        title: "Suppress LaunchServices \"downloaded from Internet\" dialog",
-        summary: "YOLO opt-in: removes the first-open quarantine dialog (note: macOS 15+ Gatekeeper notarization still applies).",
-        profile: .yolo,
-        automation: .autoUser,
-        reversible: true
-    )
-
-    public init() {}
-
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let val = RuleHelpers.readDefault(domain: "com.apple.LaunchServices", key: "LSQuarantine", runner: context.runner)
-        if val == "0" || val?.lowercased() == "false" {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "LSQuarantine dialog is suppressed.")
-        }
-        return AuditReportItem(
-            metadata: metadata,
-            status: .needsAction,
-            detail: "LSQuarantine dialog is enabled (macOS default).",
-            remediation: "defaults write com.apple.LaunchServices LSQuarantine -bool false"
-        )
-    }
-
-    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "LSQuarantine already disabled.")
-        }
-        let res = RuleHelpers.writeDefaultBool(
-            ruleID: metadata.id,
-            domain: "com.apple.LaunchServices",
-            key: "LSQuarantine",
-            value: false,
-            context: context,
-            dryRun: dryRun,
-            records: &records
-        )
-        guard res.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr)
-        }
-        return ActionOutcome(
-            ruleID: metadata.id,
-            title: metadata.title,
-            status: dryRun ? .wouldApply : .applied,
-            detail: dryRun ? "Would set com.apple.LaunchServices LSQuarantine=false." : "Disabled LaunchServices quarantine dialog.",
-            commands: ["defaults write com.apple.LaunchServices LSQuarantine -bool false"]
         )
     }
 }

@@ -3,6 +3,7 @@ import Darwin
 
 public struct AuditSummary: Codable, Sendable {
     public let profile: Profile
+    public let enabledModules: [OptInModule]
     public let hardware: HardwareProfile
     public let items: [AuditReportItem]
 
@@ -16,6 +17,7 @@ public struct AuditSummary: Codable, Sendable {
 public struct ApplySummary: Codable, Sendable {
     public let dryRun: Bool
     public let profile: Profile
+    public let enabledModules: [OptInModule]
     public let receiptPath: String?
     public let outcomes: [ActionOutcome]
 }
@@ -43,10 +45,9 @@ public enum YoloMacEngine {
         let acked = AckStore(fs: context.fs).loadAcknowledgedIDs()
         let rules = RuleRegistry.selectRules(
             profile: context.profile,
-            rustEnabled: context.rustOptions.enabled,
+            enabledModules: context.enabledModules,
             onlyIDs: onlyIDs,
-            skipIDs: skipIDs,
-            explicitOptIns: context.explicitOptIns
+            skipIDs: skipIDs
         )
         let items = rules.map { rule -> AuditReportItem in
             let item = rule.audit(context: context)
@@ -62,7 +63,12 @@ public enum YoloMacEngine {
             }
             return item
         }
-        return AuditSummary(profile: context.profile, hardware: context.hardware, items: items)
+        return AuditSummary(
+            profile: context.profile,
+            enabledModules: context.enabledModules.sorted(),
+            hardware: context.hardware,
+            items: items
+        )
     }
 
     public static func apply(
@@ -88,16 +94,15 @@ public enum YoloMacEngine {
             openGuidedPanes: baseContext.openGuidedPanes,
             allowSudo: baseContext.allowSudo,
             noShellRC: baseContext.noShellRC,
-            explicitOptIns: baseContext.explicitOptIns,
+            enabledModules: baseContext.enabledModules,
             backupDirectory: backupDir
         )
 
         let rules = RuleRegistry.selectRules(
             profile: context.profile,
-            rustEnabled: context.rustOptions.enabled,
+            enabledModules: context.enabledModules,
             onlyIDs: onlyIDs,
-            skipIDs: skipIDs,
-            explicitOptIns: context.explicitOptIns
+            skipIDs: skipIDs
         )
 
         let needsSudo = rules.contains {
@@ -111,7 +116,13 @@ public enum YoloMacEngine {
                     status: .failed,
                     detail: "Interactive sudo authentication failed or was cancelled. Re-run with `--no-sudo` to apply user-level rules only, or run `sudo -v` first."
                 )
-                return ApplySummary(dryRun: false, profile: context.profile, receiptPath: nil, outcomes: [failedOutcome])
+                return ApplySummary(
+                    dryRun: false,
+                    profile: context.profile,
+                    enabledModules: context.enabledModules.sorted(),
+                    receiptPath: nil,
+                    outcomes: [failedOutcome]
+                )
             }
         }
 
@@ -140,6 +151,7 @@ public enum YoloMacEngine {
         return ApplySummary(
             dryRun: dryRun,
             profile: context.profile,
+            enabledModules: context.enabledModules.sorted(),
             receiptPath: receiptPath,
             outcomes: outcomes
         )

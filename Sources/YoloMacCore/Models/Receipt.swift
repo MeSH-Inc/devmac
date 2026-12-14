@@ -68,4 +68,22 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         self.records = records
         self.revertedAtISO8601 = revertedAtISO8601
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, createdAtISO8601, profile, macOSVersion, backupDirectory, records, revertedAtISO8601
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        self.id = try c.decode(String.self, forKey: .id)
+        self.createdAtISO8601 = try c.decode(String.self, forKey: .createdAtISO8601)
+        let rawProfile = try c.decode(String.self, forKey: .profile)
+        // Preserve revert compatibility for legacy v0.1.0 receipts written with profile="yolo".
+        self.profile = Profile(rawValue: rawProfile) ?? (rawProfile == "yolo" ? .agentic : .standard)
+        self.macOSVersion = try c.decode(String.self, forKey: .macOSVersion)
+        self.backupDirectory = try c.decode(String.self, forKey: .backupDirectory)
+        self.records = try c.decode([RevertRecord].self, forKey: .records)
+        self.revertedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .revertedAtISO8601)
+    }
 }

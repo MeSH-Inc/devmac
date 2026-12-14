@@ -10,29 +10,29 @@ public enum RuleRegistry {
             SpotlightNoIndexRootRule(),
             SpotlightPrivacyGuideRule(),
             SpotlightGlobalDisableRule(),
-            // Security, Gatekeeper & TCC
+            // Developer Security & Permissions
             DeveloperToolsTCCRule(),
             DevToolsSecurityRule(),
             TouchIDSudoRule(),
             LocalNetworkPreflightRule(),
             TCCPreflightRule(),
-            BrewNoQuarantineRule(),
             FirewallAuditRule(),
-            LSQuarantineOffRule(),
             // Storage, Time Machine & iCloud
             TimeMachineExclusionsRule(),
             ICloudWorkspaceAuditRule(),
             DisableDSStoreRule(),
-            DevFinderQoLRule(),
-            // Limits, Concurrency & Sleep
+            // Limits, Concurrency & Power
             MaxFilesLimitRule(),
             CrashReporterDialogRule(),
             AppNapDisableRule(),
             PowerACAwakeRule(),
-            // Git & Homebrew Hygiene
+            // Tooling Hygiene (Git & Homebrew)
             GitMacOSPerfRule(),
             HomebrewAgentEnvRule(),
-            // Optional External-SSD & Agentic Rust Module
+            // Desktop & Keyboard UX (--desktop-qol)
+            DesktopFinderRule(),
+            DesktopKeyRepeatRule(),
+            // Optional External-SSD & Agentic Rust Module (--rust)
             RustExternalVolumePrepRule(),
             RustCargoConfigRule(),
             RustCacheEnvAndDaemonRule(),
@@ -44,40 +44,54 @@ public enum RuleRegistry {
         Set(allRules().map(\.metadata.id))
     }
 
-    /// Returns any unknown rule IDs along with a suggested valid ID if a close prefix/substring match exists.
-    public static func validateRuleIDs(_ ids: Set<String>) -> [(unknown: String, suggestion: String?)] {
+    /// Migration hints for renamed or retired v0.1.0 rule IDs.
+    public static let retiredRuleHints: [String: String] = [
+        "limits.pmset-ac-awake": "Renamed to 'power.ac-awake' (enabled via `--always-on`).",
+        "storage.dev-finder-qol": "Split into 'desktop.finder' and 'desktop.key-repeat' (enabled via `--desktop-qol`).",
+        "security.brew-no-quarantine": "Removed: Homebrew 5.0+ dropped `--no-quarantine`. Use `yolomac unquarantine <path>` for specific tools instead.",
+        "security.ls-quarantine-off": "Removed: `LSQuarantine=false` is ignored on modern macOS (14–26). Use `yolomac unquarantine <path>` for specific binaries instead.",
+    ]
+
+    /// Returns any unknown rule IDs along with a suggested valid ID or retirement notice.
+    public static func validateRuleIDs(_ ids: Set<String>) -> [(unknown: String, suggestion: String?, retiredNote: String?)] {
         let valid = allRuleIDs().sorted()
         let validSet = Set(valid)
         return ids.sorted().compactMap { id in
             guard !validSet.contains(id) else { return nil }
+            if let note = retiredRuleHints[id] {
+                return (id, nil, note)
+            }
             let suggestion = valid.first(where: { $0.contains(id) || id.contains($0) })
                 ?? valid.min(by: { levenshtein($0, id) < levenshtein($1, id) })
-            return (id, suggestion)
+            return (id, suggestion, nil)
         }
     }
 
     public static func selectRules(
         profile: Profile,
-        rustEnabled: Bool,
+        enabledModules: Set<OptInModule> = [],
         onlyIDs: Set<String> = [],
         skipIDs: Set<String> = [],
-        explicitOptIns: Set<String> = []
+        includeAll: Bool = false
     ) -> [SettingRule] {
         allRules().filter { rule in
             let meta = rule.metadata
+            if includeAll {
+                return !skipIDs.contains(meta.id)
+            }
             if !onlyIDs.isEmpty {
                 return onlyIDs.contains(meta.id) && !skipIDs.contains(meta.id)
             }
             if skipIDs.contains(meta.id) {
                 return false
             }
-            if meta.category == .rust {
-                return rustEnabled
+            if let module = meta.module {
+                return enabledModules.contains(module)
             }
-            if meta.explicitOptInOnly {
-                return explicitOptIns.contains(meta.id)
+            if let ruleProfile = meta.profile {
+                return profile.includes(ruleProfile)
             }
-            return profile.includes(meta.profile)
+            return false
         }
     }
 

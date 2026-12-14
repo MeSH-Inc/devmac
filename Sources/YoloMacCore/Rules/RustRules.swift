@@ -7,7 +7,7 @@ public struct RustExternalVolumePrepRule: SettingRule {
         category: .rust,
         title: "Prepare external APFS SSD for Rust builds (disable Spotlight & Time Machine)",
         summary: "Validates APFS (rejects ExFAT/FAT32), creates .noindex build/cache dirs, disables Spotlight indexing, and excludes the volume from Time Machine.",
-        profile: .standard,
+        module: .rust,
         automation: .autoSudo,
         reversible: true
     )
@@ -158,7 +158,7 @@ public struct RustCargoConfigRule: SettingRule {
         category: .rust,
         title: "Configure agentic Cargo routing, compiler cache, jobs & SSD profile",
         summary: "Configures native Cargo 1.91+ build.build-dir (or per-workspace wrapper), sccache/kache/zccache rustc-wrapper, hardware-sized concurrency caps, Cargo 1.88+ cache GC, and SSD-friendly debuginfo.",
-        profile: .standard,
+        module: .rust,
         automation: .autoUser,
         reversible: true
     )
@@ -455,7 +455,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         category: .rust,
         title: "Configure Rust cache environment & stable-TMPDIR sccache LaunchAgent",
         summary: "Routes compiler cache storage to the external APFS SSD (or ~/DevBuild.noindex) and keeps sccache's server anchored to a stable host TMPDIR so sandboxed agents never poison it.",
-        profile: .standard,
+        module: .rust,
         automation: .autoUser,
         reversible: true
     )
@@ -673,7 +673,7 @@ public struct RustToolingAuditRule: SettingRule {
         category: .rust,
         title: "Audit Rust toolchain, cache backend, nextest, binstall, hakari & sweep",
         summary: "Verifies Cargo version (1.91+ build.build-dir, 1.88+ cache GC), compiler cache binary (sccache/kache/zccache), cargo-nextest, cargo-binstall, cargo-hakari, and cargo-sweep.",
-        profile: .standard,
+        module: .rust,
         automation: .auditOnly,
         reversible: true
     )

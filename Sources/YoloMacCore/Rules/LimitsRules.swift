@@ -299,11 +299,11 @@ public struct AppNapDisableRule: SettingRule {
 
 public struct PowerACAwakeRule: SettingRule {
     public let metadata = SettingMetadata(
-        id: "limits.pmset-ac-awake",
+        id: "power.ac-awake",
         category: .limits,
         title: "Prevent idle system sleep on AC power (sleep=0, displaysleep=30)",
-        summary: "Keeps overnight builds and agent runs alive on wall power without changing battery sleep settings.",
-        profile: .yolo,
+        summary: "Always-on opt-in for docked workstations, Mac mini/Studio nodes, and overnight agent runners (battery sleep untouched; laptop travelers can use `yolomac awake -- <cmd>` instead).",
+        module: .alwaysOn,
         automation: .autoSudo,
         reversible: true
     )

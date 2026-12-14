@@ -30,25 +30,35 @@ enum InteractiveWizard {
         print("Every change is previewed in dry-run first and recorded in a revertible receipt.")
         print("")
 
-        // 1. Profile selection
-        print(TerminalUI.bold("Step 1/4: Choose a configuration profile"))
+        // 1. Base profile selection (zero security weakening in either profile)
+        print(TerminalUI.bold("Step 1/4: Choose a base profile"))
         print("  1) \(TerminalUI.cyan("standard")) — \(Profile.standard.tagline)")
         print("  2) \(TerminalUI.cyan("agentic"))  — \(Profile.agentic.tagline)")
-        print("  3) \(TerminalUI.cyan("yolo"))     — \(Profile.yolo.tagline)")
-        let profileChoice = prompt("Select profile (1/2/3)", defaultValue: "2")
+        let profileChoice = prompt("Select profile (1/2)", defaultValue: "2")
         let profile: Profile
         switch profileChoice {
         case "1", "standard": profile = .standard
-        case "3", "yolo": profile = .yolo
         default: profile = .agentic
         }
         print("")
 
-        // 2. Optional Rust & external SSD configuration
-        print(TerminalUI.bold("Step 2/4: Optional high-velocity agentic Rust & external SSD setup"))
+        // 2. Orthogonal opt-in modules (pick only what matches host role & personal taste)
+        print(TerminalUI.bold("Step 2/4: Optional add-on modules (pick only what fits this Mac)"))
+        var enabledModules: Set<OptInModule> = []
+
+        if promptYesNo("Keep Mac awake on AC power for docked/overnight runs (pmset -c sleep 0; battery untouched)?", defaultYes: false) {
+            enabledModules.insert(.alwaysOn)
+        }
+        if promptYesNo("Apply developer Finder & Vim key-repeat defaults (shows dotfiles; disables press-and-hold accents)?", defaultYes: false) {
+            enabledModules.insert(.desktopQoL)
+        }
+        print(TerminalUI.dim("  Note: headless boot-Spotlight disable (`--disable-boot-spotlight`) is CLI-only because it breaks Cmd+Space & Settings search."))
+        print("")
+
         var rustOptions = RustOptions()
         if promptYesNo("Configure Rust build caching, concurrency limits, and/or external APFS build volume?", defaultYes: runner.which("cargo") != nil) {
             rustOptions.enabled = true
+            enabledModules.insert(.rust)
             let volumes = VolumeInspector.listExternalVolumes(runner: runner, fs: fs)
             let apfsVolumes = volumes.filter { $0.isAPFS && $0.isWritable && $0.freeGiB >= 10 }
 
@@ -102,7 +112,7 @@ enum InteractiveWizard {
 
         // 3. Dry-run preview
         print(TerminalUI.bold("Step 3/4: Dry-run plan preview"))
-        let allowSudo = promptYesNo("Allow sudo for system-level rules (DevToolsSecurity, Touch ID sudo, maxfiles LaunchDaemon, mdutil/tmutil volume flags)?", defaultYes: true)
+        let allowSudo = promptYesNo("Allow sudo for system-level rules (DevToolsSecurity, Touch ID sudo, maxfiles LaunchDaemon, pmset/mdutil/tmutil)?", defaultYes: true)
         let previewContext = SettingContext(
             fs: fs,
             runner: runner,
@@ -111,7 +121,8 @@ enum InteractiveWizard {
             rustOptions: rustOptions,
             openGuidedPanes: false,
             allowSudo: allowSudo,
-            noShellRC: noShellRC
+            noShellRC: noShellRC,
+            enabledModules: enabledModules
         )
 
         do {
@@ -139,7 +150,8 @@ enum InteractiveWizard {
             rustOptions: rustOptions,
             openGuidedPanes: openPanes,
             allowSudo: allowSudo,
-            noShellRC: noShellRC
+            noShellRC: noShellRC,
+            enabledModules: enabledModules
         )
 
         do {

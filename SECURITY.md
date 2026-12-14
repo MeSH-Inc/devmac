@@ -6,7 +6,7 @@
 
 1. **Zero network access and zero telemetry:** `yolomac` makes no outbound network requests and collects no analytics.
 2. **Never weakens core macOS integrity boundaries:**
-   - Never disables SIP (`csrutil`), AMFI, or Gatekeeper globally (`spctl --global-disable`).
+   - Never disables SIP (`csrutil`), AMFI, Gatekeeper (`spctl --global-disable`), or file quarantine (`LSQuarantine` / Homebrew `--no-quarantine`).
    - Never reads, writes, or tampers with `TCC.db` directly.
    - Never mutates Spotlight's internal `VolumeConfiguration.plist`.
    - Never writes to world-writable `/tmp` when staging root-owned files; temporary staging uses a user-private `0700` directory (`~/.config/yolomac/tmp/`).
@@ -23,9 +23,9 @@
 | `security.devtools-security` | `sudo DevToolsSecurity -enable`, `sudo dseditgroup -o edit -a <user> -t user _developer` |
 | `security.touchid-sudo` | `sudo install -m 0444 -o root -g wheel <private-tmp> /etc/pam.d/sudo_local` |
 | `limits.maxfiles` | `sudo install -m 0644 -o root -g wheel <private-tmp> /Library/LaunchDaemons/dev.yolomac.limit.maxfiles.plist`, `sudo launchctl bootout/bootstrap/limit maxfiles 65536 524288` |
-| `limits.pmset-ac-awake` *(yolo profile)* | `sudo pmset -c sleep 0 displaysleep 30` |
-| `spotlight.global-disable` *(explicit `--disable-boot-spotlight` only)* | `sudo mdutil -i off /` |
-| `rust.ext-volume-prep` *(when `--ext-volume` specified)* | `sudo mdutil -i off /Volumes/<ext>`, `sudo tmutil addexclusion -v /Volumes/<ext>` |
+| `power.ac-awake` *(`--always-on` module)* | `sudo pmset -c sleep 0 displaysleep 30` |
+| `spotlight.global-disable` *(`--disable-boot-spotlight` module)* | `sudo mdutil -i off /` |
+| `rust.ext-volume-prep` *(`--rust --ext-volume` module)* | `sudo mdutil -i off /Volumes/<ext>`, `sudo tmutil addexclusion -v /Volumes/<ext>` |
 
 Pass `--no-sudo` to run only non-privileged user-level rules.
 

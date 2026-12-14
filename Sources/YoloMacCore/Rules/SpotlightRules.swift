@@ -111,11 +111,10 @@ public struct SpotlightGlobalDisableRule: SettingRule {
         id: "spotlight.global-disable",
         category: .spotlight,
         title: "Disable Spotlight indexing globally on boot volume (/)",
-        summary: "Extreme opt-in only: halts all mds indexing on / (breaks Cmd+Space app search, Mail/Settings search).",
-        profile: .yolo,
+        summary: "Headless/SSH build-box opt-in only: halts all mds indexing on / (breaks Cmd+Space app launch, Finder, Mail, and System Settings search).",
+        module: .disableBootSpotlight,
         automation: .autoSudo,
-        reversible: true,
-        explicitOptInOnly: true
+        reversible: true
     )
 
     public init() {}
@@ -129,17 +128,17 @@ public struct SpotlightGlobalDisableRule: SettingRule {
         return AuditReportItem(
             metadata: metadata,
             status: .notApplicable,
-            detail: "Spotlight indexing on / is enabled (recommended for most users; pass --disable-boot-spotlight to disable)."
+            detail: "Spotlight indexing on / is enabled (recommended for daily-driver Macs; pass --disable-boot-spotlight only on headless/CI hosts)."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        guard context.explicitOptIns.contains(metadata.id) else {
+        guard context.enabledModules.contains(.disableBootSpotlight) else {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .skipped,
-                detail: "Skipped (requires explicit --disable-boot-spotlight flag because it breaks Cmd+Space app search)."
+                detail: "Skipped (requires explicit --disable-boot-spotlight flag because it breaks Cmd+Space, Finder, Mail, and Settings search)."
             )
         }
         let status = context.runner.run("/usr/bin/mdutil", ["-s", "/"])
