@@ -278,7 +278,7 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertEqual(skipped.status, .skipped)
     }
 
-    func testDesktopQoLSplitAndLegacyYoloReceiptDecoding() throws {
+    func testDesktopQoLSplitApplyAndRevertRoundTrip() throws {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
         var defaultsStore: [String: String] = [:]
@@ -317,21 +317,6 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertFalse(reverted.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertNil(defaultsStore["com.apple.finder::AppleShowAllFiles"])
         XCTAssertNil(defaultsStore["NSGlobalDomain::ApplePressAndHoldEnabled"])
-
-        // Legacy v0.1.0 receipt JSON containing `"profile": "yolo"` must still decode cleanly for revert.
-        let legacyJSON = """
-        {
-          "schemaVersion": 1,
-          "id": "20261214-000000-abcd1234",
-          "createdAtISO8601": "2026-12-14T00:00:00Z",
-          "profile": "yolo",
-          "macOSVersion": "26.7.4",
-          "backupDirectory": "/tmp/backup",
-          "records": []
-        }
-        """
-        let decoded = try JSONDecoder().decode(StateReceipt.self, from: Data(legacyJSON.utf8))
-        XCTAssertEqual(decoded.profile, .agentic)
     }
 
     func testOlderCargoFallsBackToWorkspaceWrapperAndOmitsMissingCacheBinary() throws {

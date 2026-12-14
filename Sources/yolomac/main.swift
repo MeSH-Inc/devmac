@@ -105,12 +105,8 @@ func runMain() -> Int32 {
             return 0
         }
         if let bad = RuleRegistry.validateRuleIDs(Set(invocation.positionalArgs)).first {
-            if let note = bad.retiredNote {
-                fputs("Error: Rule ID '\(bad.unknown)' is no longer present. \(note)\n", stderr)
-            } else {
-                let hint = bad.suggestion.map { " Did you mean '\($0)'?" } ?? ""
-                fputs("Error: Unknown rule ID '\(bad.unknown)'.\(hint)\n", stderr)
-            }
+            let hint = bad.suggestion.map { " Did you mean '\($0)'?" } ?? ""
+            fputs("Error: Unknown rule ID '\(bad.unknown)'.\(hint)\n", stderr)
             return 2
         }
         do {

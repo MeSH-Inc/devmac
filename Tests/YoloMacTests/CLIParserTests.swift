@@ -43,26 +43,12 @@ final class CLIParserTests: XCTestCase {
         XCTAssertEqual(inv.positionalArgs, ["cargo", "nextest", "run", "--all-targets"])
     }
 
-    func testInvalidFlagsAndRetiredProfileThrowHelpfulErrors() {
+    func testInvalidFlagsThrowErrors() {
         XCTAssertThrowsError(try CLIParser.parse(["bogus"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--profile", "extreme"]))
+        XCTAssertThrowsError(try CLIParser.parse(["apply", "--profile", "yolo"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--rust-cache", "unknown"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--ext-volume"]))
-
-        // Retired `--profile yolo` must emit a clear migration message pointing to explicit opt-in flags.
-        do {
-            _ = try CLIParser.parse(["apply", "--profile", "yolo"])
-            XCTFail("Expected removedProfile error for --profile yolo")
-        } catch let err as CLIParseError {
-            guard case .removedProfile(let msg) = err else {
-                return XCTFail("Unexpected error: \(err)")
-            }
-            XCTAssertTrue(msg.contains("--always-on"))
-            XCTAssertTrue(msg.contains("--desktop-qol"))
-            XCTAssertTrue(msg.contains("--disable-boot-spotlight"))
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
     }
 
     func testOrthogonalOptInModuleFlags() throws {
@@ -105,24 +91,12 @@ final class CLIParserTests: XCTestCase {
             _ = try CLIParser.parse(["apply", "--only=limits.crash-reportr"])
             XCTFail("Expected unknownRuleID error")
         } catch let err as CLIParseError {
-            guard case .unknownRuleID(let flag, let id, let suggestion, _) = err else {
+            guard case .unknownRuleID(let flag, let id, let suggestion) = err else {
                 return XCTFail("Unexpected error: \(err)")
             }
             XCTAssertEqual(flag, "--only")
             XCTAssertEqual(id, "limits.crash-reportr")
             XCTAssertEqual(suggestion, "limits.crash-reporter")
-        }
-
-        // Retired quarantine rule ID must explain removal and point to `yolomac unquarantine`
-        do {
-            _ = try CLIParser.parse(["apply", "--skip=security.brew-no-quarantine"])
-            XCTFail("Expected unknownRuleID error for retired rule")
-        } catch let err as CLIParseError {
-            guard case .unknownRuleID(_, let id, _, let retiredNote) = err else {
-                return XCTFail("Unexpected error: \(err)")
-            }
-            XCTAssertEqual(id, "security.brew-no-quarantine")
-            XCTAssertTrue(retiredNote?.contains("unquarantine") == true)
         }
     }
 

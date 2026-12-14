@@ -100,8 +100,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
     case unknownFlag(String)
     case missingValue(String)
     case invalidValue(flag: String, value: String, allowed: String)
-    case removedProfile(String)
-    case unknownRuleID(flag: String, id: String, suggestion: String?, retiredNote: String? = nil)
+    case unknownRuleID(flag: String, id: String, suggestion: String?)
 
     public var errorDescription: String? {
         switch self {
@@ -113,12 +112,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
             return "Option '\(flag)' requires a value."
         case .invalidValue(let flag, let value, let allowed):
             return "Invalid value '\(value)' for '\(flag)'. Allowed: \(allowed)."
-        case .removedProfile(let message):
-            return message
-        case .unknownRuleID(let flag, let id, let suggestion, let retiredNote):
-            if let note = retiredNote {
-                return "Rule ID '\(id)' passed to \(flag) is no longer present. \(note)"
-            }
+        case .unknownRuleID(let flag, let id, let suggestion):
             let hint = suggestion.map { " Did you mean '\($0)'?" } ?? ""
             return "Unknown rule ID '\(id)' passed to \(flag).\(hint) Run `yolomac list --all` to view all rule IDs."
         }
@@ -212,11 +206,6 @@ public enum CLIParser {
                 return inv
             case "--profile", "-p":
                 let val = try nextValue(for: arg)
-                if val.lowercased() == "yolo" {
-                    throw CLIParseError.removedProfile(
-                        "Profile 'yolo' was split into explicit opt-in flags: use `--profile agentic --always-on` (docked/overnight hosts), `--desktop-qol` (Finder & key-repeat), and/or `--disable-boot-spotlight` (headless build boxes)."
-                    )
-                }
                 guard let profile = Profile(rawValue: val) else {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: Profile.allCases.map(\.rawValue).joined(separator: ", "))
                 }
@@ -322,10 +311,10 @@ public enum CLIParser {
 
         // Strict validation of --only / --skip rule IDs so typos never silently pass.
         if let bad = RuleRegistry.validateRuleIDs(inv.onlyIDs).first {
-            throw CLIParseError.unknownRuleID(flag: "--only", id: bad.unknown, suggestion: bad.suggestion, retiredNote: bad.retiredNote)
+            throw CLIParseError.unknownRuleID(flag: "--only", id: bad.unknown, suggestion: bad.suggestion)
         }
         if let bad = RuleRegistry.validateRuleIDs(inv.skipIDs).first {
-            throw CLIParseError.unknownRuleID(flag: "--skip", id: bad.unknown, suggestion: bad.suggestion, retiredNote: bad.retiredNote)
+            throw CLIParseError.unknownRuleID(flag: "--skip", id: bad.unknown, suggestion: bad.suggestion)
         }
 
         return inv

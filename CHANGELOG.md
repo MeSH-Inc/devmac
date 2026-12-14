@@ -7,13 +7,12 @@ All notable changes to `yolomac` are documented here.
 ### Changed
 - **Refactored profiles into 2 safe base profiles + 4 orthogonal opt-in modules** for maximum legibility and zero security weakening in any profile:
   - Base profiles: `standard` (any dev Mac) and `agentic` (daily-driver Macs running coding agents & parallel toolchains).
-  - Orthogonal opt-in modules: `--rust`, `--always-on` (`power.ac-awake`, renamed from `limits.pmset-ac-awake`), `--desktop-qol` (`desktop.finder` + `desktop.key-repeat`, split from `storage.dev-finder-qol` so accented-character users can `--skip desktop.key-repeat`), and `--disable-boot-spotlight` (`spotlight.global-disable`, headless/CI boxes only).
+  - Orthogonal opt-in modules: `--rust`, `--always-on` (`power.ac-awake`), `--desktop-qol` (`desktop.finder` + `desktop.key-repeat`, so accented-character users can `--skip desktop.key-repeat`), and `--disable-boot-spotlight` (`spotlight.global-disable`, headless/CI boxes only).
   - Added `yolomac list --all` to inspect the complete rule matrix (profiles + opt-in modules) in terminal and `--json` formats.
-  - Passing retired `--profile yolo` or retired rule IDs now prints explicit migration instructions; legacy v0.1.0 receipts with `"profile": "yolo"` remain fully revertible.
 - Tightened `security.tcc-preflight` guidance to clarify that Full Disk Access, Accessibility, and Automation are optional per-workflow reviews.
 
 ### Removed
-- Removed `security.brew-no-quarantine` (`HOMEBREW_CASK_OPTS="--no-quarantine"`, dropped in Homebrew 5.0+) and `security.ls-quarantine-off` (`com.apple.LaunchServices LSQuarantine=false`, ignored on modern macOS 14–26) and documented both under Deprecated Myths Explicitly Avoided. Use `yolomac unquarantine <path>...` for specific trusted binaries.
+- Removed the `yolo` profile, `security.brew-no-quarantine` (`HOMEBREW_CASK_OPTS="--no-quarantine"`, dropped in Homebrew 5.0+), and `security.ls-quarantine-off` (`com.apple.LaunchServices LSQuarantine=false`, ignored on modern macOS 14–26), documenting both quarantine myths under Deprecated Myths Explicitly Avoided. Use `yolomac unquarantine <path>...` for specific trusted binaries.
 
 ## [0.1.0] - 2026-12-14
 

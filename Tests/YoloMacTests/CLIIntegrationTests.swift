@@ -63,9 +63,9 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(badFlag.exitCode, 2)
         XCTAssertTrue(badFlag.stderr.contains("Unknown option"))
 
-        let retiredProfile = try runCLI(["apply", "--profile=yolo"])
-        XCTAssertEqual(retiredProfile.exitCode, 2)
-        XCTAssertTrue(retiredProfile.stderr.contains("--always-on"))
+        let badProfile = try runCLI(["apply", "--profile=yolo"])
+        XCTAssertEqual(badProfile.exitCode, 2)
+        XCTAssertTrue(badProfile.stderr.contains("Invalid value 'yolo'"))
 
         let badRule = try runCLI(["apply", "--only=limits.maxfilez"])
         XCTAssertEqual(badRule.exitCode, 2)

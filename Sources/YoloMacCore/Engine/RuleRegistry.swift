@@ -44,26 +44,15 @@ public enum RuleRegistry {
         Set(allRules().map(\.metadata.id))
     }
 
-    /// Migration hints for renamed or retired v0.1.0 rule IDs.
-    public static let retiredRuleHints: [String: String] = [
-        "limits.pmset-ac-awake": "Renamed to 'power.ac-awake' (enabled via `--always-on`).",
-        "storage.dev-finder-qol": "Split into 'desktop.finder' and 'desktop.key-repeat' (enabled via `--desktop-qol`).",
-        "security.brew-no-quarantine": "Removed: Homebrew 5.0+ dropped `--no-quarantine`. Use `yolomac unquarantine <path>` for specific tools instead.",
-        "security.ls-quarantine-off": "Removed: `LSQuarantine=false` is ignored on modern macOS (14–26). Use `yolomac unquarantine <path>` for specific binaries instead.",
-    ]
-
-    /// Returns any unknown rule IDs along with a suggested valid ID or retirement notice.
-    public static func validateRuleIDs(_ ids: Set<String>) -> [(unknown: String, suggestion: String?, retiredNote: String?)] {
+    /// Returns any unknown rule IDs along with a suggested valid ID if a close prefix/substring match exists.
+    public static func validateRuleIDs(_ ids: Set<String>) -> [(unknown: String, suggestion: String?)] {
         let valid = allRuleIDs().sorted()
         let validSet = Set(valid)
         return ids.sorted().compactMap { id in
             guard !validSet.contains(id) else { return nil }
-            if let note = retiredRuleHints[id] {
-                return (id, nil, note)
-            }
             let suggestion = valid.first(where: { $0.contains(id) || id.contains($0) })
                 ?? valid.min(by: { levenshtein($0, id) < levenshtein($1, id) })
-            return (id, suggestion, nil)
+            return (id, suggestion)
         }
     }
 
