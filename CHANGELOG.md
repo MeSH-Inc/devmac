@@ -2,6 +2,23 @@
 
 All notable changes to `devmac` are documented here.
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- **Three-layer optional architecture (59 total rules)** keeping high sophistication legible across CLI, `list --all`, and `wizard`:
+  - **Layer 1 · Host Role & Compute:** `--role <laptop|workstation|headless>` (`--always-on` aliases `workstation`), hardware-gated `--high-power` (`pmset -c powermode 2`), and headless resilience rules (`autorestart`, `womp`, OS auto-reboot guard, FileVault `fdesetup authrestart` audit, and `authorized_keys`-guarded `/etc/ssh/sshd_config.d/100-devmac.conf`), while keeping `--disable-boot-spotlight` strictly explicit and CLI-only.
+  - **Layer 2 · Toolchains & Shared APFS Offload:** Decoupled `--ext-volume` into a shared APFS offload tier (`ext.volume-prep`) with mount-aware shell auto-fallback and unified `devmac ext <status|pause|resume>`; added `--xcode`, `--caches`, `--containers`, `--local-ai` (with OS-headroom-guarded `iogpu.wired_limit_mb` LaunchDaemon + `--gpu-wired-gb`), and `--jvm-mobile` alongside `--rust`.
+  - **Layer 3 · Craft, Ergonomics & System Tuning:** Added `--agent-budget` (cross-toolchain thread caps, `Worktrees.noindex`, process/browser audit), `--net-dev` (`kern.ipc.somaxconn=4096`, widened ephemeral ports, bottom-included `~/.ssh/config.d/devmac.conf` multiplexing, `.local` mDNS audit), `--git-pro` (`histogram`, `zdiff3`, `rerere`, reversible `git maintenance`), expanded `--desktop-qol` (`desktop.typing`, `desktop.save-local`, `desktop.snappy-ui`), `--quiet-cli`, and `--storage-gc` (weekly safe cache-only pruning LaunchAgent).
+- **Declarative host manifest (`~/.config/devmac/profile.json` + `--config <path>`):** `wizard` and live `apply` save this Mac's declared posture so bare `devmac status` and `devmac audit` track drift across macOS updates and manifests can be shared in dotfiles.
+- **Transparent composable presets (`--preset <laptop|agent-workstation|ci-mini|ai-studio>`):** Expand cleanly into explicit `profile + role + modules` in `--dry-run`, `list --all`, and `profile.json`.
+- **New operational subcommands:**
+  - `devmac status` — one-screen posture, drift, external APFS offload health, boot APFS headroom, and receipt dashboard.
+  - `devmac ext <status|pause|resume>` — atomic travel pause/resume across Cargo, Xcode `DerivedData`, `sccache` LaunchAgent, and `go env`.
+  - `devmac disk-audit` — read-only breakdown of APFS local snapshots, boot free-space headroom (`<15%` warning), and developer storage footprint.
+  - `devmac gc [--dry-run|--apply]` — safe cache-only pruner defaulting to `--dry-run`.
+- **Auto-detect-first 4-step `devmac wizard`:** Probes battery/desktop form factor, High Power capability, mounted APFS SSDs, and installed toolchains upfront.
+- **Receipt schema v2:** Extended `DevMacEngine.revert` to restore `-int`/`-float`/sudo `defaults`, multi-key `pmset`, root-owned drop-ins (`/etc/ssh/sshd_config.d/100-devmac.conf`), live `sysctl` restoration on LaunchDaemon removal, `go env`, and `git maintenance` registrations.
+
 ## [0.3.0] - 2026-12-14
 
 ### Changed
@@ -10,20 +27,13 @@ All notable changes to `devmac` are documented here.
 ## [0.2.0] - 2026-12-14
 
 ### Changed
-- **Refactored profiles into 2 safe base profiles + 4 orthogonal opt-in modules** for maximum legibility and zero security weakening in any profile:
-  - Base profiles: `standard` (any dev Mac) and `agentic` (daily-driver Macs running coding agents & parallel toolchains).
-  - Orthogonal opt-in modules: `--rust`, `--always-on` (`power.ac-awake`), `--desktop-qol` (`desktop.finder` + `desktop.key-repeat`, so accented-character users can `--skip desktop.key-repeat`), and `--disable-boot-spotlight` (`spotlight.global-disable`, headless/CI boxes only).
-  - Added `yolomac list --all` to inspect the complete rule matrix (profiles + opt-in modules) in terminal and `--json` formats.
-- Tightened `security.tcc-preflight` guidance to clarify that Full Disk Access, Accessibility, and Automation are optional per-workflow reviews.
+- **Refactored profiles into 2 safe base profiles + 4 orthogonal opt-in modules** (`standard`, `agentic`, `--rust`, `--always-on`, `--desktop-qol`, `--disable-boot-spotlight`).
+- Added `devmac list --all` and tightened `security.tcc-preflight` guidance.
 
 ### Removed
-- Removed the `yolo` profile, `security.brew-no-quarantine` (`HOMEBREW_CASK_OPTS="--no-quarantine"`, dropped in Homebrew 5.0+), and `security.ls-quarantine-off` (`com.apple.LaunchServices LSQuarantine=false`, ignored on modern macOS 14–26), documenting both quarantine myths under Deprecated Myths Explicitly Avoided. Use `yolomac unquarantine <path>...` for specific trusted binaries.
+- Removed deprecated quarantine workarounds (`HOMEBREW_CASK_OPTS="--no-quarantine"`, `LSQuarantine=false`), documenting them under Deprecated Myths Explicitly Avoided.
 
 ## [0.1.0] - 2026-12-14
 
 ### Added
-- Zero-dependency Swift CLI (`macOS 14+`, Apple Silicon & Intel universal binary support) with interactive `wizard`, `audit`, `apply`, `revert`, `receipts`, `list`, `volumes`, `rust`, `ack`, `open-panes`, `unquarantine`, `awake`, and `completions` subcommands.
-- Three tiered profiles (`standard`, `agentic`, `yolo`) covering Spotlight exclusions (`.noindex` + System Settings Privacy), Developer Tools (`Privacy_DevTools`), `DevToolsSecurity`, update-safe Touch ID `sudo` (with `tmux` `pam_reattach.so` detection), Local Network & TCC pre-flight, Time Machine exclusions, iCloud workspace hazard audit, `maxfiles` `65536/524288` LaunchDaemon, CrashReporter suppression, App Nap disabling, Git macOS performance flags, Homebrew agent env, and fresh-Mac Xcode CLT / Rosetta 2 checks.
-- Optional External APFS SSD & high-velocity agentic Rust module: APFS enforcement (rejects ExFAT/FAT32), Cargo 1.91+ native `build.build-dir` (`{workspace-path-hash}`) with older-Cargo wrapper fallback, pluggable `sccache`/`kache`/`zccache` compiler cache support, stable private-`TMPDIR` `sccache` LaunchAgent, hardware-sized agentic concurrency caps, Cargo 1.88+ cache GC, SSD-friendly debug profile, non-destructive TOML table conflict guard, and `yolomac rust status|pause|resume`.
-- Full `--dry-run`, byte-for-byte backups, multi-run receipt stack (`yolomac receipts`, `yolomac revert`, `yolomac revert --all`), multi-shell support (`zsh`, `bash`, `fish`, plus `--no-shell-rc`), and foreground `posix_spawn` TTY auth for `sudo -v`.
-- Release packaging script (`scripts/release.sh`) supporting universal builds, Developer ID signing, Apple notarization, SHA-256 sums, and Homebrew Formula generation.
+- Initial zero-dependency Swift CLI (`macOS 14+`, Apple Silicon & Intel universal binary support) with `wizard`, `audit`, `apply`, `revert`, `receipts`, `list`, `volumes`, `rust`, `ack`, `open-panes`, `unquarantine`, `awake`, and `completions`.

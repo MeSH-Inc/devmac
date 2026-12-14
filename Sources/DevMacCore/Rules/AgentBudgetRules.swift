@@ -1,0 +1,236 @@
+import Foundation
+
+public struct AgentConcurrencyEnvRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "agent.concurrency-env",
+        category: .agentBudget,
+        title: "Cap cross-toolchain thread parallelism for concurrent coding agents",
+        summary: "Sets hardware-sized GOMAXPROCS, OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MAKEFLAGS, CMAKE_BUILD_PARALLEL_LEVEL, and UV_CONCURRENT_BUILDS so 3-6 parallel agents never thrash CPU or swap.",
+        module: .agentBudget,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let plan = context.hardware.agentConcurrencyPlan(agentic: context.profile.includes(.agentic))
+        let configured = RuleHelpers.shellEnvContains(section: "agent-budget", expectedSubstring: "GOMAXPROCS", context: context)
+            && RuleHelpers.shellEnvContains(section: "agent-budget", expectedSubstring: "MAKEFLAGS", context: context)
+        if configured {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Cross-toolchain agent concurrency budget active (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads), UV_CONCURRENT_BUILDS=\(plan.uvConcurrentBuilds))."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Cross-toolchain thread caps not configured (planned for \(context.hardware.performanceCores)P cores / \(context.hardware.memoryGiB) GiB RAM: GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads)).",
+            remediation: "Run `devmac apply --agent-budget`."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let plan = context.hardware.agentConcurrencyPlan(agentic: context.profile.includes(.agentic))
+        let body = """
+        export GOMAXPROCS="\(plan.gomaxprocs)"
+        export OMP_NUM_THREADS="\(plan.ompThreads)"
+        export OPENBLAS_NUM_THREADS="\(plan.openblasThreads)"
+        export MAKEFLAGS="-j\(plan.makeJobs)"
+        export CMAKE_BUILD_PARALLEL_LEVEL="\(plan.cmakeParallel)"
+        export UV_CONCURRENT_BUILDS="\(plan.uvConcurrentBuilds)"
+        """
+        let cmd = "Write agent-budget thread caps to \(context.shellEnvFile) (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs))"
+        do {
+            _ = try RuleHelpers.upsertShellEnvSection(
+                ruleID: metadata.id,
+                section: "agent-budget",
+                body: body,
+                context: context,
+                dryRun: dryRun,
+                records: &records
+            )
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: dryRun ? .wouldApply : .applied,
+                detail: dryRun
+                    ? "Would configure cross-toolchain thread caps (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads))."
+                    : "Configured cross-toolchain multi-agent concurrency caps in \(context.shellEnvFile).",
+                commands: [cmd]
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}
+
+public struct AgentWorktreesRootRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "agent.worktrees-root",
+        category: .agentBudget,
+        title: "Create Spotlight/TM-excluded agent worktrees root (Worktrees.noindex)",
+        summary: "Creates ~/Worktrees.noindex (or <ext>/devmac-worktrees.noindex), excludes it from Time Machine, and exports mount-aware DEVMAC_WORKTREES_DIR so ephemeral agent worktrees never trigger Spotlight or snapshots.",
+        module: .agentBudget,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let target = context.preferredWorktreesRoot
+        let localDir = context.fs.expandTilde("~/Worktrees.noindex")
+        let dirExists = context.fs.isDirectory(atPath: target)
+        let envOK = RuleHelpers.shellEnvContains(section: "agent-worktrees", expectedSubstring: "DEVMAC_WORKTREES_DIR", context: context)
+        let localTMExcluded = !context.fs.isDirectory(atPath: localDir)
+            || context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]")
+        if dirExists && envOK && localTMExcluded {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent worktrees root ready at \(target) (DEVMAC_WORKTREES_DIR active).")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Agent worktrees root at \(target) is not fully configured (exists=\(dirExists ? "yes" : "no"), env=\(envOK ? "yes" : "no")).",
+            remediation: "Run `devmac apply --agent-budget`."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let extRoot = context.externalVolumePath.map { "\($0)/devmac-worktrees.noindex" }
+        let localDir = context.fs.expandTilde("~/Worktrees.noindex")
+        let activeRoot = extRoot ?? localDir
+
+        let body = RuleHelpers.renderMountAwareEnv(
+            rootVarName: "_DEVMAC_WT_ROOT",
+            externalRoot: extRoot,
+            localFallbackRoot: localDir,
+            exports: [("DEVMAC_WORKTREES_DIR", nil)],
+            for: context.detectedShell
+        )
+        let cmds = [
+            "mkdir -p \"\(activeRoot)\" \"\(localDir)\"",
+            "tmutil addexclusion \"\(localDir)\"",
+            "Export mount-aware DEVMAC_WORKTREES_DIR in \(context.shellEnvFile)",
+        ]
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would create Spotlight/TM-excluded worktrees root at \(activeRoot) and export DEVMAC_WORKTREES_DIR.",
+                commands: cmds
+            )
+        }
+        do {
+            for dir in Set([activeRoot, localDir]) {
+                if !context.fs.isDirectory(atPath: dir) {
+                    try context.fs.createDirectory(atPath: dir)
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .removeDirectoryIfEmpty,
+                        summary: "Remove \(dir) if empty",
+                        payload: ["path": dir]
+                    ))
+                }
+            }
+            if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localDir]).stdout.contains("[Excluded]") {
+                if context.runner.run("/usr/bin/tmutil", ["addexclusion", localDir]).succeeded {
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .tmutilRemoveExclusions,
+                        summary: "Remove Time Machine exclusion on \(localDir)",
+                        payload: ["paths": localDir]
+                    ))
+                }
+            }
+            _ = try RuleHelpers.upsertShellEnvSection(
+                ruleID: metadata.id,
+                section: "agent-worktrees",
+                body: body,
+                preFormatted: true,
+                context: context,
+                dryRun: false,
+                records: &records
+            )
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .applied,
+                detail: "Created Spotlight/TM-excluded agent worktrees root at \(activeRoot).",
+                commands: cmds
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}
+
+public struct AgentProcessAuditRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "agent.process-audit",
+        category: .agentBudget,
+        title: "Audit maxproc headroom & orphaned headless browser processes",
+        summary: "Checks kern.maxprocperuid / launchctl maxproc limits and flags unusually high counts of headless Chromium/WebKit/Playwright processes consuming RAM.",
+        module: .agentBudget,
+        automation: .auditOnly,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        var notes: [String] = []
+        if let maxProcStr = RuleHelpers.readSysctl("kern.maxprocperuid", runner: context.runner),
+           let maxProc = Int(maxProcStr), maxProc < 2500 {
+            notes.append("kern.maxprocperuid is \(maxProc) (tight for parallel agents + browser suites)")
+        }
+        let ps = context.runner.run("/bin/ps", ["-axo", "comm="])
+        if ps.succeeded {
+            let lines = ps.stdout.components(separatedBy: .newlines)
+            let headlessBrowsers = lines.filter {
+                $0.contains("chrome-headless-shell")
+                    || $0.contains("chromium")
+                    || $0.contains("ms-playwright")
+                    || $0.contains("playwright")
+            }.count
+            if headlessBrowsers >= 12 {
+                notes.append("Detected \(headlessBrowsers) headless browser/Playwright processes currently running — check for leaked test workers")
+            }
+        }
+        if notes.isEmpty {
+            let maxProc = RuleHelpers.readSysctl("kern.maxprocperuid", runner: context.runner) ?? "unknown"
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Process headroom looks healthy (kern.maxprocperuid=\(maxProc), no headless browser pile-up detected)."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .warning,
+            detail: "Found \(notes.count) process/browser hygiene item(s).",
+            remediation: "Terminate orphaned headless browser workers or reduce parallel Playwright worker count.",
+            suggestedItems: notes
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let item = audit(context: context)
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: item.status == .warning ? .warning : .alreadyConfigured,
+            detail: item.detail,
+            suggestedItems: item.suggestedItems
+        )
+    }
+}

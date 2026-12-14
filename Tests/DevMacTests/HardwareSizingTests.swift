@@ -41,4 +41,23 @@ final class HardwareSizingTests: XCTestCase {
             .none
         )
     }
+
+    func testGPUWiredMemoryAndXcodeGradleSizingInvariants() {
+        let m1_16 = HardwareProfile(performanceCores: 4, efficiencyCores: 4, totalCores: 8, memoryGiB: 16, architecture: "arm64", macOSVersion: "26.7.4")
+        XCTAssertNil(m1_16.recommendedGPUWiredLimitMiB(), "16 GiB Macs must skip default GPU wired bump")
+        XCTAssertEqual(m1_16.recommendedGPUWiredLimitMiB(overrideGiB: 14), 10 * 1024, "Override clamped to RAM - 6 GiB OS floor")
+        XCTAssertEqual(m1_16.xcodeCompileTasks(agentic: true), 2)
+
+        let m4_24 = HardwareProfile(performanceCores: 8, efficiencyCores: 4, totalCores: 12, memoryGiB: 24, architecture: "arm64", macOSVersion: "26.7.4")
+        XCTAssertEqual(m4_24.recommendedGPUWiredLimitMiB(), 16 * 1024) // min(18, 16) = 16 GiB
+
+        let m4Max_64 = HardwareProfile(performanceCores: 12, efficiencyCores: 4, totalCores: 16, memoryGiB: 64, architecture: "arm64", macOSVersion: "26.7.4")
+        XCTAssertEqual(m4Max_64.recommendedGPUWiredLimitMiB(), 48 * 1024) // 75% of 64 GiB
+        XCTAssertEqual(m4Max_64.xcodeCompileTasks(agentic: true), 6)
+        XCTAssertEqual(m4Max_64.gradleHeapMiB(agentic: true), 4096)
+        XCTAssertEqual(m4Max_64.agentConcurrencyPlan(agentic: true).gomaxprocs, 6)
+
+        let intel64 = HardwareProfile(performanceCores: 8, efficiencyCores: 0, totalCores: 8, memoryGiB: 64, architecture: "x86_64", macOSVersion: "15.5")
+        XCTAssertNil(intel64.recommendedGPUWiredLimitMiB(), "Intel Macs do not support Apple Silicon iogpu.wired_limit_mb")
+    }
 }

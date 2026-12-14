@@ -39,6 +39,7 @@ public enum VolumeInspector {
         guard !mountPoint.isEmpty else { return nil }
 
         let volumeName = (plist["VolumeName"] as? String) ?? URL(fileURLWithPath: mountPoint).lastPathComponent
+        let volumeUUID = (plist["VolumeUUID"] as? String) ?? (plist["DiskUUID"] as? String)
         let fsPersonality = (plist["FilesystemName"] as? String)
             ?? (plist["FilesystemType"] as? String)
             ?? "Unknown"
@@ -64,6 +65,7 @@ public enum VolumeInspector {
         return VolumeInfo(
             mountPoint: mountPoint,
             volumeName: volumeName,
+            volumeUUID: volumeUUID,
             fileSystemPersonality: fsPersonality,
             isExternal: isExternal,
             isWritable: writableFlag && isWritable,
@@ -72,19 +74,37 @@ public enum VolumeInspector {
         )
     }
 
-    /// Validates an external volume for Rust build/cache use.
-    /// Explicitly rejects ExFAT/FAT32/NTFS because they break symlinks, permissions, hardlinks, and APFS clones.
+    private static func normalizedPath(_ raw: String) -> String {
+        URL(fileURLWithPath: raw).standardizedFileURL.path
+    }
+
+    /// Validates an external volume for APFS offload/build use.
+    /// Explicitly requires external mount-root identity, writable APFS, and >=10 GiB free (rejects ExFAT/FAT32/NTFS & internal disks).
     public static func validateForRustBuilds(
         atPath path: String,
         runner: CommandRunner,
         fs: FileSystemProviding,
         minimumFreeGiB: Int = 10
     ) -> VolumeValidationResult {
-        guard fs.isDirectory(atPath: path) else {
-            return .rejected(reason: "Volume path '\(path)' is not mounted or does not exist.", info: nil)
+        let canonical = normalizedPath(path)
+        guard fs.isDirectory(atPath: canonical) else {
+            return .rejected(reason: "Volume path '\(canonical)' is not mounted or does not exist.", info: nil)
         }
-        guard let info = inspectVolume(atPath: path, runner: runner, fs: fs) else {
-            return .rejected(reason: "Could not inspect volume metadata via diskutil for '\(path)'.", info: nil)
+        guard let info = inspectVolume(atPath: canonical, runner: runner, fs: fs) else {
+            return .rejected(reason: "Could not inspect volume metadata via diskutil for '\(canonical)'.", info: nil)
+        }
+        let canonicalMount = normalizedPath(info.mountPoint)
+        if canonicalMount != canonical {
+            return .rejected(
+                reason: "Path '\(canonical)' is not an external volume mount root (resolved mount root: '\(canonicalMount)'). Pass the exact `/Volumes/<Name>` mount point.",
+                info: info
+            )
+        }
+        if !info.isExternal {
+            return .rejected(
+                reason: "Volume '\(info.volumeName)' at '\(canonicalMount)' is an internal volume, not an external APFS SSD. Omit `--ext-volume` to use local `~/DevBuild.noindex`.",
+                info: info
+            )
         }
         if !info.isAPFS {
             return .rejected(
@@ -97,7 +117,7 @@ public enum VolumeInspector {
         }
         if info.freeGiB < minimumFreeGiB {
             return .rejected(
-                reason: "Volume '\(info.volumeName)' has only \(info.freeGiB) GiB free (minimum \(minimumFreeGiB) GiB recommended for Rust builds).",
+                reason: "Volume '\(info.volumeName)' has only \(info.freeGiB) GiB free (minimum \(minimumFreeGiB) GiB recommended for APFS offload).",
                 info: info
             )
         }

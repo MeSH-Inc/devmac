@@ -1,0 +1,287 @@
+import Foundation
+
+public struct XcodeDerivedDataRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "xcode.derived-data",
+        category: .xcode,
+        title: "Relocate Xcode DerivedData (.noindex / ext APFS), show build duration & exclude Xcode caches from TM",
+        summary: "Moves DerivedData to a Spotlight-excluded .noindex path (or external APFS SSD), enables build duration display, and excludes SwiftPM/CoreSimulator/Previews caches from Time Machine.",
+        module: .xcode,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public static func targetDerivedDataPath(context: SettingContext) -> String {
+        if let ext = context.externalVolumePath {
+            return "\(ext)/devmac-build.noindex/xcode/DerivedData"
+        }
+        return "\(context.localBuildRoot)/DerivedData"
+    }
+
+    private func extraXcodeTMCaches(fs: FileSystemProviding) -> [String] {
+        let candidates = [
+            "~/Library/Developer/Xcode/DerivedData",
+            "~/Library/Developer/Xcode/UserData/Previews",
+            "~/Library/Developer/CoreSimulator/Caches",
+            "~/Library/Caches/org.swift.swiftpm",
+            "~/Library/org.swift.swiftpm",
+        ]
+        return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let target = Self.targetDerivedDataPath(context: context)
+        let curLoc = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner)
+        let curDur = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner)
+        let durOn = curDur == "1" || curDur?.lowercased() == "true"
+        let tmMissing = extraXcodeTMCaches(fs: context.fs).filter { path in
+            !context.runner.run("/usr/bin/tmutil", ["isexcluded", path]).stdout.contains("[Excluded]")
+        }
+
+        if curLoc == target && durOn && tmMissing.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Xcode DerivedData routed to \(target), build duration enabled, and Xcode caches excluded from Time Machine."
+            )
+        }
+        var gaps: [String] = []
+        if curLoc != target { gaps.append("IDECustomDerivedDataLocation -> \(target)") }
+        if !durOn { gaps.append("ShowBuildOperationDuration=YES") }
+        if !tmMissing.isEmpty { gaps.append("exclude \(tmMissing.count) Xcode/SwiftPM cache dir(s) from TM") }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Pending: \(gaps.joined(separator: "; ")).",
+            remediation: "Run `devmac apply --xcode`.",
+            suggestedItems: tmMissing
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Xcode DerivedData & build duration already configured.")
+        }
+        if let ext = context.externalVolumePath {
+            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
+            }
+        }
+
+        let target = Self.targetDerivedDataPath(context: context)
+        let tmMissing = extraXcodeTMCaches(fs: context.fs).filter { path in
+            !context.runner.run("/usr/bin/tmutil", ["isexcluded", path]).stdout.contains("[Excluded]")
+        }
+        var cmds = [
+            "mkdir -p \"\(target)\"",
+            "defaults write com.apple.dt.Xcode IDECustomDerivedDataLocation -string \"\(target)\"",
+            "defaults write com.apple.dt.Xcode ShowBuildOperationDuration -bool true",
+        ]
+        for p in tmMissing {
+            cmds.append("tmutil addexclusion \"\(p)\"")
+        }
+
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would route Xcode DerivedData to \(target), enable build duration display, and exclude \(tmMissing.count) cache dir(s) from Time Machine.",
+                commands: cmds
+            )
+        }
+
+        do {
+            if !context.fs.isDirectory(atPath: target) {
+                try context.fs.createDirectory(atPath: target)
+                records.append(RevertRecord(
+                    ruleID: metadata.id,
+                    kind: .removeDirectoryIfEmpty,
+                    summary: "Remove \(target) if empty",
+                    payload: ["path": target]
+                ))
+            }
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+
+        let r1 = RuleHelpers.writeDefaultString(
+            ruleID: metadata.id,
+            domain: "com.apple.dt.Xcode",
+            key: "IDECustomDerivedDataLocation",
+            value: target,
+            context: context,
+            dryRun: false,
+            records: &records
+        )
+        let r2 = RuleHelpers.writeDefaultBool(
+            ruleID: metadata.id,
+            domain: "com.apple.dt.Xcode",
+            key: "ShowBuildOperationDuration",
+            value: true,
+            context: context,
+            dryRun: false,
+            records: &records
+        )
+        guard r1.succeeded && r2.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr + " " + r2.stderr)
+        }
+
+        var excluded: [String] = []
+        for path in tmMissing {
+            if context.runner.run("/usr/bin/tmutil", ["addexclusion", path]).succeeded {
+                excluded.append(path)
+            }
+        }
+        if !excluded.isEmpty {
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .tmutilRemoveExclusions,
+                summary: "Remove Time Machine exclusions from Xcode/SwiftPM caches",
+                payload: ["paths": excluded.joined(separator: "\n")]
+            ))
+        }
+
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: .applied,
+            detail: "Configured Xcode DerivedData at \(target) with build duration enabled.",
+            commands: cmds
+        )
+    }
+}
+
+public struct XcodeCompileConcurrencyRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "xcode.compile-concurrency",
+        category: .xcode,
+        title: "Cap Xcode Swift/Clang concurrent compile tasks by RAM & P-cores",
+        summary: "Sets IDEBuildOperationMaxNumberOfConcurrentCompileTasks so parallel swift-frontend processes (1-2 GB each) never trigger swap storms alongside coding agents.",
+        module: .xcode,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let target = context.hardware.xcodeCompileTasks(agentic: context.profile.includes(.agentic))
+        let cur = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "IDEBuildOperationMaxNumberOfConcurrentCompileTasks", runner: context.runner)
+        if cur == "\(target)" {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Xcode max concurrent compile tasks capped at \(target) (sized for \(context.hardware.performanceCores)P cores, \(context.hardware.memoryGiB) GiB RAM)."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "IDEBuildOperationMaxNumberOfConcurrentCompileTasks is '\(cur ?? "unbounded")' (recommended: \(target)).",
+            remediation: "defaults write com.apple.dt.Xcode IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int \(target)"
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let target = context.hardware.xcodeCompileTasks(agentic: context.profile.includes(.agentic))
+        let cmd = "defaults write com.apple.dt.Xcode IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int \(target)"
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would cap Xcode concurrent compile tasks at \(target).",
+                commands: [cmd]
+            )
+        }
+        let res = RuleHelpers.writeDefaultInt(
+            ruleID: metadata.id,
+            domain: "com.apple.dt.Xcode",
+            key: "IDEBuildOperationMaxNumberOfConcurrentCompileTasks",
+            value: target,
+            context: context,
+            dryRun: false,
+            records: &records
+        )
+        guard res.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr)
+        }
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: .applied,
+            detail: "Capped Xcode concurrent compile tasks at \(target).",
+            commands: [cmd]
+        )
+    }
+}
+
+public struct XcodeStorageAuditRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "xcode.storage-audit",
+        category: .xcode,
+        title: "Audit Xcode simulators, unavailable runtimes & iOS DeviceSupport bloat",
+        summary: "Detects unavailable CoreSimulator devices and bulky iOS/watchOS DeviceSupport folders without deleting user simulators.",
+        module: .xcode,
+        automation: .auditOnly,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard context.fs.isDirectory(atPath: "/Applications/Xcode.app") || context.runner.which("xcodebuild") != nil else {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Xcode.app is not installed.")
+        }
+        var findings: [String] = []
+        let simRes = context.runner.run("/usr/bin/xcrun", ["simctl", "list", "devices", "unavailable"])
+        if simRes.succeeded {
+            let unavailableCount = simRes.stdout.components(separatedBy: .newlines).filter {
+                $0.contains("(") && $0.contains(")") && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("--")
+            }.count
+            if unavailableCount > 0 {
+                findings.append("\(unavailableCount) unavailable CoreSimulator device(s) — prune via `xcrun simctl delete unavailable`")
+            }
+        }
+
+        let devSupport = context.fs.expandTilde("~/Library/Developer/Xcode/iOS DeviceSupport")
+        let supportEntries = context.fs.listDirectory(atPath: devSupport)
+        if supportEntries.count > 3 {
+            findings.append("\(supportEntries.count) cached iOS DeviceSupport symbol versions in \(devSupport)")
+        }
+
+        let simVolumes = context.fs.expandTilde("~/Library/Developer/CoreSimulator/Volumes")
+        let volEntries = context.fs.listDirectory(atPath: simVolumes)
+        if volEntries.count > 4 {
+            findings.append("\(volEntries.count) mounted simulator runtime volumes in \(simVolumes)")
+        }
+
+        if findings.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "No obvious Xcode simulator or DeviceSupport bloat detected.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .warning,
+            detail: "Found \(findings.count) Xcode storage hygiene item(s).",
+            remediation: "Run `xcrun simctl delete unavailable` or `devmac disk-audit` to inspect reclaimable Xcode space.",
+            suggestedItems: findings
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let item = audit(context: context)
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: item.status == .warning ? .warning : .alreadyConfigured,
+            detail: item.detail,
+            suggestedItems: item.suggestedItems
+        )
+    }
+}

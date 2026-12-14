@@ -2,6 +2,21 @@ import Foundation
 import Darwin
 import DevMacCore
 
+struct HostStatusSnapshot: Codable, Sendable {
+    let hardware: HardwareProfile
+    let manifestPath: String?
+    let manifest: HostManifest?
+    let audit: AuditSummary
+    let externalOffload: ExternalOffloadStatus
+    let bootVolumeFreeGiB: Int
+    let bootVolumeTotalGiB: Int
+    let bootVolumeFreePercent: Double
+    let lowHeadroomWarning: Bool
+    let localSnapshotCount: Int
+    let activeReceiptCount: Int
+    let latestReceiptID: String?
+}
+
 enum TerminalUI {
     static var useColor: Bool {
         if ProcessInfo.processInfo.environment["NO_COLOR"] != nil { return false }
@@ -45,18 +60,100 @@ enum TerminalUI {
         }
     }
 
+    static func formatBytesFromKiB(_ kib: Int64) -> String {
+        let gib = Double(kib) / (1024.0 * 1024.0)
+        if gib >= 1.0 {
+            return String(format: "%.2f GiB", gib)
+        }
+        let mib = Double(kib) / 1024.0
+        if mib >= 1.0 {
+            return String(format: "%.1f MiB", mib)
+        }
+        return "\(kib) KiB"
+    }
+
     static func printBanner(hardware: HardwareProfile) {
-        print(bold("devmac \(CLIParser.versionString)") + dim(" — macOS developer & agentic workflow setup"))
-        print(dim("Host: macOS \(hardware.macOSVersion) (\(hardware.architecture)) | \(hardware.performanceCores)P+\(hardware.efficiencyCores)E cores | \(hardware.memoryGiB) GiB RAM"))
+        let form = hardware.hasBattery ? "laptop" : "desktop"
+        let hp = hardware.supportsHighPowerMode ? " | HighPower supported" : ""
+        print(bold("devmac \(CLIParser.versionString)") + dim(" — macOS developer, workstation & agentic setup"))
+        print(dim("Host: macOS \(hardware.macOSVersion) (\(hardware.architecture), \(form)) | \(hardware.performanceCores)P+\(hardware.efficiencyCores)E cores | \(hardware.memoryGiB) GiB RAM\(hp)"))
         print("")
     }
 
-    static func printAudit(_ summary: AuditSummary, showProfileHint: Bool = false) {
+    static func printStatus(_ snap: HostStatusSnapshot) {
+        printBanner(hardware: snap.hardware)
+
+        print(bold("== Declared Host Posture =="))
+        if let path = snap.manifestPath, let m = snap.manifest {
+            print("  Manifest:   \(green(path))")
+            let presetTag = m.preset.map { "  preset=\(cyan($0.rawValue))" } ?? ""
+            print("  Profile:    \(cyan(m.profile.rawValue))  role=\(cyan(m.role.rawValue))\(presetTag)")
+            let modList = m.enabledModules.isEmpty ? dim("(none)") : yellow(m.enabledModules.map(\.cliFlag).joined(separator: ", "))
+            print("  Modules:    \(modList)")
+            if let ext = m.externalVolumePath {
+                print("  Ext APFS:   \(cyan(ext))")
+            }
+            if !m.skipIDs.isEmpty {
+                print("  Skipped:    \(dim(m.skipIDs.joined(separator: ", ")))")
+            }
+        } else {
+            print("  Manifest:   \(dim("none saved yet (run `devmac wizard` or `devmac apply` to save ~/.config/devmac/profile.json)"))")
+            print("  Active audit baseline: \(cyan(snap.audit.profile.rawValue)) (role=\(snap.audit.role.rawValue))")
+        }
+
+        print("")
+        print(bold("== Drift & Health Summary =="))
+        let driftLine = green("\(snap.audit.configuredCount) ok") + " · "
+            + (snap.audit.needsActionCount > 0 ? yellow("\(snap.audit.needsActionCount) needs-fix") : dim("0 needs-fix")) + " · "
+            + (snap.audit.warningCount > 0 ? magenta("\(snap.audit.warningCount) warnings") : dim("0 warnings")) + " · "
+            + (snap.audit.errorCount > 0 ? red("\(snap.audit.errorCount) errors") : dim("0 errors")) + " · "
+            + (snap.audit.guidedCount > 0 ? cyan("\(snap.audit.guidedCount) manual GUI") : dim("0 GUI"))
+        print("  Rules:      \(driftLine)")
+        let pending = snap.audit.items.filter { $0.status == .needsAction || $0.status == .error }
+        for item in pending.prefix(5) {
+            print("    \(badge(for: item.status)) \(bold(item.metadata.id)) — \(item.detail)")
+        }
+        if pending.count > 5 {
+            print("    \(dim("… and \(pending.count - 5) more (run `devmac audit` for full details)"))")
+        }
+
+        print("")
+        print(bold("== External APFS Offload =="))
+        if let vol = snap.externalOffload.configuredVolume {
+            let mountBadge = snap.externalOffload.volumeMounted ? green("MOUNTED") : red("UNMOUNTED")
+            let pauseNote = snap.externalOffload.isPaused ? yellow(" [PAUSED -> local fallback]") : ""
+            print("  Volume:     \(bold(vol))  [\(mountBadge)]\(pauseNote)")
+            for b in snap.externalOffload.bindings {
+                print("    • \(b.name): \(dim(b.state.rawValue)) (\(b.activePath))")
+            }
+        } else {
+            print("  Volume:     \(dim("not configured (inspect drives with `devmac volumes`)"))")
+        }
+
+        print("")
+        print(bold("== Boot APFS Headroom & Receipts =="))
+        let pctStr = String(format: "%.1f%%", snap.bootVolumeFreePercent)
+        let headroomBadge = snap.lowHeadroomWarning ? red("LOW HEADROOM (<15%)") : green("HEALTHY")
+        print("  Boot APFS:  \(snap.bootVolumeFreeGiB) GiB free / \(snap.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(headroomBadge)]")
+        print("  Snapshots:  \(snap.localSnapshotCount) local Time Machine APFS snapshot(s) on /")
+        if let latest = snap.latestReceiptID {
+            print("  Receipts:   \(snap.activeReceiptCount) active (latest: \(bold(latest)))")
+        } else {
+            print("  Receipts:   \(dim("0 active receipts"))")
+        }
+    }
+
+    static func printAudit(_ summary: AuditSummary, manifestSource: String? = nil, showProfileHint: Bool = false) {
         printBanner(hardware: summary.hardware)
+        if let src = manifestSource {
+            print(bold("Manifest:      ") + green(src))
+        }
+        let presetSuffix = summary.preset.map { "  " + bold("Preset: ") + cyan($0.rawValue) } ?? ""
+        let roleSuffix = "  " + bold("Role: ") + cyan(summary.role.rawValue)
         let modulesSuffix = summary.enabledModules.isEmpty
             ? ""
             : "  " + bold("Modules: ") + yellow(summary.enabledModules.map(\.cliFlag).joined(separator: ", "))
-        print(bold("Audit Profile: ") + cyan(summary.profile.rawValue) + modulesSuffix)
+        print(bold("Audit Profile: ") + cyan(summary.profile.rawValue) + roleSuffix + presetSuffix + modulesSuffix)
         print("")
 
         var lastCategory: SettingCategory? = nil
@@ -94,25 +191,77 @@ enum TerminalUI {
                 + dim(" (verify via `devmac open-panes`, then silence with `devmac ack <rule-id>`)"))
         }
         if showProfileHint {
-            print(dim("Tip: run `devmac audit --profile agentic --rust` to also check agentic and Rust rules, or `devmac list --all` to see all profiles and optional modules."))
+            print(dim("Tip: run `devmac list --all` to inspect all 3 optional layers & presets, or `devmac wizard` to configure and save ~/.config/devmac/profile.json."))
         }
     }
 
-    static func printReceipts(_ receipts: [StoredReceipt]) {
+    static func printReceipts(_ receipts: [StoredReceipt], errors: [(path: String, message: String)] = []) {
         print(bold("devmac Saved Receipts (\(receipts.count)):"))
         print("")
-        if receipts.isEmpty {
+        if receipts.isEmpty && errors.isEmpty {
             print("  No receipts saved yet.")
             return
         }
         for item in receipts {
             let r = item.receipt
             let state = r.isReverted ? dim("[REVERTED \(r.revertedAtISO8601 ?? "")]") : green("[ACTIVE]")
-            print("  \(state) \(bold(r.id))  profile=\(cyan(r.profile.rawValue))  records=\(r.records.count)  created=\(r.createdAtISO8601)")
+            let mods = r.enabledModules.isEmpty ? "" : "  modules=\(r.enabledModules.map(\.rawValue).joined(separator: ","))"
+            print("  \(state) \(bold(r.id))  v\(r.schemaVersion)  profile=\(cyan(r.profile.rawValue))  role=\(cyan(r.role.rawValue))  records=\(r.records.count)\(mods)  created=\(r.createdAtISO8601)")
             print("          \(dim(item.path))")
+        }
+        for err in errors {
+            print("  \(red("[CORRUPT]")) \(bold(err.path))")
+            print("          \(red(err.message))")
         }
         print("")
         print(dim("Revert latest active receipt: `devmac revert`  |  Revert all active: `devmac revert --all`"))
+    }
+
+    static func printExternalStatus(_ st: ExternalOffloadStatus) {
+        print(bold("devmac Shared External APFS Offload Status"))
+        print("")
+        if let vol = st.configuredVolume {
+            let mountBadge = st.volumeMounted ? green("mounted") : red("NOT mounted")
+            print("  External volume:  \(bold(vol)) (\(mountBadge))")
+        } else {
+            print("  External volume:  \(dim("(none configured)"))")
+        }
+        print("  Paused state:     \(st.isPaused ? yellow("PAUSED (using local ~/DevBuild.noindex fallback)") : green("active"))")
+        print("")
+        if st.bindings.isEmpty {
+            print("  No external offload bindings detected yet.")
+            return
+        }
+        print(bold("  Bindings:"))
+        for b in st.bindings {
+            let stateBadge: String
+            switch b.state {
+            case .externalMounted: stateBadge = green("[EXT OK]  ")
+            case .externalUnmounted: stateBadge = red("[UNMOUNT] ")
+            case .pausedLocal: stateBadge = yellow("[PAUSED]  ")
+            case .autoFallbackEnv: stateBadge = cyan("[AUTO-ENV]")
+            case .localOnly: stateBadge = dim("[LOCAL]   ")
+            }
+            print("    \(stateBadge) \(bold(b.name))")
+            print("               active: \(b.activePath)")
+            if let paused = b.pausedExternalPath {
+                print("               paused: \(yellow(paused))")
+            }
+        }
+    }
+
+    static func printExternalTransition(_ res: ExternalTransitionResult) {
+        let badge = res.dryRun ? yellow("[DRY-RUN]") : (res.succeeded ? green("[OK]     ") : red("[PARTIAL]"))
+        print("\(badge) \(bold("devmac ext \(res.action)")) — \(res.message)")
+        for change in res.changedBindings {
+            print("  • \(change)")
+        }
+        for failure in res.failedBindings {
+            print("  \(red("✗ \(failure)"))")
+        }
+        for note in res.notes {
+            print("  \(dim("Note: \(note)"))")
+        }
     }
 
     static func printRustStatus(_ st: RustExternalStatus) {
@@ -122,7 +271,7 @@ enum TerminalUI {
         print("  Cargo config:        \(st.cargoConfigPath)")
         print("  Active build-dir:    \(st.activeBuildDir ?? dim("(default per-workspace target/ or symlink)"))")
         if let paused = st.pausedExternalBuildDir {
-            print("  Paused external dir: \(yellow(paused)) \(dim("(run `devmac rust resume` when reconnected)"))")
+            print("  Paused external dir: \(yellow(paused)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
         }
         if let mounted = st.externalVolumeMounted {
             print("  External volume:     \(mounted ? green("mounted") : red("NOT mounted"))")
@@ -136,13 +285,75 @@ enum TerminalUI {
         }
     }
 
+    static func printDiskAudit(_ report: DiskAuditReport) {
+        print(bold("devmac Disk & APFS Snapshot Audit (Read-Only)"))
+        print("")
+        let pctStr = String(format: "%.1f%%", report.bootVolumeFreePercent)
+        let statusStr = report.lowHeadroomWarning ? red("LOW HEADROOM (<15% free)") : green("OK")
+        print("  Boot APFS (/):     \(bold("\(report.bootVolumeFreeGiB) GiB free")) / \(report.bootVolumeTotalGiB) GiB total (\(pctStr))  [\(statusStr)]")
+        print("  Local snapshots:   \(report.localSnapshotCount) Time Machine APFS snapshot(s) on /")
+        if report.localSnapshotCount > 0 {
+            for snap in report.localSnapshots.prefix(5) {
+                print("    • \(dim(snap))")
+            }
+            if report.localSnapshotCount > 5 {
+                print("    \(dim("… and \(report.localSnapshotCount - 5) more"))")
+            }
+        }
+        print("")
+        if report.categories.isEmpty {
+            print("  No standard developer cache or build directories found.")
+            return
+        }
+        print(bold("  Detected Developer Storage Footprint (total: \(formatBytesFromKiB(report.totalScannedKiB))):"))
+        for cat in report.categories {
+            let sizeStr = formatBytesFromKiB(cat.sizeKiB).padding(toLength: 11, withPad: " ", startingAt: 0)
+            let styledSize = cat.sizeGiB >= 10.0 ? yellow(sizeStr) : cyan(sizeStr)
+            print("    \(styledSize) \(bold(cat.label.padding(toLength: 26, withPad: " ", startingAt: 0))) \(dim(cat.path))")
+            print("                \(dim("Hint: \(cat.cleanupHint)"))")
+        }
+        print("")
+        print(dim("Run `devmac gc --dry-run` to preview safe cache-only pruning, or `devmac gc --apply` to execute."))
+    }
+
+    static func printGC(_ summary: GCRunSummary) {
+        let mode = summary.dryRun ? yellow("DRY-RUN (default; pass `--apply` to execute)") : green("LIVE PRUNE")
+        print(bold("devmac gc") + "  " + mode)
+        print("")
+        if summary.tasks.isEmpty {
+            print("  No supported cache-pruning tools (brew, uv, pnpm, cargo-sweep, Xcode simctl) detected on PATH.")
+            return
+        }
+        for task in summary.tasks {
+            let badge: String
+            switch task.status {
+            case "would-run": badge = yellow("[DRY-RUN]")
+            case "ran": badge = green("[PRUNED] ")
+            case "failed": badge = red("[FAIL]   ")
+            default: badge = dim("[SKIP]   ")
+            }
+            print("  \(badge) \(bold(task.name))")
+            print("            \(dim("$ \(task.command)"))")
+            print("            \(task.detail)")
+        }
+        if !summary.includeExtended {
+            print("")
+            print(dim("Only disposable caches (uv, pnpm store, cargo-sweep) are included by default. Add `--include-extended` to also run `brew cleanup --prune=14` and `xcrun simctl delete unavailable`."))
+        }
+        if !summary.dryRun {
+            print("")
+            print(dim("GC log appended to \(summary.logPath)"))
+        }
+    }
+
     static func printApply(_ summary: ApplySummary, hardware: HardwareProfile) {
         printBanner(hardware: hardware)
         let mode = summary.dryRun ? yellow("DRY-RUN PREVIEW (no changes made)") : green("LIVE APPLY")
+        let presetSuffix = summary.preset.map { "  " + bold("Preset: ") + cyan($0.rawValue) } ?? ""
         let modulesSuffix = summary.enabledModules.isEmpty
             ? ""
             : "  " + bold("Modules: ") + yellow(summary.enabledModules.map(\.cliFlag).joined(separator: ", "))
-        print(bold("Mode: ") + mode + "  " + bold("Profile: ") + cyan(summary.profile.rawValue) + modulesSuffix)
+        print(bold("Mode: ") + mode + "  " + bold("Profile: ") + cyan(summary.profile.rawValue) + "  " + bold("Role: ") + cyan(summary.role.rawValue) + presetSuffix + modulesSuffix)
         print("")
 
         for outcome in summary.outcomes {
@@ -167,11 +378,17 @@ enum TerminalUI {
         print("")
         if summary.dryRun {
             print(yellow("Dry-run complete. Re-run without --dry-run to apply."))
-        } else if let receiptPath = summary.receiptPath {
-            print(green("State receipt saved: ") + receiptPath)
-            print(dim("To undo all changes recorded in this run: `devmac revert`"))
         } else {
-            print(dim("No system mutations were needed; no new revert receipt created."))
+            if let receiptPath = summary.receiptPath {
+                print(green("State receipt saved: ") + receiptPath)
+                print(dim("To undo all changes recorded in this run: `devmac revert`"))
+            } else {
+                print(dim("No system mutations were needed; no new revert receipt created."))
+            }
+            if let manifestPath = summary.manifestPath {
+                print(green("Host manifest saved: ") + manifestPath)
+                print(dim("Bare `devmac status` and `devmac audit` will now track this Mac's declared posture."))
+            }
         }
     }
 
@@ -187,10 +404,48 @@ enum TerminalUI {
 
     static func printRuleList(_ rules: [SettingRule], showingAll: Bool = false) {
         let heading = showingAll
-            ? "devmac Settings Matrix (\(rules.count) rules — all profiles & opt-in modules)"
+            ? "devmac Settings Matrix (\(rules.count) rules — 2 base profiles + 3 optional layers)"
             : "devmac Settings Matrix (\(rules.count) rules)"
         print(bold(heading))
         print("")
+
+        if showingAll {
+            let baseRules = rules.filter { !$0.metadata.isOptInModule }
+            print(bold("=== BASE PROFILES (Zero Security Weakening, Zero Lifestyle Tradeoffs) ==="))
+            printRuleGroup(baseRules)
+
+            for layer in OptionalLayer.allCases {
+                let layerModules = OptInModule.allCases.filter { $0.layer == layer }
+                print("")
+                print(bold("=== \(layer.displayTitle.uppercased()) ==="))
+                for mod in layerModules {
+                    let modRules = rules.filter { $0.metadata.module == mod }
+                    let flagBadge = mod.isCLIOnly ? red(mod.cliFlag) : yellow(mod.cliFlag)
+                    print("  \(bold(flagBadge))  \(mod.tagline)")
+                    print("    \(dim("Tradeoff: \(mod.tradeoff)"))")
+                    for rule in modRules {
+                        let m = rule.metadata
+                        print("      • \(bold(m.id.padding(toLength: 27, withPad: " ", startingAt: 0))) \(dim(m.automation.badge.padding(toLength: 11, withPad: " ", startingAt: 0))) \(m.title)")
+                    }
+                }
+            }
+
+            print("")
+            print(bold("=== TRANSPARENT COMPOSABLE PRESETS (`--preset <name>`) ==="))
+            for preset in Preset.allCases {
+                let extraMods = preset.modules.subtracting(preset.role.impliedModules).sorted().map(\.cliFlag).joined(separator: " ")
+                print("  \(cyan("--preset \(preset.rawValue)".padding(toLength: 28, withPad: " ", startingAt: 0))) \(preset.summary)")
+                print("    \(dim("Expands to: --profile \(preset.profile.rawValue) --role \(preset.role.rawValue) \(extraMods)"))")
+            }
+            return
+        }
+
+        printRuleGroup(rules)
+        print("")
+        print(dim("Tip: run `devmac list --all` to inspect all 3 optional layers, explicit tradeoffs, and transparent presets."))
+    }
+
+    private static func printRuleGroup(_ rules: [SettingRule]) {
         var lastCat: SettingCategory? = nil
         for rule in rules {
             let m = rule.metadata
@@ -199,7 +454,7 @@ enum TerminalUI {
                 print(bold("== \(m.category.rawValue) =="))
                 lastCat = m.category
             }
-            let paddedScope = m.scopeLabel.padding(toLength: 25, withPad: " ", startingAt: 0)
+            let paddedScope = m.scopeLabel.padding(toLength: 24, withPad: " ", startingAt: 0)
             let styledScope: String
             if let module = m.module {
                 styledScope = module == .disableBootSpotlight ? red(paddedScope) : yellow(paddedScope)
@@ -208,10 +463,6 @@ enum TerminalUI {
             }
             print("  \(bold(m.id.padding(toLength: 28, withPad: " ", startingAt: 0))) \(styledScope) \(dim(m.automation.badge.padding(toLength: 11, withPad: " ", startingAt: 0))) \(m.title)")
             print("    \(dim(m.summary))")
-        }
-        if !showingAll {
-            print("")
-            print(dim("Tip: run `devmac list --all` to inspect all profiles and orthogonal opt-in modules (--always-on, --desktop-qol, --rust, --disable-boot-spotlight)."))
         }
     }
 
@@ -228,11 +479,11 @@ enum TerminalUI {
                 : red("[UNSUITABLE]")
             print("  \(badge) \(bold(vol.mountPoint))  (\(vol.fileSystemPersonality), \(vol.freeGiB) GiB free / \(vol.totalGiB) GiB total)")
             if !vol.isAPFS {
-                print("            \(red("Rejected for Rust builds: format as APFS (ExFAT/FAT32 breaks symlinks, perms, hardlinks & clones)."))")
+                print("            \(red("Rejected for APFS offload: format as APFS (ExFAT/FAT32 breaks symlinks, perms, hardlinks & clones)."))")
             } else if !vol.isWritable {
-                print("            \(red("Rejected for Rust builds: volume is not writable (read-only or Time Machine backup destination)."))")
+                print("            \(red("Rejected for APFS offload: volume is not writable (read-only or Time Machine backup destination)."))")
             } else if vol.freeGiB < 10 {
-                print("            \(red("Rejected for Rust builds: less than 10 GiB free (\(vol.freeGiB) GiB available)."))")
+                print("            \(red("Rejected for APFS offload: less than 10 GiB free (\(vol.freeGiB) GiB available)."))")
             }
         }
     }

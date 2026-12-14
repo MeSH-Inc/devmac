@@ -150,4 +150,46 @@ public enum AppDetector {
         let candidates = ["~/Developer", "~/apps", "~/src", "~/code", "~/projects", "~/Projects", "~/workspace", "~/work"]
         return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
     }
+
+    /// Auto-detects installed Layer 2 toolchains so `devmac wizard` highlights relevant packs upfront.
+    public static func detectToolchainModules(fs: FileSystemProviding, runner: CommandRunner) -> [OptInModule: String] {
+        var detected: [OptInModule: String] = [:]
+        if runner.which("cargo") != nil {
+            detected[.rust] = "cargo detected"
+        }
+        if fs.isDirectory(atPath: "/Applications/Xcode.app") || runner.which("xcodebuild") != nil {
+            detected[.xcode] = "Xcode detected"
+        }
+        var cacheTools: [String] = []
+        for t in ["go", "uv", "npm", "bun", "pnpm", "cmake"] where runner.which(t) != nil {
+            cacheTools.append(t)
+        }
+        if !cacheTools.isEmpty {
+            detected[.caches] = cacheTools.prefix(4).joined(separator: ", ") + " detected"
+        }
+        var containerTools: [String] = []
+        if fs.isDirectory(atPath: "/Applications/Docker.app") { containerTools.append("Docker") }
+        if fs.isDirectory(atPath: "/Applications/OrbStack.app") || runner.which("orb") != nil { containerTools.append("OrbStack") }
+        if runner.which("podman") != nil { containerTools.append("Podman") }
+        if runner.which("colima") != nil { containerTools.append("Colima") }
+        if runner.which("container") != nil { containerTools.append("Apple container") }
+        if !containerTools.isEmpty {
+            detected[.containers] = containerTools.joined(separator: ", ") + " detected"
+        }
+        var aiTools: [String] = []
+        if runner.which("ollama") != nil || fs.isDirectory(atPath: "/Applications/Ollama.app") { aiTools.append("Ollama") }
+        if fs.isDirectory(atPath: "/Applications/LM Studio.app") { aiTools.append("LM Studio") }
+        if fs.isDirectory(atPath: fs.expandTilde("~/.cache/huggingface")) { aiTools.append("HuggingFace") }
+        if !aiTools.isEmpty {
+            detected[.localAI] = aiTools.joined(separator: ", ") + " detected"
+        }
+        var jvmTools: [String] = []
+        if runner.which("gradle") != nil || fs.isDirectory(atPath: fs.expandTilde("~/.gradle")) { jvmTools.append("Gradle") }
+        if runner.which("flutter") != nil { jvmTools.append("Flutter") }
+        if runner.which("adb") != nil || fs.isDirectory(atPath: fs.expandTilde("~/Library/Android/sdk")) { jvmTools.append("Android SDK") }
+        if !jvmTools.isEmpty {
+            detected[.jvmMobile] = jvmTools.joined(separator: ", ") + " detected"
+        }
+        return detected
+    }
 }

@@ -3,7 +3,10 @@ import Darwin
 
 public struct AuditSummary: Codable, Sendable {
     public let profile: Profile
+    public let role: HostRole
+    public let preset: Preset?
     public let enabledModules: [OptInModule]
+    public let externalVolumePath: String?
     public let hardware: HardwareProfile
     public let items: [AuditReportItem]
 
@@ -17,8 +20,12 @@ public struct AuditSummary: Codable, Sendable {
 public struct ApplySummary: Codable, Sendable {
     public let dryRun: Bool
     public let profile: Profile
+    public let role: HostRole
+    public let preset: Preset?
     public let enabledModules: [OptInModule]
+    public let externalVolumePath: String?
     public let receiptPath: String?
+    public let manifestPath: String?
     public let outcomes: [ActionOutcome]
 }
 
@@ -28,13 +35,41 @@ public struct RevertSummary: Codable, Sendable {
     public let outcomes: [ActionOutcome]
 }
 
+private final class ReceiptSequenceCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counter: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        counter += 1
+        return counter
+    }
+}
+
 public enum DevMacEngine {
+    private static let receiptCounter = ReceiptSequenceCounter()
+
+    /// Rules that depend on `context.externalVolumePath` when an external APFS SSD is specified.
+    public static let externalVolumeDependentRuleIDs: Set<String> = [
+        "ext.volume-prep",
+        "rust.cargo-config",
+        "rust.cache-env",
+        "xcode.derived-data",
+        "caches.multi-stack-offload",
+        "caches.cmake-launcher",
+        "local-ai.model-offload",
+        "jvm.cache-offload",
+        "agent.worktrees-root",
+    ]
+
     public static func makeReceiptID(date: Date = Date()) -> String {
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        formatter.dateFormat = "yyyyMMdd-HHmmssSSS"
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        let seq = String(format: "%04llu", receiptCounter.next() % 10_000)
         let short = String(UUID().uuidString.prefix(8)).lowercased()
-        return "\(formatter.string(from: date))-\(short)"
+        return "\(formatter.string(from: date))-\(seq)-\(short)"
     }
 
     public static func audit(
@@ -65,7 +100,10 @@ public enum DevMacEngine {
         }
         return AuditSummary(
             profile: context.profile,
+            role: context.role,
+            preset: context.preset,
             enabledModules: context.enabledModules.sorted(),
+            externalVolumePath: context.externalVolumePath,
             hardware: context.hardware,
             items: items
         )
@@ -75,7 +113,8 @@ public enum DevMacEngine {
         context baseContext: SettingContext,
         dryRun: Bool,
         onlyIDs: Set<String> = [],
-        skipIDs: Set<String> = []
+        skipIDs: Set<String> = [],
+        saveManifest: Bool = false
     ) throws -> ApplySummary {
         let store = ReceiptStore(fs: baseContext.fs)
         let receiptID = makeReceiptID()
@@ -90,6 +129,10 @@ public enum DevMacEngine {
             runner: baseContext.runner,
             hardware: baseContext.hardware,
             profile: baseContext.profile,
+            role: baseContext.role,
+            preset: baseContext.preset,
+            externalVolumePath: baseContext.externalVolumePath,
+            gpuWiredLimitGiB: baseContext.gpuWiredLimitGiB,
             rustOptions: baseContext.rustOptions,
             openGuidedPanes: baseContext.openGuidedPanes,
             allowSudo: baseContext.allowSudo,
@@ -105,8 +148,21 @@ public enum DevMacEngine {
             skipIDs: skipIDs
         )
 
-        let needsSudo = rules.contains {
-            $0.metadata.automation == .autoSudo || $0.metadata.id == "security.dev-tools"
+        // Pre-validate external APFS volume ONCE before executing any dependent rule so an invalid,
+        // internal, or non-APFS drive receives ZERO mutations (even under `--only`).
+        var externalVolumeRejection: String? = nil
+        if let ext = context.externalVolumePath,
+           rules.contains(where: { Self.externalVolumeDependentRuleIDs.contains($0.metadata.id) }) {
+            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+                externalVolumeRejection = reason
+            }
+        }
+
+        let needsSudo = rules.contains { rule in
+            if externalVolumeRejection != nil && Self.externalVolumeDependentRuleIDs.contains(rule.metadata.id) {
+                return false
+            }
+            return rule.metadata.automation == .autoSudo || rule.metadata.id == "security.dev-tools"
         }
         if !dryRun && context.allowSudo && needsSudo && !context.runner.isRoot {
             guard context.runner.authenticateSudoInteractively() else {
@@ -119,8 +175,12 @@ public enum DevMacEngine {
                 return ApplySummary(
                     dryRun: false,
                     profile: context.profile,
+                    role: context.role,
+                    preset: context.preset,
                     enabledModules: context.enabledModules.sorted(),
+                    externalVolumePath: context.externalVolumePath,
                     receiptPath: nil,
+                    manifestPath: nil,
                     outcomes: [failedOutcome]
                 )
             }
@@ -130,6 +190,16 @@ public enum DevMacEngine {
         var records: [RevertRecord] = []
 
         for rule in rules {
+            if let rejection = externalVolumeRejection,
+               Self.externalVolumeDependentRuleIDs.contains(rule.metadata.id) {
+                outcomes.append(ActionOutcome(
+                    ruleID: rule.metadata.id,
+                    title: rule.metadata.title,
+                    status: .failed,
+                    detail: "Blocked by external APFS volume validation: \(rejection)"
+                ))
+                continue
+            }
             let outcome = rule.apply(context: context, dryRun: dryRun, records: &records)
             outcomes.append(outcome)
         }
@@ -141,6 +211,8 @@ public enum DevMacEngine {
                 id: receiptID,
                 createdAtISO8601: iso,
                 profile: context.profile,
+                role: context.role,
+                enabledModules: context.enabledModules.sorted(),
                 macOSVersion: context.hardware.macOSVersion,
                 backupDirectory: backupDir,
                 records: records
@@ -148,11 +220,32 @@ public enum DevMacEngine {
             receiptPath = try store.save(receipt)
         }
 
+        var manifestPath: String? = nil
+        let anyFailed = outcomes.contains(where: { $0.status == .failed })
+        if !dryRun && saveManifest && onlyIDs.isEmpty && !anyFailed {
+            let manifest = HostManifest(
+                profile: context.profile,
+                role: context.role,
+                preset: context.preset,
+                enabledModules: context.enabledModules.sorted(),
+                externalVolumePath: context.externalVolumePath,
+                gpuWiredLimitGiB: context.gpuWiredLimitGiB,
+                rustOptions: context.rustOptions,
+                skipIDs: Array(skipIDs).sorted(),
+                noShellRC: context.noShellRC
+            )
+            manifestPath = try HostManifestStore(fs: context.fs).save(manifest)
+        }
+
         return ApplySummary(
             dryRun: dryRun,
             profile: context.profile,
+            role: context.role,
+            preset: context.preset,
             enabledModules: context.enabledModules.sorted(),
+            externalVolumePath: context.externalVolumePath,
             receiptPath: receiptPath,
+            manifestPath: manifestPath,
             outcomes: outcomes
         )
     }
@@ -167,9 +260,12 @@ public enum DevMacEngine {
     ) -> RevertSummary {
         let sudoRevertKinds: Set<RevertActionKind> = [
             .mdutilRestore, .tmutilRemoveVolumeExclusion, .devToolsSecurityRestore,
-            .sudoLocalRestore, .launchDaemonRemove, .pmsetACRestore,
+            .sudoLocalRestore, .sudoFileRestore, .launchDaemonRemove, .pmsetACRestore, .pmsetRestore,
         ]
-        let needsSudo = receipt.records.contains { sudoRevertKinds.contains($0.kind) }
+        let needsSudo = receipt.records.contains {
+            sudoRevertKinds.contains($0.kind)
+                || ($0.kind == .defaultsRestore && $0.payload["sudo"] == "true")
+        }
         if !dryRun && allowSudo && needsSudo && !runner.isRoot {
             guard runner.authenticateSudoInteractively() else {
                 return RevertSummary(
@@ -198,10 +294,45 @@ public enum DevMacEngine {
         let anyFailed = outcomes.contains(where: { $0.status == .failed })
         let anySkippedSudo = outcomes.contains(where: { $0.status == .skipped && $0.detail.contains("--no-sudo") })
         if !dryRun && !anyFailed && !anySkippedSudo, let path = receiptPath {
-            try? ReceiptStore(fs: fs).markReverted(receiptPath: path)
+            do {
+                try ReceiptStore(fs: fs).markReverted(receiptPath: path)
+            } catch {
+                outcomes.append(ActionOutcome(
+                    ruleID: "receipt.mark-reverted",
+                    title: "Update receipt state (\(receipt.id))",
+                    status: .failed,
+                    detail: "All records reverted, but failed to update receipt file \(path): \(error.localizedDescription)"
+                ))
+            }
         }
 
         return RevertSummary(dryRun: dryRun, receiptID: receipt.id, outcomes: outcomes)
+    }
+
+    /// Restages a backup file inside the user-private `0700` directory before invoking `sudo install`.
+    /// Returns nil on success, or an error description on failure.
+    private static func sudoInstallFromBackup(
+        backupPath: String,
+        targetPath: String,
+        mode: String,
+        fs: FileSystemProviding,
+        runner: CommandRunner
+    ) -> String? {
+        guard fs.fileExists(atPath: backupPath) else {
+            return "Backup file missing at \(backupPath); refusing to modify or delete existing \(targetPath)."
+        }
+        do {
+            let data = try fs.readData(atPath: backupPath)
+            let staged = try RuleHelpers.writePrivateTempData(prefix: "revert", data: data, fs: fs)
+            defer { try? fs.removeItem(atPath: staged) }
+            let res = runner.runSudo("/usr/bin/install", ["-m", mode, "-o", "root", "-g", "wheel", staged, targetPath])
+            if res.succeeded {
+                return nil
+            }
+            return res.stderr.isEmpty ? res.stdout : res.stderr
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     private static func revertSingle(
@@ -224,7 +355,7 @@ public enum DevMacEngine {
             do {
                 if existed {
                     guard let backupPath = record.payload["backupPath"], fs.fileExists(atPath: backupPath) else {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup file missing for \(path).")
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup file missing for \(path); refused to alter target.")
                     }
                     let data = try fs.readData(atPath: backupPath)
                     try fs.writeData(data, toPath: path)
@@ -265,19 +396,31 @@ public enum DevMacEngine {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete defaults revert payload.")
             }
             let type = record.payload["type"] ?? "string"
+            let useSudo = record.payload["sudo"] == "true"
+            let prefix = useSudo ? "sudo " : ""
             if dryRun {
-                let cmd = prior == "__ABSENT__" ? "defaults delete \(domain) \(key)" : "defaults write \(domain) \(key) -\(type) \(prior)"
+                let cmd = prior == "__ABSENT__" ? "\(prefix)defaults delete \(domain) \(key)" : "\(prefix)defaults write \(domain) \(key) -\(type) \(prior)"
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
             }
-            let res: CommandResult
+            if useSudo && !allowSudo {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+            }
+            let args: [String]
             if prior == "__ABSENT__" {
-                res = runner.run("/usr/bin/defaults", ["delete", domain, key])
+                args = ["delete", domain, key]
             } else if type == "bool" {
                 let boolArg = (prior == "1" || prior.lowercased() == "true") ? "true" : "false"
-                res = runner.run("/usr/bin/defaults", ["write", domain, key, "-bool", boolArg])
+                args = ["write", domain, key, "-bool", boolArg]
+            } else if type == "int" {
+                args = ["write", domain, key, "-int", prior]
+            } else if type == "float" {
+                args = ["write", domain, key, "-float", prior]
             } else {
-                res = runner.run("/usr/bin/defaults", ["write", domain, key, "-string", prior])
+                args = ["write", domain, key, "-string", prior]
             }
+            let res = useSudo
+                ? runner.runSudo("/usr/bin/defaults", args)
+                : runner.run("/usr/bin/defaults", args)
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
@@ -293,17 +436,95 @@ public enum DevMacEngine {
                 let cmd = prior == "__ABSENT__" ? "git config --global --unset \(key)" : "git config --global \(key) \(prior)"
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
             }
+            guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot restore \(key).")
+            }
             let res: CommandResult
             if prior == "__ABSENT__" {
-                res = runner.run("/usr/bin/git", ["config", "--global", "--unset", key])
+                res = runner.run(gitBin, ["config", "--global", "--unset", key])
             } else {
-                res = runner.run("/usr/bin/git", ["config", "--global", key, prior])
+                res = runner.run(gitBin, ["config", "--global", key, prior])
             }
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
                 status: res.succeeded ? .reverted : .failed,
                 detail: res.succeeded ? "Restored git global \(key)." : res.stderr
+            )
+
+        case .gitMaintenanceUnregister:
+            let repos = (record.payload["repos"] ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }
+            let priorAutosRaw = (record.payload["priorMaintenanceAuto"] ?? "").components(separatedBy: .newlines)
+            let stopSchedule = record.payload["stopSchedule"] == "true"
+            if dryRun {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .wouldApply,
+                    detail: "Would unregister \(repos.count) repo(s) from git maintenance, restore repo-local maintenance.auto" + (stopSchedule ? ", and run `git maintenance stop`." : ".")
+                )
+            }
+            guard let gitBin = RuleHelpers.resolveUsableGit(runner: runner) else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Usable git binary not found; cannot unregister git maintenance.")
+            }
+            var failures: [String] = []
+            for (idx, repo) in repos.enumerated() {
+                let unreg = runner.run(gitBin, ["-C", repo, "maintenance", "unregister", "--force"])
+                if !unreg.succeeded {
+                    failures.append("unregister \(repo): \(unreg.stderr)")
+                }
+                // Restore repo-local `maintenance.auto` that `git maintenance register` mutates to `false`.
+                let priorAuto = idx < priorAutosRaw.count ? priorAutosRaw[idx] : "__ABSENT__"
+                if priorAuto == "__ABSENT__" || priorAuto.isEmpty {
+                    let unset = runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
+                    // Exit 5 means key already absent — acceptable
+                    if !unset.succeeded && unset.exitCode != 5 {
+                        failures.append("unset maintenance.auto in \(repo)")
+                    }
+                } else {
+                    let restore = runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
+                    if !restore.succeeded {
+                        failures.append("restore maintenance.auto in \(repo)")
+                    }
+                }
+            }
+            if stopSchedule {
+                let stopRes = runner.run(gitBin, ["maintenance", "stop"])
+                if !stopRes.succeeded {
+                    failures.append("git maintenance stop: \(stopRes.stderr)")
+                }
+            }
+            return ActionOutcome(
+                ruleID: record.ruleID,
+                title: record.summary,
+                status: failures.isEmpty ? .reverted : .failed,
+                detail: failures.isEmpty
+                    ? "Unregistered \(repos.count) repo(s) and restored repo-local maintenance.auto."
+                    : "Git maintenance revert issues: \(failures.joined(separator: "; "))"
+            )
+
+        case .goEnvRestore:
+            guard let key = record.payload["key"], let prior = record.payload["prior"] else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete go env revert payload.")
+            }
+            if dryRun {
+                let cmd = prior == "__ABSENT__" ? "go env -u \(key)" : "go env -w \(key)=\(prior)"
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
+            }
+            guard let goBin = runner.which("go") else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "go binary not found on PATH; cannot restore persisted go env \(key).")
+            }
+            let res: CommandResult
+            if prior == "__ABSENT__" {
+                res = runner.run(goBin, ["env", "-u", key])
+            } else {
+                res = runner.run(goBin, ["env", "-w", "\(key)=\(prior)"])
+            }
+            return ActionOutcome(
+                ruleID: record.ruleID,
+                title: record.summary,
+                status: res.succeeded ? .reverted : .failed,
+                detail: res.succeeded ? "Restored go env \(key)." : (res.stderr.isEmpty ? res.stdout : res.stderr)
             )
 
         case .mdutilRestore:
@@ -316,6 +537,11 @@ public enum DevMacEngine {
             }
             guard allowSudo else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+            }
+            if let expectedUUID = record.payload["volumeUUID"], !expectedUUID.isEmpty,
+               let liveInfo = VolumeInspector.inspectVolume(atPath: volume, runner: runner, fs: fs),
+               let liveUUID = liveInfo.volumeUUID, liveUUID != expectedUUID {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Volume UUID mismatch at \(volume) (expected \(expectedUUID), found \(liveUUID)); refusing to modify wrong disk.")
             }
             let res = runner.runSudo("/usr/bin/mdutil", ["-i", state, volume])
             return ActionOutcome(
@@ -352,6 +578,11 @@ public enum DevMacEngine {
             guard allowSudo else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
             }
+            if let expectedUUID = record.payload["volumeUUID"], !expectedUUID.isEmpty,
+               let liveInfo = VolumeInspector.inspectVolume(atPath: volume, runner: runner, fs: fs),
+               let liveUUID = liveInfo.volumeUUID, liveUUID != expectedUUID {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Volume UUID mismatch at \(volume) (expected \(expectedUUID), found \(liveUUID)); refusing to modify wrong disk.")
+            }
             let res = runner.runSudo("/usr/bin/tmutil", ["removeexclusion", "-v", volume])
             return ActionOutcome(
                 ruleID: record.ruleID,
@@ -385,27 +616,91 @@ public enum DevMacEngine {
             guard allowSudo else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
             }
-            if existed, let backup = record.payload["backupPath"], fs.fileExists(atPath: backup) {
-                let res = runner.runSudo("/usr/bin/install", ["-m", "0444", "-o", "root", "-g", "wheel", backup, TouchIDSudoRule.sudoLocalPath])
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Restored /etc/pam.d/sudo_local." : res.stderr)
+            if existed {
+                guard let backup = record.payload["backupPath"] else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup path missing for pre-existing /etc/pam.d/sudo_local; refused to delete target.")
+                }
+                if let err = sudoInstallFromBackup(backupPath: backup, targetPath: TouchIDSudoRule.sudoLocalPath, mode: "0444", fs: fs, runner: runner) {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err)
+                }
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored /etc/pam.d/sudo_local from backup via private staging.")
             } else {
                 let res = runner.runSudo("/bin/rm", ["-f", TouchIDSudoRule.sudoLocalPath])
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Removed /etc/pam.d/sudo_local." : res.stderr)
+            }
+
+        case .sudoFileRestore:
+            guard let targetPath = record.payload["path"] else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Missing target path.")
+            }
+            let existed = record.payload["existed"] == "true"
+            let mode = record.payload["mode"] ?? "0644"
+            if dryRun {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: existed ? "Would restore prior \(targetPath)." : "Would remove \(targetPath).")
+            }
+            guard allowSudo else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+            }
+            if existed {
+                guard let backup = record.payload["backupPath"] else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup path missing for pre-existing \(targetPath); refused to delete target.")
+                }
+                if let err = sudoInstallFromBackup(backupPath: backup, targetPath: targetPath, mode: mode, fs: fs, runner: runner) {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err)
+                }
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .reverted, detail: "Restored \(targetPath) from backup via private staging.")
+            } else {
+                let res = runner.runSudo("/bin/rm", ["-f", targetPath])
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Removed \(targetPath)." : res.stderr)
             }
 
         case .launchDaemonRemove:
             guard let path = record.payload["path"], let label = record.payload["label"] else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Incomplete LaunchDaemon payload.")
             }
+            let existed = record.payload["existed"] == "true"
             if dryRun {
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would unload and remove \(path).")
+                let action = existed ? "restore prior \(path)" : "unload and remove \(path)"
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would \(action).")
             }
             guard allowSudo else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
             }
             _ = runner.runSudo("/bin/launchctl", ["bootout", "system/\(label)"])
-            let rm = runner.runSudo("/bin/rm", ["-f", path])
-            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: rm.succeeded ? .reverted : .failed, detail: rm.succeeded ? "Unloaded and removed \(path)." : rm.stderr)
+            var failures: [String] = []
+            if existed {
+                guard let backup = record.payload["backupPath"] else {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: "Backup path missing for pre-existing LaunchDaemon \(path); refused to delete.")
+                }
+                if let err = sudoInstallFromBackup(backupPath: backup, targetPath: path, mode: "0644", fs: fs, runner: runner) {
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err)
+                }
+                let boot = runner.runSudo("/bin/launchctl", ["bootstrap", "system", path])
+                if !boot.succeeded {
+                    failures.append("bootstrap restored daemon: \(boot.stderr)")
+                }
+            } else {
+                let rm = runner.runSudo("/bin/rm", ["-f", path])
+                if !rm.succeeded {
+                    failures.append("rm \(path): \(rm.stderr)")
+                }
+            }
+            if let restoreSysctl = record.payload["restoreSysctl"], !restoreSysctl.isEmpty {
+                for line in restoreSysctl.components(separatedBy: .newlines) where !line.isEmpty {
+                    let s = runner.runSudo("/usr/sbin/sysctl", ["-w", line])
+                    if !s.succeeded {
+                        failures.append("sysctl -w \(line): \(s.stderr)")
+                    }
+                }
+            }
+            return ActionOutcome(
+                ruleID: record.ruleID,
+                title: record.summary,
+                status: failures.isEmpty ? .reverted : .failed,
+                detail: failures.isEmpty
+                    ? (existed ? "Restored prior LaunchDaemon \(path)." : "Unloaded and removed \(path).")
+                    : "LaunchDaemon revert issues: \(failures.joined(separator: "; "))"
+            )
 
         case .launchAgentRemove:
             guard let path = record.payload["path"], let label = record.payload["label"] else {
@@ -434,6 +729,29 @@ public enum DevMacEngine {
             }
             let res = runner.runSudo("/usr/bin/pmset", ["-c", "sleep", sleepVal, "displaysleep", displayVal])
             return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Restored AC power pmset settings." : res.stderr)
+
+        case .pmsetRestore:
+            let scope = record.payload["scope"] ?? "-c"
+            let pairs = record.payload
+                .filter { $0.key != "scope" }
+                .sorted { $0.key < $1.key }
+            guard !pairs.isEmpty else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "No pmset key/value pairs recorded.")
+            }
+            var args = [scope]
+            for (k, v) in pairs {
+                args.append(k)
+                args.append(v)
+            }
+            let cmd = "sudo pmset " + args.joined(separator: " ")
+            if dryRun {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd])
+            }
+            guard allowSudo else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .skipped, detail: "Skipped (--no-sudo).")
+            }
+            let res = runner.runSudo("/usr/bin/pmset", args)
+            return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: res.succeeded ? .reverted : .failed, detail: res.succeeded ? "Restored pmset \(scope) values." : res.stderr)
         }
     }
 }

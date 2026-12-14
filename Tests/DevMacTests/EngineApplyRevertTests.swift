@@ -200,11 +200,11 @@ final class EngineApplyRevertTests: XCTestCase {
             agenticConcurrency: true
         )
 
-        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard, rustOptions: rustOpts)
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard, externalVolumePath: "/Volumes/DevSSD", rustOptions: rustOpts)
         let result = try DevMacEngine.apply(
             context: ctx,
             dryRun: false,
-            onlyIDs: ["rust.ext-volume-prep", "rust.cargo-config", "rust.cache-env", "rust.tooling-audit"]
+            onlyIDs: ["ext.volume-prep", "rust.cargo-config", "rust.cache-env", "rust.tooling-audit"]
         )
 
         XCTAssertFalse(result.outcomes.contains(where: { $0.status == .failed }))
@@ -212,7 +212,7 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/devmac-cache.noindex"))
 
         let cargoToml = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
-        XCTAssertTrue(cargoToml.contains("build-dir = \"/Volumes/DevSSD/devmac-build.noindex/{workspace-path-hash}\""))
+        XCTAssertTrue(cargoToml.contains("build-dir = \"/Volumes/DevSSD/devmac-build.noindex/cargo/{workspace-path-hash}\""))
         XCTAssertTrue(cargoToml.contains("rustc-wrapper = \"/opt/homebrew/bin/sccache\""))
         XCTAssertTrue(cargoToml.contains("auto-clean-frequency = \"1 day\""))
         XCTAssertTrue(cargoToml.contains("split-debuginfo = \"unpacked\""))
@@ -256,10 +256,10 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertFalse(RuleRegistry.allRuleIDs().contains("security.brew-no-quarantine"))
         XCTAssertFalse(RuleRegistry.allRuleIDs().contains("security.ls-quarantine-off"))
 
-        // Enabling `--always-on` and `--desktop-qol` selects their exact rules without enabling boot Spotlight disable.
+        // Enabling `--role workstation` and `--desktop-qol` selects their exact rules without enabling boot Spotlight disable.
         let withModules = RuleRegistry.selectRules(
             profile: .agentic,
-            enabledModules: [.alwaysOn, .desktopQoL],
+            enabledModules: [.workstation, .desktopQoL],
             skipIDs: ["desktop.key-repeat"]
         )
         let moduleIDs = Set(withModules.map(\.metadata.id))
@@ -360,9 +360,10 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertTrue(fs.fileExists(atPath: wrapperPath))
         let wrapperScript = try fs.readString(atPath: wrapperPath)
         XCTAssertTrue(wrapperScript.contains("/Volumes/DevSSD"))
-        // KACHE_DIR set in shell env without sccache LaunchAgent
+        // Mount-aware KACHE_DIR set in shell env without sccache LaunchAgent
         let envZsh = try fs.readString(atPath: fs.expandTilde("~/.config/devmac/env.zsh"))
-        XCTAssertTrue(envZsh.contains("export KACHE_DIR=\"/Volumes/DevSSD/devmac-cache.noindex/kache\""))
+        XCTAssertTrue(envZsh.contains("/Volumes/DevSSD/devmac-cache.noindex"))
+        XCTAssertTrue(envZsh.contains("export KACHE_DIR=\"${_DEVMAC_RUST_CACHE}/kache\""))
         XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)))
     }
 
@@ -507,8 +508,8 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+        // Same-second consecutive applies must sort strictly in creation order (no sleep needed!)
         let run1 = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.crash-reporter"])
-        usleep(1_100_000) // Ensure distinct timestamped receipt IDs
         let run2 = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["storage.dsstore-off"])
 
         XCTAssertNotNil(run1.receiptPath)

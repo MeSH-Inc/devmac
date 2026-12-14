@@ -8,18 +8,19 @@ Operational guide for coding agents helping a user configure macOS with `devmac`
 
 ### 1. Audit first (read-only)
 
-Never run `devmac apply` before auditing the host. Start with read-only JSON or text inspection:
+Never run `devmac apply` before auditing the host. Start with read-only inspection:
 
 ```bash
+devmac status --json
 devmac audit --profile agentic --json
 ```
 
-If the user builds Rust or wants to move build artifacts off the internal SSD, also run:
+If the user has an external SSD or wants to inspect disk bloat / toolchains, also run:
 
 ```bash
-devmac audit --profile agentic --rust --json
 devmac volumes --json
-devmac rust status --json
+devmac disk-audit --json
+devmac list --all
 ```
 
 Summarize only actionable items (`needs-action`, `warning`, `error`, `guided-required`). Separate them into three buckets for the user:
@@ -28,31 +29,40 @@ Summarize only actionable items (`needs-action`, `warning`, `error`, `guided-req
 2. **Automated system-level changes** (`sudo` required)
 3. **Manual System Settings actions** (cannot be automated under SIP/TCC)
 
-Default to `standard` or `agentic` — both profiles make zero Gatekeeper/security weakenings and have no destructive UX tradeoffs. Only propose orthogonal opt-in modules when they match the user's host role and explicit preferences:
+Default to `standard` or `agentic` — both base profiles make zero Gatekeeper/security weakenings and have no destructive UX tradeoffs. Propose optional layers only when they match the user's Mac role, hardware, and explicit preferences:
 
-- `--rust` (+ `--ext-volume /Volumes/<APFS>`): Rust developers or multi-worktree setups offloading build artifacts/caches.
-- `--always-on` (`power.ac-awake`): docked workstations, Mac mini/Studio nodes, or overnight agent runners. For daily-driver laptops, recommend per-command `devmac awake -- <cmd>` instead of global AC `pmset` changes.
-- `--desktop-qol` (`desktop.finder`, `desktop.key-repeat`): personal keyboard/Vim-first Macs. Always mention that `desktop.key-repeat` disables macOS press-and-hold diacritics (`é`/`ñ`) and can be excluded with `--skip desktop.key-repeat`.
-- `--disable-boot-spotlight` (`spotlight.global-disable`): **only** headless/SSH-only CI or build boxes (or users who explicitly ask for it knowing it breaks Cmd+Space app launch, Finder, Mail, and System Settings search).
+- **Layer 1 · Host Role & Compute:**
+  - `--role laptop` *(default)*: daily-driver MacBooks (recommend per-command `devmac awake -- <cmd>`).
+  - `--role workstation` *(`--always-on`)*: docked workstations, Mac Studio nodes, or overnight agent runners (`pmset -c sleep 0 displaysleep 30 powernap 0 ttyskeepawake 1`; battery untouched).
+  - `--role headless`: dedicated Mac mini / CI / overnight agent boxes (adds `autorestart 1`, `womp 1`, OS auto-reboot guard, FileVault `fdesetup authrestart` audit, and key-guarded SSH drop-in — refuses to disable SSH password auth unless `~/.ssh/authorized_keys` has a valid public key).
+  - `--high-power`: supported Apple Silicon Max/Ultra/M4 Pro Macs running sustained loads (`pmset -c powermode 2`; louder fans).
+  - `--disable-boot-spotlight`: **only** headless/SSH-only CI or build boxes (explicitly warn it breaks Cmd+Space app launch, Finder, Mail, and System Settings search).
+- **Layer 2 · Toolchains & Shared APFS Offload:**
+  - `--ext-volume /Volumes/<APFS>`: shared external APFS SSD for `--rust`, `--xcode`, `--caches`, `--local-ai`, `--jvm-mobile`, and `--agent-budget` worktrees. Env-based caches auto-fallback to `~/DevBuild.noindex` on unplug; persistent bindings switch via `devmac ext pause` / `devmac ext resume`.
+  - `--containers`: container VM disk Time Machine exclusions + VirtioFS/RAM/`DOCKER_HOST` audit + BuildKit env.
+  - `--local-ai`: Apple Silicon `iogpu.wired_limit_mb` (defaults to `min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs; skipped on `<=16 GiB` unless `--gpu-wired-gb` is explicit), model offload, and Ollama flash-attention/q8_0 KV cache.
+- **Layer 3 · Craft, Ergonomics & System Tuning:**
+  - `--agent-budget`: hardware-sized cross-toolchain thread caps + `Worktrees.noindex` + `maxproc`/browser audit.
+  - `--net-dev`: `kern.ipc.somaxconn=4096` + wider ephemeral ports + `~/.ssh/config.d/devmac.conf` multiplexing (included at bottom of `~/.ssh/config` so per-host rules win) + `.local` mDNS audit.
+  - `--git-pro`: `histogram` diff, `zdiff3` conflicts, `rerere`, and background `git maintenance` for detected workspace repos.
+  - `--desktop-qol`: Finder, Vim key-repeat, fast typing/smart-quotes off, save-to-disk default, and snappy UI. Always mention press-and-hold diacritics (`--skip desktop.key-repeat`) and smart-quotes (`--skip desktop.typing`).
+  - `--quiet-cli` and `--storage-gc`: CLI telemetry/banner opt-out and weekly safe cache-only pruning (`devmac gc` always defaults to `--dry-run`).
 
 Note: `devmac` intentionally does **not** set `HOMEBREW_CASK_OPTS="--no-quarantine"` (removed in Homebrew 5.0+) or `LSQuarantine=false` (ignored on modern macOS). If a specific downloaded CLI or browser driver hits quarantine, use `devmac unquarantine <path>`.
 
-### 2. Check existing dotfiles and Cargo config before applying
+### 2. Check existing dotfiles, SSH, and Cargo config before applying
 
 - **Declarative dotfiles (Nix, Chezmoi, GNU Stow, modular `conf.d`):** pass `--no-shell-rc` so `devmac` does not edit `~/.zshrc` or `~/.bash_profile`.
 - **Existing `~/.cargo/config.toml`:** if `rust.cargo-config` reports `[WARN]` for colliding TOML tables (`[build]`, `[env]`, etc.), do **not** pass `--force-cargo-merge` without explicit approval. Let `devmac` write `~/.config/devmac/cargo-recommended.toml`, then show the diff and merge only what the user wants.
-- **External drives:** accept only volumes reported as writable APFS with at least 10 GiB free. Never route Cargo targets or Git repos onto ExFAT, FAT32, NTFS, or read-only Time Machine destinations.
-- **Rust routing & cache defaults:**
-  - Prefer `--rust-routing auto` (uses native Cargo 1.91+ `build.build-dir = "<ext>/devmac-build.noindex/{workspace-path-hash}"` with zero cross-worktree lock contention; falls back to a per-workspace wrapper on older Cargo).
-  - Default cache backend is `sccache` (mature, Homebrew-bottled, covers Rust and C/C++ `-sys` crates). Offer `kache` when the user runs many parallel `git worktrees` on APFS and wants zero-copy reflink deduplication.
-  - Mention `devmac rust pause` and `devmac rust resume` for MacBook users who unplug their external SSD while travelling.
+- **External drives:** accept only volumes reported as writable APFS with at least 10 GiB free. Never route Cargo targets, DerivedData, caches, or Git repos onto ExFAT, FAT32, NTFS, or read-only Time Machine destinations.
+- **Travel ergonomics:** mention `devmac ext status`, `devmac ext pause`, and `devmac ext resume` for MacBook users who unplug their external APFS SSD while travelling.
 
 ### 3. Preview with `--dry-run`, then obtain approval
 
 Run the exact intended command with `--dry-run` first and show the resulting plan to the user:
 
 ```bash
-devmac apply --profile agentic --dry-run
+devmac apply --preset agent-workstation --dry-run
 ```
 
 Wait for explicit confirmation before executing live `apply`.
@@ -63,7 +73,7 @@ Wait for explicit confirmation before executing live `apply`.
 - **Interactive TTY sessions:** run `devmac apply ... --yes`; `devmac` warms credentials once via foreground `sudo -v` (`posix_spawn` in the caller's process group).
 - **Non-interactive / headless agent shells (`sudo -n true` fails):** split the run into two clean steps instead of hanging on a password prompt:
   1. Run user-level rules yourself with `--no-sudo --yes`.
-  2. Hand the user one exact copy-paste command for the remaining `sudo`-gated rule IDs (for example: `devmac apply --yes --only security.devtools-security,security.touchid-sudo,limits.maxfiles`) to run in their own interactive terminal.
+  2. Hand the user one exact copy-paste command for the remaining `sudo`-gated rule IDs (for example: `devmac apply --yes --only security.devtools-security,security.touchid-sudo,limits.maxfiles,net.socket-tuning`) to run in their own interactive terminal.
 
 ### 5. Walk the user through manual System Settings panes
 
@@ -73,9 +83,9 @@ Wait for explicit confirmation before executing live `apply`.
 devmac open-panes devtools spotlight --copy
 ```
 
-Remind the user of three macOS-specific details that commonly trip people up:
+Remind the user of four macOS-specific details that commonly trip people up:
 
-- **TCC pre-flight (`security.tcc-preflight`):** never tell users to blindly grant Full Disk Access to every app. Explain that FDA is only needed if tools read macOS-protected folders, and Accessibility/Automation are only needed if agents drive GUI apps.
+- **TCC pre-flight (`security.tcc-preflight`):** never tell users to blindly grant Full Disk Access to every app. Explain that FDA is only needed if tools read macOS-protected folders or invoke `sudo tmutil addexclusion -v` (required by `tmutil(8)` for volume-level exclusions), and Accessibility/Automation are only needed if agents drive GUI apps.
 - **Spotlight Privacy hidden dotfiles:** in macOS's folder picker, press `Cmd+Shift+.` to reveal hidden directories or `Cmd+Shift+G` to paste paths like `~/.cargo`, `~/.npm`, `~/.cache`, and `~/.rustup`.
 - **Developer Tools & multiplexers:** toggle ON every terminal and IDE that runs builds/tests. If the user runs `tmux` or `zellij`, add the multiplexer binary itself too, otherwise child processes do not inherit the `syspolicyd`/XProtect exemption.
 - **Touch ID inside `tmux`:** macOS's native `pam_tid.so` does not prompt inside `tmux` unless `pam-reattach` (`brew install pam-reattach`) is installed.
@@ -87,11 +97,11 @@ Once the user confirms the manual panes are set, offer `devmac ack security.dev-
 After applying, re-run read-only verification:
 
 ```bash
-devmac audit --profile agentic
+devmac status
 devmac receipts
 ```
 
-Tell the user that every automated change is recorded in a receipt and can be undone via `devmac revert` (latest active run) or `devmac revert --all`.
+Tell the user that every automated change is recorded in a receipt and can be undone via `devmac revert` (latest active run) or `devmac revert --all`, and that this Mac's declared posture is persisted in `~/.config/devmac/profile.json`.
 
 ---
 

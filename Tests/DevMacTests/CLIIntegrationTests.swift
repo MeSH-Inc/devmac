@@ -49,13 +49,28 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(list.exitCode, 0)
         let decoded = try JSONSerialization.jsonObject(with: Data(list.stdout.utf8)) as? [[String: Any]]
         XCTAssertEqual(decoded?.count, RuleRegistry.allRules().count)
-        XCTAssertGreaterThanOrEqual(decoded?.count ?? 0, 24)
+        XCTAssertGreaterThanOrEqual(decoded?.count ?? 0, 50)
 
         let comp = try runCLI(["completions", "zsh"])
         XCTAssertEqual(comp.exitCode, 0)
         XCTAssertTrue(comp.stdout.contains("#compdef devmac"))
-        XCTAssertTrue(comp.stdout.contains("--always-on"))
+        XCTAssertTrue(comp.stdout.contains("--role"))
+        XCTAssertTrue(comp.stdout.contains("--preset"))
         XCTAssertTrue(comp.stdout.contains("--desktop-qol"))
+        XCTAssertTrue(comp.stdout.contains("--local-ai"))
+
+        let gcDry = try runCLI(["gc", "--json"])
+        XCTAssertEqual(gcDry.exitCode, 0)
+        let gcObj = try JSONSerialization.jsonObject(with: Data(gcDry.stdout.utf8)) as? [String: Any]
+        XCTAssertEqual(gcObj?["dryRun"] as? Bool, true)
+
+        let extStatus = try runCLI(["ext", "status", "--json"])
+        XCTAssertEqual(extStatus.exitCode, 0)
+        XCTAssertNotNil(try JSONSerialization.jsonObject(with: Data(extStatus.stdout.utf8)) as? [String: Any])
+
+        let status = try runCLI(["status", "--no-manifest", "--json"])
+        XCTAssertEqual(status.exitCode, 0)
+        XCTAssertNotNil(try JSONSerialization.jsonObject(with: Data(status.stdout.utf8)) as? [String: Any])
     }
 
     func testInvalidArgsAndNonTTYGuardsExitWithCode2() throws {
@@ -79,5 +94,21 @@ final class CLIIntegrationTests: XCTestCase {
         let applyNoTTY = try runCLI(["apply"], stdinNull: true)
         XCTAssertEqual(applyNoTTY.exitCode, 2)
         XCTAssertTrue(applyNoTTY.stderr.contains("--yes"))
+
+        // `--json` must NEVER bypass live-apply confirmation without `--yes`!
+        let applyJSONNoYes = try runCLI(["apply", "--json"], stdinNull: true)
+        XCTAssertEqual(applyJSONNoYes.exitCode, 2)
+        XCTAssertTrue(applyJSONNoYes.stderr.contains("--yes"))
+
+        // Boolean switch with `=value` must be rejected loudly
+        let badBoolSwitch = try runCLI(["gc", "--apply=false"])
+        XCTAssertEqual(badBoolSwitch.exitCode, 2)
+        XCTAssertTrue(badBoolSwitch.stderr.contains("boolean switch"))
+
+        // Role override after preset must strip headless/workstation rules
+        let laptopOverride = try runCLI(["list", "--preset", "ci-mini", "--role", "laptop", "--json"])
+        XCTAssertEqual(laptopOverride.exitCode, 0)
+        XCTAssertFalse(laptopOverride.stdout.contains("headless.ssh-hardening"))
+        XCTAssertFalse(laptopOverride.stdout.contains("power.ac-awake"))
     }
 }

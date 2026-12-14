@@ -123,11 +123,22 @@ public struct ReceiptStore: Sendable {
             .map { "\(receiptsDirectory)/\($0)" }
     }
 
-    public func listReceipts() -> [StoredReceipt] {
-        listReceiptPaths().compactMap { path in
-            guard let receipt = try? load(fromPath: path) else { return nil }
-            return StoredReceipt(path: path, receipt: receipt)
+    public func listReceiptsWithErrors() -> (receipts: [StoredReceipt], errors: [(path: String, message: String)]) {
+        var loaded: [StoredReceipt] = []
+        var errors: [(path: String, message: String)] = []
+        for path in listReceiptPaths() {
+            do {
+                let receipt = try load(fromPath: path)
+                loaded.append(StoredReceipt(path: path, receipt: receipt))
+            } catch {
+                errors.append((path: path, message: error.localizedDescription))
+            }
         }
+        return (loaded, errors)
+    }
+
+    public func listReceipts() -> [StoredReceipt] {
+        listReceiptsWithErrors().receipts
     }
 }
 

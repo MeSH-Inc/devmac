@@ -1,0 +1,237 @@
+import Foundation
+
+public struct ContainerVMTMExclusionsRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "containers.vm-tm-exclusions",
+        category: .containers,
+        title: "Exclude container VM disk images from Time Machine snapshots",
+        summary: "Prevents 20-100 GB Docker Desktop, OrbStack, Podman, and Colima sparse VM disks from pinning massive hourly APFS local snapshot deltas (tradeoff: ephemeral container volumes aren't backed up by TM).",
+        module: .containers,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public static func detectContainerVMDirs(fs: FileSystemProviding) -> [String] {
+        let candidates = [
+            "~/Library/Containers/com.docker.docker/Data/vms",
+            "~/Library/Group Containers/HUAQ24HBR6.dev.orbstack",
+            "~/.local/share/containers/podman/machine",
+            "~/.colima",
+        ]
+        return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let dirs = Self.detectContainerVMDirs(fs: context.fs)
+        if dirs.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "No Docker, OrbStack, Podman, or Colima VM disk directories detected.")
+        }
+        let missing = dirs.filter { !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]") }
+        if missing.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "All \(dirs.count) detected container VM disk directory(s) excluded from Time Machine.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "\(missing.count) of \(dirs.count) container VM disk directory(s) are still included in Time Machine local snapshots.",
+            remediation: "Run `devmac apply --containers` to exclude container VM disks via `tmutil addexclusion`.",
+            suggestedItems: missing
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let dirs = Self.detectContainerVMDirs(fs: context.fs)
+        if dirs.isEmpty {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "No container VM directories detected.")
+        }
+        let missing = dirs.filter { !context.runner.run("/usr/bin/tmutil", ["isexcluded", $0]).stdout.contains("[Excluded]") }
+        if missing.isEmpty {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All detected container VM directories already excluded from Time Machine.")
+        }
+        let cmds = missing.map { "tmutil addexclusion \"\($0)\"" }
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would exclude \(missing.count) container VM disk directory(s) from Time Machine.",
+                commands: cmds,
+                suggestedItems: missing
+            )
+        }
+        var excluded: [String] = []
+        for path in missing {
+            if context.runner.run("/usr/bin/tmutil", ["addexclusion", path]).succeeded {
+                excluded.append(path)
+            }
+        }
+        if !excluded.isEmpty {
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .tmutilRemoveExclusions,
+                summary: "Remove Time Machine exclusions from container VM disks",
+                payload: ["paths": excluded.joined(separator: "\n")]
+            ))
+        }
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: excluded.isEmpty ? .failed : .applied,
+            detail: excluded.isEmpty ? "Failed excluding container VM directories." : "Excluded \(excluded.count) container VM disk directory(s) from Time Machine.",
+            commands: cmds,
+            suggestedItems: excluded
+        )
+    }
+}
+
+public struct ContainerRuntimeAuditRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "containers.runtime-audit",
+        category: .containers,
+        title: "Audit container runtime posture (VirtioFS, VM RAM budget & DOCKER_HOST conflicts)",
+        summary: "Inspects Docker Desktop, OrbStack, Podman, Colima, and Apple `container` CLI for legacy FUSE mounts, over-allocated static VM RAM, and conflicting DOCKER_HOST sockets.",
+        module: .containers,
+        automation: .auditOnly,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        var detected: [String] = []
+        var warnings: [String] = []
+
+        let hasDockerApp = context.fs.isDirectory(atPath: "/Applications/Docker.app")
+        let hasOrbStack = context.fs.isDirectory(atPath: "/Applications/OrbStack.app") || context.runner.which("orb") != nil
+        let hasPodman = context.runner.which("podman") != nil
+        let hasColima = context.runner.which("colima") != nil
+        let hasAppleContainer = context.runner.which("container") != nil
+
+        if hasDockerApp { detected.append("Docker Desktop") }
+        if hasOrbStack { detected.append("OrbStack") }
+        if hasPodman { detected.append("Podman") }
+        if hasColima { detected.append("Colima") }
+        if hasAppleContainer { detected.append("Apple container") }
+
+        if detected.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "No container runtime detected.")
+        }
+
+        // Inspect Docker Desktop settings-store.json or settings.json for VirtioFS & VM RAM cap.
+        let dockerSettingsCandidates = [
+            context.fs.expandTilde("~/Library/Group Containers/group.com.docker/settings-store.json"),
+            context.fs.expandTilde("~/Library/Group Containers/group.com.docker/settings.json"),
+        ]
+        for settingsPath in dockerSettingsCandidates {
+            if let data = try? context.fs.readData(atPath: settingsPath),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let useVirtio = obj["UseVirtualizationFrameworkVirtioFS"] as? Bool, !useVirtio {
+                    warnings.append("Docker Desktop is not using VirtioFS (legacy gRPC FUSE/osxfs severely slows bind-mounted builds)")
+                } else if let useVirtioLower = obj["useVirtualizationFrameworkVirtioFS"] as? Bool, !useVirtioLower {
+                    warnings.append("Docker Desktop is not using VirtioFS")
+                }
+                if let memMiB = (obj["MemoryMiB"] as? Int) ?? (obj["memoryMiB"] as? Int) {
+                    let hostMiB = context.hardware.memoryGiB * 1024
+                    if memMiB > hostMiB / 2 {
+                        warnings.append("Docker Desktop static VM memory (\(memMiB / 1024) GiB) exceeds 50% of unified RAM (\(context.hardware.memoryGiB) GiB) — may starve parallel agents")
+                    }
+                }
+                break
+            }
+        }
+
+        // Check DOCKER_HOST mismatch between Podman and OrbStack/Docker
+        if let dockerHost = context.fs.environmentVariable("DOCKER_HOST"), !dockerHost.isEmpty {
+            if dockerHost.contains("podman") && hasOrbStack {
+                warnings.append("DOCKER_HOST points to Podman (\(dockerHost)) while OrbStack is installed — `docker` CLI may target the wrong daemon unless `env -u DOCKER_HOST` is used")
+            }
+        } else if hasPodman && (hasOrbStack || hasDockerApp) {
+            warnings.append("Both Podman and \(hasOrbStack ? "OrbStack" : "Docker Desktop") are installed — verify which daemon `DOCKER_HOST` targets")
+        }
+
+        if warnings.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Detected container runtime(s): \(detected.joined(separator: ", ")). No VirtioFS, VM RAM, or socket conflicts found."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .warning,
+            detail: "Detected \(detected.joined(separator: ", ")) with \(warnings.count) posture warning(s).",
+            remediation: "Enable Apple Virtualization + VirtioFS, keep static VM RAM <=50% of host RAM, and disambiguate DOCKER_HOST.",
+            suggestedItems: warnings
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let item = audit(context: context)
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: item.status == .warning ? .warning : .alreadyConfigured,
+            detail: item.detail,
+            suggestedItems: item.suggestedItems
+        )
+    }
+}
+
+public struct ContainerBuildKitEnvRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "containers.buildkit-env",
+        category: .containers,
+        title: "Enable BuildKit & Compose Bake defaults (DOCKER_BUILDKIT=1, COMPOSE_BAKE=1)",
+        summary: "Enables parallel layer caching and BuildKit execution in container builds via managed shell env.",
+        module: .containers,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let bk = RuleHelpers.isEnvConfigured(varName: "DOCKER_BUILDKIT", expectedSubstring: "1", section: "containers", context: context)
+        let bake = RuleHelpers.isEnvConfigured(varName: "COMPOSE_BAKE", expectedSubstring: "1", section: "containers", context: context)
+        if bk && bake {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "DOCKER_BUILDKIT=1 and COMPOSE_BAKE=1 are active.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "DOCKER_BUILDKIT / COMPOSE_BAKE env vars are not configured.",
+            remediation: "Run `devmac apply --containers`."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let body = """
+        export DOCKER_BUILDKIT=1
+        export COMPOSE_BAKE=1
+        """
+        do {
+            _ = try RuleHelpers.upsertShellEnvSection(
+                ruleID: metadata.id,
+                section: "containers",
+                body: body,
+                context: context,
+                dryRun: dryRun,
+                records: &records
+            )
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: dryRun ? .wouldApply : .applied,
+                detail: dryRun ? "Would configure DOCKER_BUILDKIT=1 and COMPOSE_BAKE=1." : "Configured DOCKER_BUILDKIT=1 and COMPOSE_BAKE=1.",
+                commands: ["export DOCKER_BUILDKIT=1 COMPOSE_BAKE=1"]
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}

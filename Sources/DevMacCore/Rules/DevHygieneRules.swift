@@ -152,3 +152,73 @@ public struct HomebrewAgentEnvRule: SettingRule {
         }
     }
 }
+
+public struct QuietCLIEnvRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "dev.quiet-cli-env",
+        category: .devHygiene,
+        title: "Suppress cross-ecosystem CLI telemetry pings & update-nag banners",
+        summary: "Exports DO_NOT_TRACK=1, Next/Turbo/Nuxt/Astro/Expo/Storybook/.NET/HashiCorp telemetry opt-outs, and disables pip/npm update-notifier/fund noise (opt-in because it exports ~12 env vars).",
+        module: .quietCLI,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public static let quietExports: String = """
+    export DO_NOT_TRACK=1
+    export NEXT_TELEMETRY_DISABLED=1
+    export TURBO_TELEMETRY_DISABLED=1
+    export NUXT_TELEMETRY_DISABLED=1
+    export ASTRO_TELEMETRY_DISABLED=1
+    export EXPO_NO_TELEMETRY=1
+    export STORYBOOK_DISABLE_TELEMETRY=1
+    export DOTNET_CLI_TELEMETRY_OPTOUT=1
+    export CHECKPOINT_DISABLE=1
+    export PIP_DISABLE_PIP_VERSION_CHECK=1
+    export NPM_CONFIG_FUND=false
+    export NPM_CONFIG_UPDATE_NOTIFIER=false
+    """
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let configured = RuleHelpers.isEnvConfigured(varName: "DO_NOT_TRACK", expectedSubstring: "1", section: "quiet-cli", context: context)
+            && RuleHelpers.shellEnvContains(section: "quiet-cli", expectedSubstring: "NPM_CONFIG_UPDATE_NOTIFIER", context: context)
+        if configured {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Cross-ecosystem CLI telemetry & update-nag suppression is active.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Cross-ecosystem CLI telemetry/banner opt-out env block is not configured.",
+            remediation: "Run `devmac apply --quiet-cli`."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        do {
+            _ = try RuleHelpers.upsertShellEnvSection(
+                ruleID: metadata.id,
+                section: "quiet-cli",
+                body: Self.quietExports,
+                context: context,
+                dryRun: dryRun,
+                records: &records
+            )
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: dryRun ? .wouldApply : .applied,
+                detail: dryRun
+                    ? "Would write 12 CLI telemetry & update-banner opt-out env vars to \(context.shellEnvFile)."
+                    : "Configured cross-ecosystem CLI telemetry & update-banner opt-outs in \(context.shellEnvFile).",
+                commands: ["Write quiet-cli env block (DO_NOT_TRACK=1, NEXT/TURBO/DOTNET/pip/npm) to \(context.shellEnvFile)"]
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}

@@ -4,7 +4,7 @@ public enum RustRoutingMode: String, CaseIterable, Codable, Sendable {
     /// Uses native Cargo `build.build-dir` with `{workspace-path-hash}` on Rust >= 1.91,
     /// falling back to per-workspace external target wrapper on older Cargo.
     case auto
-    /// Explicitly writes Cargo 1.91+ `build.build-dir = "<ext>/devmac-build.noindex/{workspace-path-hash}"`.
+    /// Explicitly writes Cargo 1.91+ `build.build-dir = "<ext>/devmac-build.noindex/cargo/{workspace-path-hash}"`.
     case nativeBuildDir = "build-dir"
     /// Installs `~/.local/bin/devmac-cargo` per-workspace target routing wrapper.
     case workspaceWrapper = "wrapper"
@@ -88,6 +88,8 @@ public struct HardwareProfile: Codable, Sendable, Equatable {
     public let memoryGiB: Int
     public let architecture: String
     public let macOSVersion: String
+    public let hasBattery: Bool
+    public let supportsHighPowerMode: Bool
 
     public init(
         performanceCores: Int,
@@ -95,7 +97,9 @@ public struct HardwareProfile: Codable, Sendable, Equatable {
         totalCores: Int,
         memoryGiB: Int,
         architecture: String,
-        macOSVersion: String
+        macOSVersion: String,
+        hasBattery: Bool = false,
+        supportsHighPowerMode: Bool = false
     ) {
         self.performanceCores = max(1, performanceCores)
         self.efficiencyCores = max(0, efficiencyCores)
@@ -103,6 +107,12 @@ public struct HardwareProfile: Codable, Sendable, Equatable {
         self.memoryGiB = max(4, memoryGiB)
         self.architecture = architecture
         self.macOSVersion = macOSVersion
+        self.hasBattery = hasBattery
+        self.supportsHighPowerMode = supportsHighPowerMode
+    }
+
+    public var isAppleSilicon: Bool {
+        architecture.lowercased().hasPrefix("arm64")
     }
 
     public func rustConcurrencyPlan(agentic: Bool) -> RustConcurrencyPlan {
@@ -140,6 +150,59 @@ public struct HardwareProfile: Codable, Sendable, Equatable {
             cmakeParallel: cmakeParallel
         )
     }
+
+    public func agentConcurrencyPlan(agentic: Bool) -> AgentConcurrencyPlan {
+        let rust = rustConcurrencyPlan(agentic: agentic)
+        let gomaxprocs = agentic ? max(2, min(8, performanceCores / 2)) : max(2, performanceCores)
+        let ompThreads = agentic ? max(2, min(4, performanceCores / 2)) : max(2, min(8, performanceCores))
+        let uvBuilds = agentic ? (memoryGiB >= 48 ? 3 : 2) : max(2, min(4, performanceCores / 2))
+        return AgentConcurrencyPlan(
+            gomaxprocs: gomaxprocs,
+            ompThreads: ompThreads,
+            openblasThreads: ompThreads,
+            makeJobs: rust.cargoJobs,
+            cmakeParallel: rust.cmakeParallel,
+            uvConcurrentBuilds: uvBuilds
+        )
+    }
+
+    public func xcodeCompileTasks(agentic: Bool) -> Int {
+        let ramBound = max(2, memoryGiB / (agentic ? 5 : 3))
+        let coreBound = agentic ? max(2, performanceCores / 2) : performanceCores
+        return max(2, min(coreBound, ramBound))
+    }
+
+    public var maxSafeGPUWiredLimitGiB: Int {
+        guard isAppleSilicon, memoryGiB >= 16 else { return 0 }
+        return max(0, min(memoryGiB - 6, Int(Double(memoryGiB) * 0.85)))
+    }
+
+    /// Computes a safe wired GPU memory ceiling (in MiB) for Apple Silicon local-AI workloads.
+    /// Defaults to `min(75% RAM, RAM - 8 GiB)` on >=24 GiB Apple Silicon Macs so macOS WindowServer never starves.
+    public func recommendedGPUWiredLimitMiB(overrideGiB: Int? = nil) -> Int? {
+        guard isAppleSilicon else { return nil }
+        if let overrideGiB {
+            guard memoryGiB >= 16, overrideGiB >= 8 else { return nil }
+            let clamped = min(overrideGiB, maxSafeGPUWiredLimitGiB)
+            return clamped >= 8 ? clamped * 1024 : nil
+        }
+        guard memoryGiB >= 24 else { return nil }
+        let targetGiB = min(Int(Double(memoryGiB) * 0.75), memoryGiB - 8)
+        return targetGiB >= 12 ? targetGiB * 1024 : nil
+    }
+
+    public func gradleHeapMiB(agentic: Bool) -> Int {
+        switch memoryGiB {
+        case ..<20: return agentic ? 2048 : 3072
+        case 20..<48: return agentic ? 3072 : 4096
+        default: return agentic ? 4096 : 6144
+        }
+    }
+
+    public func gradleWorkers(agentic: Bool) -> Int {
+        let base = agentic ? performanceCores / 2 : performanceCores
+        return max(2, min(6, base))
+    }
 }
 
 public struct RustConcurrencyPlan: Codable, Sendable, Equatable {
@@ -156,9 +219,35 @@ public struct RustConcurrencyPlan: Codable, Sendable, Equatable {
     }
 }
 
+public struct AgentConcurrencyPlan: Codable, Sendable, Equatable {
+    public let gomaxprocs: Int
+    public let ompThreads: Int
+    public let openblasThreads: Int
+    public let makeJobs: Int
+    public let cmakeParallel: Int
+    public let uvConcurrentBuilds: Int
+
+    public init(
+        gomaxprocs: Int,
+        ompThreads: Int,
+        openblasThreads: Int,
+        makeJobs: Int,
+        cmakeParallel: Int,
+        uvConcurrentBuilds: Int
+    ) {
+        self.gomaxprocs = gomaxprocs
+        self.ompThreads = ompThreads
+        self.openblasThreads = openblasThreads
+        self.makeJobs = makeJobs
+        self.cmakeParallel = cmakeParallel
+        self.uvConcurrentBuilds = uvConcurrentBuilds
+    }
+}
+
 public struct VolumeInfo: Codable, Sendable, Equatable {
     public let mountPoint: String
     public let volumeName: String
+    public let volumeUUID: String?
     public let fileSystemPersonality: String
     public let isExternal: Bool
     public let isWritable: Bool
@@ -168,6 +257,7 @@ public struct VolumeInfo: Codable, Sendable, Equatable {
     public init(
         mountPoint: String,
         volumeName: String,
+        volumeUUID: String? = nil,
         fileSystemPersonality: String,
         isExternal: Bool,
         isWritable: Bool,
@@ -176,6 +266,7 @@ public struct VolumeInfo: Codable, Sendable, Equatable {
     ) {
         self.mountPoint = mountPoint
         self.volumeName = volumeName
+        self.volumeUUID = volumeUUID
         self.fileSystemPersonality = fileSystemPersonality
         self.isExternal = isExternal
         self.isWritable = isWritable
@@ -193,6 +284,11 @@ public struct VolumeInfo: Codable, Sendable, Equatable {
 
     public var totalGiB: Int {
         Int(totalBytes / (1024 * 1024 * 1024))
+    }
+
+    public var freePercent: Double {
+        guard totalBytes > 0 else { return 0 }
+        return (Double(freeBytes) / Double(totalBytes)) * 100.0
     }
 
     public var recommendedCacheGiB: Int {

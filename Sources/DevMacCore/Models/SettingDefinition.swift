@@ -1,14 +1,32 @@
 import Foundation
 
 public enum SettingCategory: String, CaseIterable, Codable, Sendable {
+    // Base profiles
     case prerequisites = "Prerequisites (CLT & Rosetta)"
     case spotlight = "Spotlight & Indexing"
     case security = "Developer Security & Permissions"
     case storage = "Storage, Time Machine & iCloud"
     case limits = "Limits, Concurrency & Power"
     case devHygiene = "Tooling Hygiene (Git & Homebrew)"
+
+    // Layer 1 · Host Role & Compute
+    case hostRole = "Host Role & Headless Resilience"
+
+    // Layer 2 · Toolchains & Shared APFS Offload
+    case externalOffload = "Shared External APFS Offload"
+    case rust = "Agentic Rust Toolchain"
+    case xcode = "Xcode & Swift Toolchain"
+    case caches = "Multi-Stack Cache Offload"
+    case containers = "Container Runtimes (Docker/OrbStack/Podman)"
+    case localAI = "Local AI & Apple Silicon Unified Memory"
+    case jvmMobile = "JVM, Android & Flutter Toolchains"
+
+    // Layer 3 · Craft, Ergonomics & System Tuning
+    case agentBudget = "Multi-Agent Resource Budgeting"
+    case netDev = "Local Networking & SSH Multiplexing"
+    case gitPro = "Git Workflow & Background Maintenance"
     case desktop = "Desktop & Keyboard UX"
-    case rust = "External SSD & Agentic Rust"
+    case storageGC = "Scheduled Cache Hygiene"
 }
 
 public enum AutomationMode: String, Codable, Sendable {
@@ -34,10 +52,14 @@ public struct SettingMetadata: Codable, Sendable, Equatable {
     public let summary: String
     /// Non-nil for rules included in a core profile (`standard` or `agentic`).
     public let profile: Profile?
-    /// Non-nil for rules gated behind an orthogonal opt-in module flag (`--rust`, `--always-on`, `--desktop-qol`, `--disable-boot-spotlight`).
+    /// Non-nil for rules gated behind an orthogonal opt-in module.
     public let module: OptInModule?
     public let automation: AutomationMode
     public let reversible: Bool
+
+    public var optionalLayer: OptionalLayer? {
+        module?.layer
+    }
 
     public var scopeLabel: String {
         if let module { return module.cliFlag }

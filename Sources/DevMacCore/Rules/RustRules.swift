@@ -1,157 +1,6 @@
 import Foundation
 import Darwin
 
-public struct RustExternalVolumePrepRule: SettingRule {
-    public let metadata = SettingMetadata(
-        id: "rust.ext-volume-prep",
-        category: .rust,
-        title: "Prepare external APFS SSD for Rust builds (disable Spotlight & Time Machine)",
-        summary: "Validates APFS (rejects ExFAT/FAT32), creates .noindex build/cache dirs, disables Spotlight indexing, and excludes the volume from Time Machine.",
-        module: .rust,
-        automation: .autoSudo,
-        reversible: true
-    )
-
-    public init() {}
-
-    public func audit(context: SettingContext) -> AuditReportItem {
-        guard context.rustOptions.enabled, let volPath = context.rustOptions.externalVolumePath else {
-            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "External Rust build volume not enabled (pass --ext-volume /Volumes/<name>).")
-        }
-        switch VolumeInspector.validateForRustBuilds(atPath: volPath, runner: context.runner, fs: context.fs) {
-        case .rejected(let reason, _):
-            return AuditReportItem(metadata: metadata, status: .error, detail: reason, remediation: "Format external build SSD as APFS (not ExFAT) and ensure it is mounted and writable.")
-        case .valid(let info):
-            let buildDir = "\(info.mountPoint)/devmac-build.noindex"
-            let cacheDir = "\(info.mountPoint)/devmac-cache.noindex"
-            let mdRes = context.runner.run("/usr/bin/mdutil", ["-s", info.mountPoint])
-            let spotlightOff = mdRes.stdout.lowercased().contains("indexing disabled")
-            let tmRes = context.runner.run("/usr/bin/tmutil", ["isexcluded", info.mountPoint])
-            let tmExcluded = tmRes.stdout.contains("[Excluded]")
-            let dirsExist = context.fs.isDirectory(atPath: buildDir) && context.fs.isDirectory(atPath: cacheDir)
-            if dirsExist && spotlightOff && tmExcluded {
-                return AuditReportItem(
-                    metadata: metadata,
-                    status: .configured,
-                    detail: "APFS volume '\(info.volumeName)' (\(info.freeGiB) GiB free) is prepared with Spotlight off, TM excluded, and .noindex dirs ready."
-                )
-            }
-            var gaps: [String] = []
-            if !dirsExist { gaps.append("create .noindex build/cache dirs") }
-            if !spotlightOff { gaps.append("disable Spotlight (mdutil -i off)") }
-            if !tmExcluded { gaps.append("exclude from Time Machine (tmutil addexclusion -v)") }
-            return AuditReportItem(
-                metadata: metadata,
-                status: .needsAction,
-                detail: "APFS volume '\(info.volumeName)' (\(info.freeGiB) GiB free) needs: \(gaps.joined(separator: ", ")).",
-                remediation: "Run `devmac apply --rust --ext-volume \"\(info.mountPoint)\"`."
-            )
-        }
-    }
-
-    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        guard context.rustOptions.enabled, let volPath = context.rustOptions.externalVolumePath else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "External Rust build volume not requested.")
-        }
-        switch VolumeInspector.validateForRustBuilds(atPath: volPath, runner: context.runner, fs: context.fs) {
-        case .rejected(let reason, _):
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
-        case .valid(let info):
-            let buildDir = "\(info.mountPoint)/devmac-build.noindex"
-            let cacheDir = "\(info.mountPoint)/devmac-cache.noindex"
-            let mdRes = context.runner.run("/usr/bin/mdutil", ["-s", info.mountPoint])
-            let spotlightOff = mdRes.stdout.lowercased().contains("indexing disabled")
-            let tmRes = context.runner.run("/usr/bin/tmutil", ["isexcluded", info.mountPoint])
-            let tmExcluded = tmRes.stdout.contains("[Excluded]")
-            let dirsExist = context.fs.isDirectory(atPath: buildDir) && context.fs.isDirectory(atPath: cacheDir)
-
-            if dirsExist && spotlightOff && tmExcluded {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "External APFS volume '\(info.volumeName)' already prepared.")
-            }
-
-            var cmds: [String] = []
-            if !dirsExist {
-                cmds.append("mkdir -p \"\(buildDir)\" \"\(cacheDir)\"")
-            }
-            if !spotlightOff {
-                cmds.append("sudo mdutil -i off \"\(info.mountPoint)\"")
-            }
-            if !tmExcluded {
-                cmds.append("sudo tmutil addexclusion -v \"\(info.mountPoint)\"")
-            }
-
-            if dryRun {
-                return ActionOutcome(
-                    ruleID: metadata.id,
-                    title: metadata.title,
-                    status: .wouldApply,
-                    detail: "Would prepare APFS volume '\(info.volumeName)' (\(info.freeGiB) GiB free) with .noindex dirs, Spotlight off, and TM volume exclusion.",
-                    commands: cmds
-                )
-            }
-
-            do {
-                if !context.fs.isDirectory(atPath: buildDir) {
-                    try context.fs.createDirectory(atPath: buildDir)
-                    records.append(RevertRecord(ruleID: metadata.id, kind: .removeDirectoryIfEmpty, summary: "Remove \(buildDir) if empty", payload: ["path": buildDir]))
-                }
-                if !context.fs.isDirectory(atPath: cacheDir) {
-                    try context.fs.createDirectory(atPath: cacheDir)
-                    records.append(RevertRecord(ruleID: metadata.id, kind: .removeDirectoryIfEmpty, summary: "Remove \(cacheDir) if empty", payload: ["path": cacheDir]))
-                }
-            } catch {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
-            }
-
-            var warnings: [String] = []
-            if !spotlightOff {
-                if context.allowSudo {
-                    let res = context.runner.runSudo("/usr/bin/mdutil", ["-i", "off", info.mountPoint])
-                    if res.succeeded {
-                        records.append(RevertRecord(
-                            ruleID: metadata.id,
-                            kind: .mdutilRestore,
-                            summary: "Re-enable Spotlight on \(info.mountPoint)",
-                            payload: ["volume": info.mountPoint, "priorState": "on"]
-                        ))
-                    } else {
-                        warnings.append("mdutil failed: \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
-                    }
-                } else {
-                    warnings.append("skipped mdutil (--no-sudo)")
-                }
-            }
-
-            if !tmExcluded {
-                if context.allowSudo {
-                    let res = context.runner.runSudo("/usr/bin/tmutil", ["addexclusion", "-v", info.mountPoint])
-                    if res.succeeded {
-                        records.append(RevertRecord(
-                            ruleID: metadata.id,
-                            kind: .tmutilRemoveVolumeExclusion,
-                            summary: "Remove Time Machine volume exclusion on \(info.mountPoint)",
-                            payload: ["volume": info.mountPoint]
-                        ))
-                    } else {
-                        warnings.append("tmutil -v failed: \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
-                    }
-                } else {
-                    warnings.append("skipped tmutil -v (--no-sudo)")
-                }
-            }
-
-            let suffix = warnings.isEmpty ? "" : " (notes: \(warnings.joined(separator: "; ")))"
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .applied,
-                detail: "Prepared APFS volume '\(info.volumeName)' (\(info.freeGiB) GiB free) for Rust builds\(suffix).",
-                commands: cmds
-            )
-        }
-    }
-}
-
 public struct RustCargoConfigRule: SettingRule {
     public let metadata = SettingMetadata(
         id: "rust.cargo-config",
@@ -198,8 +47,8 @@ public struct RustCargoConfigRule: SettingRule {
     ) -> (toml: String, tables: Set<String>) {
         let plan = context.hardware.rustConcurrencyPlan(agentic: context.rustOptions.agenticConcurrency)
         let buildRoot: String
-        if let ext = context.rustOptions.externalVolumePath {
-            buildRoot = "\(ext)/devmac-build.noindex"
+        if let ext = context.externalVolumePath {
+            buildRoot = "\(ext)/devmac-build.noindex/cargo"
         } else {
             buildRoot = context.fs.expandTilde("~/DevBuild.noindex/cargo")
         }
@@ -215,16 +64,16 @@ public struct RustCargoConfigRule: SettingRule {
         switch resolvedRouting {
         case .nativeBuildDir:
             lines.append("# Cargo 1.91+ RFC 3371: isolates per-workspace intermediates with zero lock contention across parallel agents")
-            lines.append("build-dir = \"\(buildRoot)/{workspace-path-hash}\"")
+            lines.append("build-dir = \(RuleHelpers.tomlBasicString("\(buildRoot)/{workspace-path-hash}"))")
         case .globalTargetDir:
             lines.append("# Single shared target dir (note: serializes concurrent Cargo builds across workspaces)")
-            lines.append("target-dir = \"\(buildRoot)/shared-target\"")
+            lines.append("target-dir = \(RuleHelpers.tomlBasicString("\(buildRoot)/shared-target"))")
         case .workspaceWrapper, .none, .auto:
             break
         }
 
         if let wrapper = cacheWrapperPath {
-            lines.append("rustc-wrapper = \"\(wrapper)\"")
+            lines.append("rustc-wrapper = \(RuleHelpers.tomlBasicString(wrapper))")
         }
 
         if cargoVersion == nil || cargoVersion! >= SemanticVersion(1, 88, 0) {
@@ -389,7 +238,9 @@ public struct RustCargoConfigRule: SettingRule {
 
         let updatedConfig: String
         if !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge {
-            updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: "")
+            // Preserve all unrelated user TOML tables ([net], [alias], [target.*], etc.) while replacing only conflicting tables.
+            let preserved = ManagedBlock.removeConflictingTOMLTables(Set(conflicts), from: existing)
+            updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: preserved)
         } else {
             updatedConfig = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: existing)
         }
@@ -469,42 +320,22 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         privateTmpDir: String,
         baseDirs: String? = nil
     ) -> String {
-        var extraEnv = ""
+        var env: [String: String] = [
+            "TMPDIR": privateTmpDir,
+            "SCCACHE_DIR": cacheDir,
+            "SCCACHE_CACHE_SIZE": "\(cacheSizeGiB)G",
+            "SCCACHE_IDLE_TIMEOUT": "0",
+        ]
         if let base = baseDirs, !base.isEmpty {
-            extraEnv = """
-                    <key>SCCACHE_BASEDIRS</key>
-                    <string>\(base)</string>
-            """
+            env["SCCACHE_BASEDIRS"] = base
         }
-        return """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(sccacheAgentLabel)</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>\(sccacheBinary)</string>
-                <string>--start-server</string>
-            </array>
-            <key>EnvironmentVariables</key>
-            <dict>
-                <key>TMPDIR</key>
-                <string>\(privateTmpDir)</string>
-                <key>SCCACHE_DIR</key>
-                <string>\(cacheDir)</string>
-                <key>SCCACHE_CACHE_SIZE</key>
-                <string>\(cacheSizeGiB)G</string>
-                <key>SCCACHE_IDLE_TIMEOUT</key>
-                <string>0</string>
-        \(extraEnv)
-            </dict>
-            <key>RunAtLoad</key>
-            <true/>
-        </dict>
-        </plist>
-        """
+        let dict: [String: Any] = [
+            "Label": sccacheAgentLabel,
+            "ProgramArguments": [sccacheBinary, "--start-server"],
+            "EnvironmentVariables": env,
+            "RunAtLoad": true,
+        ]
+        return (try? RuleHelpers.encodeXMLPlist(dict)) ?? ""
     }
 
     /// Reads `size = <bytes>` from `~/Library/Application Support/Mozilla.sccache/config` if present.
@@ -522,22 +353,23 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         return nil
     }
 
-    private func computeCacheRootAndSize(context: SettingContext) -> (cacheDir: String, sizeGiB: Int) {
+    private func computeCacheRootAndSize(context: SettingContext) -> (cacheDir: String, localFallback: String, externalRoot: String?, sizeGiB: Int) {
         let backendName = context.rustOptions.cacheBackend.rawValue
-        if let ext = context.rustOptions.externalVolumePath {
+        let localDir = context.fs.expandTilde("~/DevBuild.noindex/cache/\(backendName)")
+        if let ext = context.externalVolumePath {
             let vol = VolumeInspector.inspectVolume(atPath: ext, runner: context.runner, fs: context.fs)
             let size = context.rustOptions.cacheSizeGiB ?? vol?.recommendedCacheGiB ?? 32
-            return ("\(ext)/devmac-cache.noindex/\(backendName)", size)
+            let extDir = "\(ext)/devmac-cache.noindex/\(backendName)"
+            return (extDir, localDir, "\(ext)/devmac-cache.noindex", size)
         }
-        let localDir = context.fs.expandTilde("~/DevBuild.noindex/cache/\(backendName)")
-        return (localDir, context.rustOptions.cacheSizeGiB ?? 20)
+        return (localDir, localDir, nil, context.rustOptions.cacheSizeGiB ?? 20)
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
         guard context.rustOptions.enabled, context.rustOptions.cacheBackend != .none else {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Rust compiler cache not enabled.")
         }
-        let (cacheDir, sizeGiB) = computeCacheRootAndSize(context: context)
+        let (cacheDir, _, _, sizeGiB) = computeCacheRootAndSize(context: context)
         if context.rustOptions.cacheBackend == .sccache,
            let mozillaSize = Self.readMozillaSccacheConfigSizeBytes(fs: context.fs) {
             let mozillaGiB = Int(mozillaSize / (1024 * 1024 * 1024))
@@ -553,8 +385,20 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                 return AuditReportItem(metadata: metadata, status: .configured, detail: "sccache configured via Mozilla.sccache/config (\(mozillaGiB) GiB) with SCCACHE_BASEDIRS active.")
             }
         }
-        let configuredEnv = RuleHelpers.shellEnvContains(section: "rust-cache", expectedSubstring: cacheDir, context: context)
-        if configuredEnv {
+        let expectedRoot = context.externalVolumePath.map { "\($0)/devmac-cache.noindex" } ?? context.fs.expandTilde("~/DevBuild.noindex/cache")
+        let expectedVar: String
+        switch context.rustOptions.cacheBackend {
+        case .sccache: expectedVar = "SCCACHE_DIR"
+        case .kache: expectedVar = "KACHE_DIR"
+        case .zccache: expectedVar = "ZCCACHE_DIR"
+        case .none: expectedVar = ""
+        }
+        let configuredEnv = RuleHelpers.shellEnvContains(section: "rust-cache", expectedSubstring: expectedRoot, context: context)
+            && RuleHelpers.shellEnvContains(section: "rust-cache", expectedSubstring: expectedVar, context: context)
+        let sccacheBin = context.rustOptions.cacheBackend == .sccache ? context.runner.which("sccache") : nil
+        let agentPath = context.fs.expandTilde(Self.sccacheAgentRelPath)
+        let agentReady = (sccacheBin == nil) || context.fs.fileExists(atPath: agentPath)
+        if configuredEnv && agentReady {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Rust cache (\(context.rustOptions.cacheBackend.rawValue)) configured at \(cacheDir) (\(sizeGiB)G).")
         }
         return AuditReportItem(
@@ -569,30 +413,47 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         guard context.rustOptions.enabled, context.rustOptions.cacheBackend != .none else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Rust compiler cache not enabled.")
         }
-        let (cacheDir, sizeGiB) = computeCacheRootAndSize(context: context)
+        let (cacheDir, _, extRoot, sizeGiB) = computeCacheRootAndSize(context: context)
+        let backendName = context.rustOptions.cacheBackend.rawValue
         let workspaceRoots = AppDetector.detectWorkspaceRoots(fs: context.fs)
         let baseDirs = workspaceRoots.isEmpty ? nil : workspaceRoots.joined(separator: ",")
         let privateTmpDir = context.fs.expandTilde("~/Library/Caches/devmac-tmp")
+        let localCacheRoot = context.fs.expandTilde("~/DevBuild.noindex/cache")
+
         let envBody: String
         switch context.rustOptions.cacheBackend {
         case .sccache:
-            var sccacheLines = [
-                "export SCCACHE_DIR=\"\(cacheDir)\"",
-                "export SCCACHE_CACHE_SIZE=\"\(sizeGiB)G\"",
-                "export SCCACHE_IDLE_TIMEOUT=\"600\"",
+            var extra: [(key: String, value: String)] = [
+                ("SCCACHE_CACHE_SIZE", "\(sizeGiB)G"),
+                ("SCCACHE_IDLE_TIMEOUT", "600"),
             ]
             if let base = baseDirs {
-                sccacheLines.append("export SCCACHE_BASEDIRS=\"\(base)\"")
+                extra.append(("SCCACHE_BASEDIRS", base))
             }
-            envBody = sccacheLines.joined(separator: "\n")
+            envBody = RuleHelpers.renderMountAwareEnv(
+                rootVarName: "_DEVMAC_RUST_CACHE",
+                externalRoot: extRoot,
+                localFallbackRoot: localCacheRoot,
+                exports: [("SCCACHE_DIR", backendName)],
+                extraStaticExports: extra,
+                for: context.detectedShell
+            )
         case .kache:
-            envBody = """
-            export KACHE_DIR="\(cacheDir)"
-            """
+            envBody = RuleHelpers.renderMountAwareEnv(
+                rootVarName: "_DEVMAC_RUST_CACHE",
+                externalRoot: extRoot,
+                localFallbackRoot: localCacheRoot,
+                exports: [("KACHE_DIR", backendName)],
+                for: context.detectedShell
+            )
         case .zccache:
-            envBody = """
-            export ZCCACHE_DIR="\(cacheDir)"
-            """
+            envBody = RuleHelpers.renderMountAwareEnv(
+                rootVarName: "_DEVMAC_RUST_CACHE",
+                externalRoot: extRoot,
+                localFallbackRoot: localCacheRoot,
+                exports: [("ZCCACHE_DIR", backendName)],
+                for: context.detectedShell
+            )
         case .none:
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Cache backend set to none.")
         }
@@ -600,7 +461,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         let agentPath = context.fs.expandTilde(Self.sccacheAgentRelPath)
         let sccacheBin = context.rustOptions.cacheBackend == .sccache ? context.runner.which("sccache") : nil
 
-        var cmds = ["Configure rust-cache env in \(context.shellEnvFile) (\(cacheDir))"]
+        var cmds = ["Configure mount-aware rust-cache env in \(context.shellEnvFile) (\(cacheDir))"]
         if sccacheBin != nil {
             cmds.append("Install stable-TMPDIR sccache LaunchAgent at \(agentPath)")
         }
@@ -621,6 +482,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                 ruleID: metadata.id,
                 section: "rust-cache",
                 body: envBody,
+                preFormatted: true,
                 context: context,
                 dryRun: false,
                 records: &records
@@ -635,23 +497,26 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
                     privateTmpDir: privateTmpDir,
                     baseDirs: baseDirs
                 )
-                try RuleHelpers.snapshotFileForRevert(
-                    ruleID: metadata.id,
-                    path: agentPath,
-                    context: context,
-                    records: &records,
-                    summary: "Remove sccache LaunchAgent plist"
-                )
-                try context.fs.writeString(plist + "\n", toPath: agentPath)
-                let uid = getuid()
-                _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.sccacheAgentLabel)"])
-                _ = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", agentPath])
-                records.append(RevertRecord(
-                    ruleID: metadata.id,
-                    kind: .launchAgentRemove,
-                    summary: "Unload and remove \(agentPath)",
-                    payload: ["path": agentPath, "label": Self.sccacheAgentLabel]
-                ))
+                let existingPlist = try? context.fs.readString(atPath: agentPath)
+                if existingPlist != plist {
+                    try RuleHelpers.snapshotFileForRevert(
+                        ruleID: metadata.id,
+                        path: agentPath,
+                        context: context,
+                        records: &records,
+                        summary: "Remove sccache LaunchAgent plist"
+                    )
+                    try context.fs.writeString(plist, toPath: agentPath)
+                    let uid = getuid()
+                    _ = context.runner.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.sccacheAgentLabel)"])
+                    _ = context.runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", agentPath])
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .launchAgentRemove,
+                        summary: "Unload and remove \(agentPath)",
+                        payload: ["path": agentPath, "label": Self.sccacheAgentLabel]
+                    ))
+                }
             }
 
             return ActionOutcome(

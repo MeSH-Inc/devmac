@@ -1,0 +1,298 @@
+import Foundation
+
+public struct GitWorkflowProRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "git.workflow-pro",
+        category: .gitPro,
+        title: "Enable modern Git workflow defaults (histogram diff, zdiff3 conflicts, rerere, prune)",
+        summary: "Configures diff.algorithm=histogram, merge.conflictStyle=zdiff3 (higher-signal conflict context for humans & agents), rerere.enabled=true, fetch.prune=true, and branch.sort=-committerdate.",
+        module: .gitPro,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    private let specs: [(key: String, value: String)] = [
+        ("diff.algorithm", "histogram"),
+        ("merge.conflictStyle", "zdiff3"),
+        ("rerere.enabled", "true"),
+        ("fetch.prune", "true"),
+        ("branch.sort", "-committerdate"),
+    ]
+
+    private func readGitGlobal(_ key: String, gitBin: String, runner: CommandRunner) -> String? {
+        let res = runner.run(gitBin, ["config", "--global", "--get", key])
+        guard res.succeeded else { return nil }
+        return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "git / Xcode CLT not installed yet.")
+        }
+        let missing = specs.filter { readGitGlobal($0.key, gitBin: gitBin, runner: context.runner)?.lowercased() != $0.value.lowercased() }
+        if missing.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "All 5 modern Git workflow defaults (histogram, zdiff3, rerere, fetch.prune, branch.sort) are configured.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Missing Git workflow defaults: \(missing.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")).",
+            remediation: "Run `devmac apply --git-pro`."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "git / Xcode CLT not installed yet.")
+        }
+        var pending: [(key: String, value: String, prior: String?)] = []
+        for s in specs {
+            let prior = readGitGlobal(s.key, gitBin: gitBin, runner: context.runner)
+            if prior?.lowercased() != s.value.lowercased() {
+                pending.append((s.key, s.value, prior))
+            }
+        }
+        if pending.isEmpty {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let cmds = pending.map { "git config --global \($0.key) \($0.value)" }
+        if dryRun {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would configure \(pending.count) Git workflow default(s).", commands: cmds)
+        }
+        for item in pending {
+            let res = context.runner.run(gitBin, ["config", "--global", item.key, item.value])
+            guard res.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr)
+            }
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .gitGlobalRestore,
+                summary: "Restore git config --global \(item.key)",
+                payload: ["key": item.key, "prior": item.prior ?? "__ABSENT__"]
+            ))
+        }
+        return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Configured \(pending.count) Git workflow default(s).", commands: cmds)
+    }
+}
+
+public struct GitMaintenanceRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "git.maintenance",
+        category: .gitPro,
+        title: "Register detected workspace repos with background `git maintenance`",
+        summary: "Pre-computes commit-graphs, prefetches remotes, and repacks objects via launchd for repos in standard workspace roots (previewed in --dry-run; restores repo-local maintenance.auto on revert).",
+        module: .gitPro,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public static func discoverWorkspaceGitRepos(fs: FileSystemProviding, maxRepos: Int = 60) -> [String] {
+        let roots = AppDetector.detectWorkspaceRoots(fs: fs)
+        var repos: [String] = []
+        var seen = Set<String>()
+        for root in roots {
+            for child in fs.listDirectory(atPath: root).sorted() where !child.hasPrefix(".") {
+                let candidate = "\(root)/\(child)"
+                guard fs.isDirectory(atPath: candidate) else { continue }
+                if fs.fileExists(atPath: "\(candidate)/.git") {
+                    if seen.insert(candidate).inserted {
+                        repos.append(candidate)
+                    }
+                } else {
+                    for grand in fs.listDirectory(atPath: candidate).sorted() where !grand.hasPrefix(".") {
+                        let nested = "\(candidate)/\(grand)"
+                        if fs.isDirectory(atPath: nested), fs.fileExists(atPath: "\(nested)/.git"), seen.insert(nested).inserted {
+                            repos.append(nested)
+                        }
+                        if repos.count >= maxRepos { return repos }
+                    }
+                }
+                if repos.count >= maxRepos { return repos }
+            }
+        }
+        return repos
+    }
+
+    private func registeredRepos(gitBin: String, runner: CommandRunner) -> Set<String> {
+        let res = runner.run(gitBin, ["config", "--global", "--get-all", "maintenance.repo"])
+        guard res.succeeded else { return [] }
+        return Set(res.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+
+    private func hasExistingMaintenanceSchedule(fs: FileSystemProviding) -> Bool {
+        let agentDir = fs.expandTilde("~/Library/LaunchAgents")
+        return fs.listDirectory(atPath: agentDir).contains(where: { $0.hasPrefix("org.git-scm.git.") && $0.hasSuffix(".plist") })
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "git / Xcode CLT not installed yet.")
+        }
+        let detected = Self.discoverWorkspaceGitRepos(fs: context.fs)
+        if detected.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "No git repositories detected in standard workspace roots.")
+        }
+        let registered = registeredRepos(gitBin: gitBin, runner: context.runner)
+        let pending = detected.filter { !registered.contains($0) }
+        if pending.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "All \(detected.count) detected workspace repo(s) are registered for background `git maintenance`.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "\(pending.count) of \(detected.count) workspace repo(s) not yet registered for background `git maintenance`.",
+            remediation: "Run `devmac apply --git-pro`.",
+            suggestedItems: pending
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "git / Xcode CLT not installed yet.")
+        }
+        let detected = Self.discoverWorkspaceGitRepos(fs: context.fs)
+        if detected.isEmpty {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "No git repositories detected in standard workspace roots.")
+        }
+        let registered = registeredRepos(gitBin: gitBin, runner: context.runner)
+        let pending = detected.filter { !registered.contains($0) }
+        if pending.isEmpty {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All \(detected.count) workspace repo(s) already registered.")
+        }
+        let hadSchedule = hasExistingMaintenanceSchedule(fs: context.fs)
+        let cmds = (hadSchedule ? [] : ["git maintenance start"]) + pending.prefix(5).map { "git -C \"\($0)\" maintenance register" }
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would register \(pending.count) detected workspace repo(s) with background `git maintenance` (note: background prefetch fetches remotes).",
+                commands: cmds,
+                suggestedItems: pending
+            )
+        }
+
+        var added: [String] = []
+        var priorAutos: [String] = []
+        var failures: [String] = []
+        var startedNewSchedule = false
+
+        for (idx, repo) in pending.enumerated() {
+            // Snapshot repo-local `maintenance.auto` before `maintenance register` sets it to `false`.
+            let priorRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
+            let priorAuto = priorRes.succeeded ? priorRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "__ABSENT__"
+
+            let useStart = (idx == 0 && !hadSchedule)
+            let args = useStart
+                ? ["-C", repo, "maintenance", "start"]
+                : ["-C", repo, "maintenance", "register"]
+            let res = context.runner.run(gitBin, args)
+            if res.succeeded {
+                added.append(repo)
+                priorAutos.append(priorAuto.isEmpty ? "__ABSENT__" : priorAuto)
+                if useStart { startedNewSchedule = true }
+            } else {
+                failures.append("\(repo): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+        if !added.isEmpty {
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .gitMaintenanceUnregister,
+                summary: "Unregister \(added.count) repo(s) from git maintenance and restore maintenance.auto",
+                payload: [
+                    "repos": added.joined(separator: "\n"),
+                    "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
+                    "stopSchedule": startedNewSchedule ? "true" : "false",
+                ]
+            ))
+        }
+        if !failures.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Registered \(added.count) repo(s), failed on \(failures.count): \(failures.prefix(3).joined(separator: "; "))",
+                commands: cmds,
+                suggestedItems: added
+            )
+        }
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: .applied,
+            detail: "Registered \(added.count) workspace repo(s) for background `git maintenance`.",
+            commands: cmds,
+            suggestedItems: added
+        )
+    }
+}
+
+public struct GitAuthAuditRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "git.auth-audit",
+        category: .gitPro,
+        title: "Audit Git Keychain credential helper, SSH commit signing & diff tools",
+        summary: "Checks credential.helper (osxkeychain), SSH commit signing posture, and availability of `gh` / `delta`.",
+        module: .gitPro,
+        automation: .auditOnly,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "git / Xcode CLT not installed yet.")
+        }
+        var ok: [String] = []
+        var notes: [String] = []
+
+        let helper = context.runner.run(gitBin, ["config", "--global", "--get", "credential.helper"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if helper.contains("osxkeychain") || helper.contains("gh ") {
+            ok.append("credential.helper=\(helper)")
+        } else {
+            notes.append("Git credential.helper is '\(helper.isEmpty ? "unset" : helper)' — consider `git config --global credential.helper osxkeychain`")
+        }
+
+        let gpgFormat = context.runner.run(gitBin, ["config", "--global", "--get", "gpg.format"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if gpgFormat == "ssh" {
+            ok.append("SSH commit signing enabled")
+        }
+
+        if context.runner.which("delta") != nil {
+            ok.append("delta installed")
+        } else {
+            notes.append("`delta` (syntax-highlighted diffs) not installed: `brew install git-delta`")
+        }
+        if context.runner.which("gh") != nil {
+            ok.append("gh CLI installed")
+        }
+
+        if notes.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: ok.joined(separator: " | "))
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .warning,
+            detail: (ok.isEmpty ? "" : ok.joined(separator: " | ") + " | ") + "\(notes.count) optional Git suggestion(s).",
+            remediation: "Review Git credential helper & tooling suggestions.",
+            suggestedItems: notes
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let item = audit(context: context)
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: item.status == .warning ? .warning : .alreadyConfigured,
+            detail: item.detail,
+            suggestedItems: item.suggestedItems
+        )
+    }
+}

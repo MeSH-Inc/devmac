@@ -61,7 +61,8 @@ final class CLIParserTests: XCTestCase {
             "--dry-run",
         ])
         XCTAssertEqual(inv.profile, .agentic)
-        XCTAssertEqual(inv.enabledModules, [.alwaysOn, .desktopQoL, .disableBootSpotlight])
+        XCTAssertEqual(inv.enabledModules, [.workstation, .desktopQoL, .disableBootSpotlight])
+        XCTAssertEqual(inv.role, .workstation)
         XCTAssertEqual(inv.skipIDs, ["desktop.key-repeat"])
         XCTAssertTrue(inv.dryRun)
 
@@ -109,5 +110,44 @@ final class CLIParserTests: XCTestCase {
         XCTAssertTrue(ShellCompletions.generate(for: .zsh).contains("#compdef devmac"))
         XCTAssertTrue(ShellCompletions.generate(for: .bash).contains("complete -F _devmac_completions devmac"))
         XCTAssertTrue(ShellCompletions.generate(for: .fish).contains("complete -c devmac"))
+    }
+
+    func testV04ThreeLayerFlagsPresetsAndDecoupledExtVolume() throws {
+        // Decoupled --ext-volume enables .extVolume WITHOUT forcing --rust
+        let extOnly = try CLIParser.parse(["apply", "--ext-volume", "/Volumes/DevSSD", "--xcode", "--caches", "--dry-run"])
+        XCTAssertEqual(extOnly.externalVolumePath, "/Volumes/DevSSD")
+        XCTAssertTrue(extOnly.enabledModules.contains(.extVolume))
+        XCTAssertTrue(extOnly.enabledModules.contains(.xcode))
+        XCTAssertTrue(extOnly.enabledModules.contains(.caches))
+        XCTAssertFalse(extOnly.enabledModules.contains(.rust))
+        XCTAssertFalse(extOnly.rustOptions.enabled)
+
+        // Composable preset expands cleanly and never auto-enables boot Spotlight disable
+        let ci = try CLIParser.parse(["apply", "--preset", "ci-mini", "--dry-run"])
+        XCTAssertEqual(ci.preset, .ciMini)
+        XCTAssertEqual(ci.profile, .agentic)
+        XCTAssertEqual(ci.role, .headless)
+        XCTAssertTrue(ci.enabledModules.contains(.workstation))
+        XCTAssertTrue(ci.enabledModules.contains(.headless))
+        XCTAssertTrue(ci.enabledModules.contains(.highPower))
+        XCTAssertTrue(ci.enabledModules.contains(.agentBudget))
+        XCTAssertTrue(ci.enabledModules.contains(.netDev))
+        XCTAssertTrue(ci.enabledModules.contains(.storageGC))
+        XCTAssertFalse(ci.enabledModules.contains(.disableBootSpotlight))
+
+        // GPU wired override implies --local-ai
+        let ai = try CLIParser.parse(["apply", "--gpu-wired-gb", "48", "--dry-run"])
+        XCTAssertEqual(ai.gpuWiredLimitGiB, 48)
+        XCTAssertTrue(ai.enabledModules.contains(.localAI))
+
+        // New subcommands
+        XCTAssertEqual(try CLIParser.parse(["status", "--json"]).subcommand, .status)
+        XCTAssertEqual(try CLIParser.parse(["ext", "pause", "--dry-run"]).subcommand, .ext)
+        XCTAssertEqual(try CLIParser.parse(["disk-audit", "--json"]).subcommand, .diskAudit)
+        let gcDefault = try CLIParser.parse(["gc"])
+        XCTAssertEqual(gcDefault.subcommand, .gc)
+        XCTAssertFalse(gcDefault.explicitApply)
+        let gcApply = try CLIParser.parse(["gc", "--apply"])
+        XCTAssertTrue(gcApply.explicitApply)
     }
 }

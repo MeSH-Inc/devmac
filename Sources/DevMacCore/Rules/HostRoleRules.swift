@@ -1,0 +1,594 @@
+import Foundation
+
+// MARK: - Shared pmset Parser
+
+enum PMSetParser {
+    static func parseCustomAC(runner: CommandRunner) -> [String: String]? {
+        let res = runner.run("/usr/bin/pmset", ["-g", "custom"])
+        guard res.succeeded else { return nil }
+        var inAC = false
+        var sawACHeader = false
+        var values: [String: String] = [:]
+        for raw in res.stdout.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("AC Power:") {
+                inAC = true
+                sawACHeader = true
+                continue
+            }
+            if line.hasPrefix("Battery Power:") {
+                inAC = false
+                continue
+            }
+            guard inAC else { continue }
+            let parts = line.split(whereSeparator: { $0.isWhitespace })
+            if parts.count >= 2 {
+                values[String(parts[0])] = String(parts[1])
+            }
+        }
+        return sawACHeader ? values : nil
+    }
+
+    static func parseCurrent(runner: CommandRunner) -> [String: String] {
+        let res = runner.run("/usr/bin/pmset", ["-g"])
+        guard res.succeeded else { return [:] }
+        var values: [String: String] = [:]
+        for raw in res.stdout.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            let parts = line.split(whereSeparator: { $0.isWhitespace })
+            if parts.count >= 2 {
+                values[String(parts[0])] = String(parts[1])
+            }
+        }
+        return values
+    }
+}
+
+// MARK: - Layer 1: Workstation Power (`--role workstation` / `--always-on`)
+
+public struct WorkstationPowerRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "power.ac-awake",
+        category: .hostRole,
+        title: "Keep AC-powered Mac awake (sleep=0, displaysleep=30, powernap=0, ttyskeepawake=1)",
+        summary: "Workstation role opt-in for docked Macs, Mac Studio nodes, and overnight agent runners (battery sleep is untouched; MacBook travelers can use `devmac awake -- <cmd>` instead).",
+        module: .workstation,
+        automation: .autoSudo,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard let ac = PMSetParser.parseCustomAC(runner: context.runner) else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Could not read AC Power settings from `pmset -g custom`."
+            )
+        }
+        let sleepOK = ac["sleep"] == "0"
+        let displayOK = ac["displaysleep"] == "30"
+        let powerNapOK = ac["powernap"] == nil || ac["powernap"] == "0"
+        let ttyOK = ac["ttyskeepawake"] == nil || ac["ttyskeepawake"] == "1"
+        if sleepOK && displayOK && powerNapOK && ttyOK {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "AC Power workstation policy active (sleep=0, displaysleep=30, powernap=\(ac["powernap"] ?? "n/a"), ttyskeepawake=\(ac["ttyskeepawake"] ?? "n/a"))."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "AC Power settings need update (sleep=\(ac["sleep"] ?? "?"), displaysleep=\(ac["displaysleep"] ?? "?"), powernap=\(ac["powernap"] ?? "n/a"), ttyskeepawake=\(ac["ttyskeepawake"] ?? "n/a")).",
+            remediation: "sudo pmset -c sleep 0 displaysleep 30 powernap 0 ttyskeepawake 1"
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "AC Power workstation policy already configured.")
+        }
+        guard let ac = PMSetParser.parseCustomAC(runner: context.runner),
+              let priorSleep = ac["sleep"],
+              let priorDisplay = ac["displaysleep"] else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Could not read current AC Power sleep/displaysleep values from `pmset -g custom`; refusing to mutate without exact rollback values.")
+        }
+        var args = ["-c", "sleep", "0", "displaysleep", "30"]
+        var restorePayload: [String: String] = [
+            "scope": "-c",
+            "sleep": priorSleep,
+            "displaysleep": priorDisplay,
+        ]
+        if let priorTTY = ac["ttyskeepawake"] {
+            args.append(contentsOf: ["ttyskeepawake", "1"])
+            restorePayload["ttyskeepawake"] = priorTTY
+        }
+        if let priorNap = ac["powernap"] {
+            args.append(contentsOf: ["powernap", "0"])
+            restorePayload["powernap"] = priorNap
+        }
+        let cmd = "sudo pmset " + args.joined(separator: " ")
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would apply workstation AC power settings (battery untouched).",
+                commands: [cmd]
+            )
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        let res = context.runner.runSudo("/usr/bin/pmset", args)
+        guard res.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
+        records.append(RevertRecord(
+            ruleID: metadata.id,
+            kind: .pmsetRestore,
+            summary: "Restore AC Power pmset workstation settings",
+            payload: restorePayload
+        ))
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: .applied,
+            detail: "Configured AC Power workstation policy (sleep=0, displaysleep=30; battery untouched).",
+            commands: [cmd]
+        )
+    }
+}
+
+// MARK: - Layer 1: High Power Mode (`--high-power`)
+
+public struct HighPowerModeRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "power.high-power",
+        category: .hostRole,
+        title: "Enable High Power Mode on AC (pmset -c powermode 2)",
+        summary: "Reduces thermal throttling under sustained builds and local AI workloads on supported Apple Silicon Max/Ultra/M4 Pro Macs (tradeoff: louder fans and higher AC draw).",
+        module: .highPower,
+        automation: .autoSudo,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let ac = PMSetParser.parseCustomAC(runner: context.runner) ?? [:]
+        let current = PMSetParser.parseCurrent(runner: context.runner)
+        let capOut = context.runner.run("/usr/bin/pmset", ["-g", "cap"]).stdout
+        let supported = context.hardware.supportsHighPowerMode
+            || HardwareInspector.supportsHighPowerMode(pmsetCapOutput: capOut, pmsetLiveOutput: "")
+            || ac["highpowermode"] != nil
+        guard supported else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .notApplicable,
+                detail: "This Mac hardware does not expose macOS High Power Mode (`highpowermode` in `pmset -g cap`)."
+            )
+        }
+        let mode = ac["powermode"] ?? current["powermode"]
+        if mode == "2" {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "AC High Power Mode is active (powermode=2).")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "AC powermode is '\(mode ?? "0 (Automatic)")' (expected 2 = High Power).",
+            remediation: "sudo pmset -c powermode 2"
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let auditItem = audit(context: context)
+        if auditItem.status == .notApplicable {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
+        }
+        if auditItem.status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
+        }
+        let ac = PMSetParser.parseCustomAC(runner: context.runner) ?? [:]
+        let prior = ac["powermode"] ?? PMSetParser.parseCurrent(runner: context.runner)["powermode"] ?? "0"
+        let cmd = "sudo pmset -c powermode 2"
+        if dryRun {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable High Power Mode on AC power (battery untouched).", commands: [cmd])
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        let res = context.runner.runSudo("/usr/bin/pmset", ["-c", "powermode", "2"])
+        guard res.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
+        records.append(RevertRecord(
+            ruleID: metadata.id,
+            kind: .pmsetRestore,
+            summary: "Restore AC pmset powermode",
+            payload: ["scope": "-c", "powermode": prior]
+        ))
+        return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled High Power Mode on AC (powermode=2).", commands: [cmd])
+    }
+}
+
+// MARK: - Layer 1: Headless / Server Node Rules (`--role headless`)
+
+public struct HeadlessPowerResilienceRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "headless.power-resilience",
+        category: .hostRole,
+        title: "Enable auto-restart after power loss & Wake-on-LAN (AC power)",
+        summary: "Sets `pmset -c autorestart 1` and `pmset -c womp 1` so dedicated Mac mini / Mac Studio build & agent nodes recover automatically after power interruptions.",
+        module: .headless,
+        automation: .autoSudo,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard let ac = PMSetParser.parseCustomAC(runner: context.runner) else {
+            return AuditReportItem(metadata: metadata, status: .warning, detail: "Could not read AC Power settings from `pmset -g custom`.")
+        }
+        let autoOK = ac["autorestart"] == nil || ac["autorestart"] == "1"
+        let wompOK = ac["womp"] == nil || ac["womp"] == "1"
+        if ac["autorestart"] == nil && ac["womp"] == nil {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "This Mac hardware does not expose AC `autorestart` or `womp` pmset controls.")
+        }
+        if autoOK && wompOK {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Headless AC power resilience active (autorestart=\(ac["autorestart"] ?? "n/a"), womp=\(ac["womp"] ?? "n/a"))."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Headless AC power resilience incomplete (autorestart=\(ac["autorestart"] ?? "n/a"), womp=\(ac["womp"] ?? "n/a")).",
+            remediation: "sudo pmset -c autorestart 1 womp 1"
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let auditItem = audit(context: context)
+        if auditItem.status == .notApplicable {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
+        }
+        if auditItem.status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Headless power resilience already configured.")
+        }
+        guard let ac = PMSetParser.parseCustomAC(runner: context.runner) else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Could not read AC power values from `pmset -g custom`.")
+        }
+
+        var args = ["-c"]
+        var restorePayload: [String: String] = ["scope": "-c"]
+        if let priorAuto = ac["autorestart"], priorAuto != "1" {
+            args.append(contentsOf: ["autorestart", "1"])
+            restorePayload["autorestart"] = priorAuto
+        }
+        if let priorWomp = ac["womp"], priorWomp != "1" {
+            args.append(contentsOf: ["womp", "1"])
+            restorePayload["womp"] = priorWomp
+        }
+        guard args.count > 1 else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let cmd = "sudo pmset " + args.joined(separator: " ")
+        if dryRun {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable AC autorestart after power failure and Wake-on-LAN.", commands: [cmd])
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        let res = context.runner.runSudo("/usr/bin/pmset", args)
+        guard res.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
+        records.append(RevertRecord(
+            ruleID: metadata.id,
+            kind: .pmsetRestore,
+            summary: "Restore AC pmset headless resilience settings",
+            payload: restorePayload
+        ))
+        return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled AC auto-restart on power loss and Wake-on-LAN.", commands: [cmd])
+    }
+}
+
+public struct HeadlessUpdateGuardRule: SettingRule {
+    public static let domain = "/Library/Preferences/com.apple.SoftwareUpdate"
+    public static let key = "AutomaticallyInstallMacOSUpdates"
+
+    public let metadata = SettingMetadata(
+        id: "headless.update-guard",
+        category: .hostRole,
+        title: "Prevent unattended macOS auto-reboots during overnight runs",
+        summary: "Sets AutomaticallyInstallMacOSUpdates=false so macOS never force-reboots a headless node at 3 AM and strands FileVault pre-boot (tradeoff: apply OS updates manually).",
+        module: .headless,
+        automation: .autoSudo,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let cur = RuleHelpers.readDefault(domain: Self.domain, key: Self.key, runner: context.runner)
+        if cur == "0" || cur?.lowercased() == "false" {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Unattended macOS auto-install reboots are disabled (AutomaticallyInstallMacOSUpdates=false).")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "AutomaticallyInstallMacOSUpdates is '\(cur ?? "default/true")' — overnight builds/agents may be interrupted by automatic OS reboots.",
+            remediation: "sudo defaults write \(Self.domain) \(Self.key) -bool false"
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Unattended OS auto-reboots already disabled.")
+        }
+        let cmd = "sudo defaults write \(Self.domain) \(Self.key) -bool false"
+        if dryRun {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would disable unattended macOS update reboots.", commands: [cmd])
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+        let res = RuleHelpers.writeDefaultBool(
+            ruleID: metadata.id,
+            domain: Self.domain,
+            key: Self.key,
+            value: false,
+            useSudo: true,
+            context: context,
+            dryRun: false,
+            records: &records
+        )
+        guard res.succeeded else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
+        return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Disabled unattended macOS auto-reboots (apply security updates manually on schedule).", commands: [cmd])
+    }
+}
+
+public struct HeadlessFileVaultAuditRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "headless.filevault-audit",
+        category: .hostRole,
+        title: "Audit FileVault headless-reboot readiness (fdesetup authrestart)",
+        summary: "Checks FileVault encryption state without weakening it, surfacing `sudo fdesetup authrestart` so remote reboots do not hang at pre-boot unlock.",
+        module: .headless,
+        automation: .auditOnly,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let res = context.runner.run("/usr/bin/fdesetup", ["status"])
+        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.localizedCaseInsensitiveContains("FileVault is On") {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "FileVault is On — a normal reboot requires local keyboard/console unlock before SSH comes up.",
+                remediation: "Keep FileVault enabled for disk security; use `sudo fdesetup authrestart` whenever rebooting this node remotely."
+            )
+        }
+        if out.localizedCaseInsensitiveContains("FileVault is Off") {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "FileVault is Off (headless reboots reach SSH directly without pre-boot unlock)."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .configured,
+            detail: "FileVault status: \(out.isEmpty ? "unavailable" : out)."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let item = audit(context: context)
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: item.status == .warning ? .warning : .alreadyConfigured,
+            detail: item.detail
+        )
+    }
+}
+
+public struct HeadlessSSHHardeningRule: SettingRule {
+    public static let dropInPath = "/etc/ssh/sshd_config.d/100-devmac.conf"
+
+    public let metadata = SettingMetadata(
+        id: "headless.ssh-hardening",
+        category: .hostRole,
+        title: "Harden Remote Login SSH via update-safe drop-in (key-only auth)",
+        summary: "Installs /etc/ssh/sshd_config.d/100-devmac.conf disabling SSH password/root login ONLY when Remote Login is active and ~/.ssh/authorized_keys passes `ssh-keygen -lf` validation.",
+        module: .headless,
+        automation: .autoSudo,
+        reversible: true
+    )
+
+    public init() {}
+
+    public static func dropInContent() -> String {
+        """
+        # Managed by devmac — update-safe SSH hardening drop-in
+        PasswordAuthentication no
+        KbdInteractiveAuthentication no
+        PermitRootLogin no
+        """
+    }
+
+    /// Validates `~/.ssh/authorized_keys` via real `/usr/bin/ssh-keygen -lf` (rejects malformed or corrupted keys).
+    public static func hasValidAuthorizedKeys(fs: FileSystemProviding, runner: CommandRunner) -> Bool {
+        let authKeysPath = fs.expandTilde("~/.ssh/authorized_keys")
+        guard fs.fileExists(atPath: authKeysPath),
+              let text = try? fs.readString(atPath: authKeysPath),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        let check = runner.run("/usr/bin/ssh-keygen", ["-lf", authKeysPath])
+        guard check.succeeded else { return false }
+        let lines = check.stdout.components(separatedBy: .newlines).filter {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && (t.contains("SHA256:") || t.contains("MD5:"))
+        }
+        return !lines.isEmpty
+    }
+
+    public static func isRemoteLoginActive(runner: CommandRunner) -> Bool {
+        let res = runner.run("/bin/launchctl", ["print", "system/com.openssh.sshd"])
+        if res.succeeded { return true }
+        let list = runner.run("/usr/sbin/systemsetup", ["-getremotelogin"])
+        return list.succeeded && list.stdout.localizedCaseInsensitiveContains("On")
+    }
+
+    /// Inspects effective `sshd -T` config when available to verify an earlier config directive isn't overriding our drop-in.
+    private static func verifyEffectiveSSHDHardening(runner: CommandRunner) -> (checked: Bool, effective: Bool, detail: String?) {
+        let res = runner.run("/usr/sbin/sshd", ["-T"])
+        guard res.succeeded, !res.stdout.isEmpty else {
+            return (false, true, nil)
+        }
+        var map: [String: String] = [:]
+        for raw in res.stdout.components(separatedBy: .newlines) {
+            let parts = raw.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+            if parts.count == 2 {
+                map[String(parts[0]).lowercased()] = String(parts[1]).trimmingCharacters(in: .whitespaces).lowercased()
+            }
+        }
+        let pwOff = map["passwordauthentication"] == "no"
+        let kbdOff = map["kbdinteractiveauthentication"] == "no"
+        let rootOff = map["permitrootlogin"] == "no"
+        if pwOff && kbdOff && rootOff {
+            return (true, true, nil)
+        }
+        return (true, false, "Effective `sshd -T` still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ may take precedence).")
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard Self.isRemoteLoginActive(runner: context.runner) else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .notApplicable,
+                detail: "Remote Login (sshd) is not active; SSH hardening drop-in not needed."
+            )
+        }
+        if let existing = try? context.fs.readString(atPath: Self.dropInPath),
+           existing.contains("PasswordAuthentication no"),
+           existing.contains("KbdInteractiveAuthentication no"),
+           existing.contains("PermitRootLogin no") {
+            let eff = Self.verifyEffectiveSSHDHardening(runner: context.runner)
+            if eff.checked && !eff.effective {
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "\(Self.dropInPath) exists, but is shadowed by earlier SSH config: \(eff.detail ?? "")",
+                    remediation: "Inspect /etc/ssh/sshd_config and earlier /etc/ssh/sshd_config.d/* files (OpenSSH uses first-match-wins)."
+                )
+            }
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Update-safe SSH key-only hardening drop-in is active at \(Self.dropInPath)."
+            )
+        }
+        guard Self.hasValidAuthorizedKeys(fs: context.fs, runner: context.runner) else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Remote Login is active, but ~/.ssh/authorized_keys is missing or failed `ssh-keygen -lf` validation — refusing to disable password auth to prevent remote lockout.",
+                remediation: "Install a valid public key in ~/.ssh/authorized_keys (verify with `ssh-keygen -lf ~/.ssh/authorized_keys` and test key login in a separate terminal), then re-run `devmac apply --role headless`."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Remote Login is active and ~/.ssh/authorized_keys passed `ssh-keygen -lf`, but \(Self.dropInPath) is not installed (note: applies system-wide to all SSH accounts).",
+            remediation: "Install \(Self.dropInPath) via `devmac apply --role headless` after verifying key login for all admin accounts."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let auditItem = audit(context: context)
+        if auditItem.status == .notApplicable {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
+        }
+        if auditItem.status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
+
+        let cmd = "sudo install -m 0644 \(Self.dropInPath) (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no)"
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would install system-wide key-only SSH hardening drop-in at \(Self.dropInPath) (verified via `ssh-keygen -lf ~/.ssh/authorized_keys`; test key login in a second shell before disconnecting).",
+                commands: [cmd]
+            )
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+
+        do {
+            let existed = context.fs.fileExists(atPath: Self.dropInPath)
+            var revertPayload: [String: String] = [
+                "path": Self.dropInPath,
+                "existed": existed ? "true" : "false",
+                "mode": "0644",
+            ]
+            if existed {
+                let backupPath = "\(context.backupDirectory)/etc__ssh__sshd_config.d__100-devmac.conf.bak"
+                let data = try context.fs.readData(atPath: Self.dropInPath)
+                try context.fs.writeData(data, toPath: backupPath)
+                revertPayload["backupPath"] = backupPath
+            }
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sshd-dropin", content: Self.dropInContent() + "\n", context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
+
+            let res = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.dropInPath])
+            guard res.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+            }
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .sudoFileRestore,
+                summary: "Restore or remove \(Self.dropInPath)",
+                payload: revertPayload
+            ))
+            let eff = Self.verifyEffectiveSSHDHardening(runner: context.runner)
+            if eff.checked && !eff.effective {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .warning,
+                    detail: "Installed \(Self.dropInPath), but an earlier SSH config directive shadows it: \(eff.detail ?? "")",
+                    commands: [cmd]
+                )
+            }
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .applied,
+                detail: "Installed update-safe SSH key-only hardening drop-in at \(Self.dropInPath).",
+                commands: [cmd]
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}

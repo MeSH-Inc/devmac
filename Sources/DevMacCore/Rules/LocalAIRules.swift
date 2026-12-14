@@ -1,0 +1,356 @@
+import Foundation
+
+public struct LocalAIGPUWiredLimitRule: SettingRule {
+    public static let launchDaemonLabel = "dev.devmac.sysctl.iogpu"
+    public static let launchDaemonPath = "/Library/LaunchDaemons/dev.devmac.sysctl.iogpu.plist"
+
+    public let metadata = SettingMetadata(
+        id: "local-ai.gpu-wired-limit",
+        category: .localAI,
+        title: "Raise Apple Silicon GPU wired memory ceiling (iogpu.wired_limit_mb)",
+        summary: "Allows local LLMs/MLX/Ollama on >=24 GiB Apple Silicon Macs to use min(75% RAM, RAM - 8 GiB) while keeping a strict OS safety floor (override with `--gpu-wired-gb`, capped at RAM - 6 GiB).",
+        module: .localAI,
+        automation: .autoSudo,
+        reversible: true
+    )
+
+    public init() {}
+
+    public static func plistContent(limitMiB: Int) throws -> String {
+        try RuleHelpers.encodeXMLPlist([
+            "Label": launchDaemonLabel,
+            "ProgramArguments": ["/usr/sbin/sysctl", "-w", "iogpu.wired_limit_mb=\(limitMiB)"],
+            "RunAtLoad": true,
+            "ServiceIPC": false,
+        ])
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        guard context.hardware.isAppleSilicon else {
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "iogpu.wired_limit_mb applies only to Apple Silicon unified memory.")
+        }
+        guard let targetMiB = context.hardware.recommendedGPUWiredLimitMiB(overrideGiB: context.gpuWiredLimitGiB) else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .notApplicable,
+                detail: "Host has \(context.hardware.memoryGiB) GiB RAM — skipping default GPU wired-limit bump so macOS WindowServer retains safe headroom (pass `--gpu-wired-gb` explicitly on >=16 GiB hosts if needed)."
+            )
+        }
+        let maxSafeMiB = context.hardware.maxSafeGPUWiredLimitGiB * 1024
+        let cur = RuleHelpers.readSysctl("iogpu.wired_limit_mb", runner: context.runner).flatMap(Int.init)
+        let plistText = try? context.fs.readString(atPath: Self.launchDaemonPath)
+        let daemonMatches = plistText?.contains("iogpu.wired_limit_mb=\(targetMiB)") == true
+
+        if let cur, cur > maxSafeMiB, maxSafeMiB > 0 {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Live iogpu.wired_limit_mb (\(cur) MiB) exceeds safe ceiling (\(maxSafeMiB) MiB for \(context.hardware.memoryGiB) GiB RAM).",
+                remediation: "Run `devmac apply --local-ai` to reset to \(targetMiB) MiB."
+            )
+        }
+        if let cur, cur == targetMiB, daemonMatches {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB) with matching boot-persistent LaunchDaemon."
+            )
+        }
+        let curDesc = cur.map { $0 == 0 ? "0 (macOS default ~66%)" : "\($0) MiB" } ?? "unknown"
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "iogpu.wired_limit_mb is \(curDesc) (daemon matches: \(daemonMatches ? "yes" : "no")); target is \(targetMiB) MiB (\(targetMiB / 1024) GiB of \(context.hardware.memoryGiB) GiB RAM, keeping \(context.hardware.memoryGiB - targetMiB / 1024) GiB OS headroom).",
+            remediation: "Install \(Self.launchDaemonPath) and run `sudo sysctl -w iogpu.wired_limit_mb=\(targetMiB)`."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let auditItem = audit(context: context)
+        if auditItem.status == .notApplicable {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
+        }
+        if auditItem.status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
+        }
+        guard let targetMiB = context.hardware.recommendedGPUWiredLimitMiB(overrideGiB: context.gpuWiredLimitGiB) else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Unsafe or unsupported RAM tier for GPU wired limit.")
+        }
+
+        let prior = RuleHelpers.readSysctl("iogpu.wired_limit_mb", runner: context.runner) ?? "0"
+        let cmds = [
+            "sudo install -m 0644 \(Self.launchDaemonPath)",
+            "sudo launchctl bootstrap system \(Self.launchDaemonPath)",
+            "sudo sysctl -w iogpu.wired_limit_mb=\(targetMiB)",
+        ]
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would set iogpu.wired_limit_mb=\(targetMiB) MiB (\(targetMiB / 1024) GiB) with boot-persistent LaunchDaemon (OS retains \(context.hardware.memoryGiB - targetMiB / 1024) GiB headroom).",
+                commands: cmds
+            )
+        }
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+
+        do {
+            let existed = context.fs.fileExists(atPath: Self.launchDaemonPath)
+            var revertPayload: [String: String] = [
+                "path": Self.launchDaemonPath,
+                "label": Self.launchDaemonLabel,
+                "existed": existed ? "true" : "false",
+                "restoreSysctl": "iogpu.wired_limit_mb=\(prior)",
+            ]
+            if existed {
+                let backupPath = "\(context.backupDirectory)/Library__LaunchDaemons__\(Self.launchDaemonLabel).plist.bak"
+                let data = try context.fs.readData(atPath: Self.launchDaemonPath)
+                try context.fs.writeData(data, toPath: backupPath)
+                revertPayload["backupPath"] = backupPath
+            }
+
+            let plistXML = try Self.plistContent(limitMiB: targetMiB)
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "iogpu-sysctl", content: plistXML, context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
+
+            let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
+            guard install.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
+            }
+            // Record revert immediately after install succeeds so any subsequent bootstrap/sysctl failure still has a valid receipt!
+            records.append(RevertRecord(
+                ruleID: metadata.id,
+                kind: .launchDaemonRemove,
+                summary: existed ? "Restore prior \(Self.launchDaemonPath) and iogpu.wired_limit_mb=\(prior)" : "Unload \(Self.launchDaemonPath) and restore iogpu.wired_limit_mb=\(prior)",
+                payload: revertPayload
+            ))
+
+            _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
+            let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
+            guard boot.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "launchctl bootstrap failed: \(boot.stderr.isEmpty ? boot.stdout : boot.stderr)")
+            }
+            let live = context.runner.runSudo("/usr/sbin/sysctl", ["-w", "iogpu.wired_limit_mb=\(targetMiB)"])
+            guard live.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "sysctl failed: \(live.stderr.isEmpty ? live.stdout : live.stderr)")
+            }
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .applied,
+                detail: "Raised Apple Silicon GPU wired memory limit to \(targetMiB) MiB (\(targetMiB / 1024) GiB).",
+                commands: cmds
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}
+
+public struct LocalAIModelOffloadRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "local-ai.model-offload",
+        category: .localAI,
+        title: "Offload Ollama & Hugging Face hub model weights to .noindex / ext APFS + TM exclusion",
+        summary: "Routes OLLAMA_MODELS and HF_HUB_CACHE (keeping Hugging Face auth tokens local in ~/.cache/huggingface) to mount-aware .noindex storage with Time Machine exclusion.",
+        module: .localAI,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let targetRoot = context.preferredModelsRoot
+        let configured = RuleHelpers.shellEnvContains(section: "local-ai-models", expectedSubstring: targetRoot, context: context)
+            && RuleHelpers.shellEnvContains(section: "local-ai-models", expectedSubstring: "HF_HUB_CACHE", context: context)
+            && RuleHelpers.shellEnvContains(section: "local-ai-models", expectedSubstring: "OLLAMA_MODELS", context: context)
+        if configured {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: "Mount-aware OLLAMA_MODELS & HF_HUB_CACHE routed to \(targetRoot) (HF auth token remains local)."
+            )
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Local AI model weight paths (OLLAMA_MODELS, HF_HUB_CACHE) not yet routed to \(targetRoot).",
+            remediation: "Run `devmac apply --local-ai` (optionally with `--ext-volume /Volumes/<APFS>`)."
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if let ext = context.externalVolumePath {
+            if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
+            }
+        }
+        let extModels = context.externalVolumePath.map { "\($0)/devmac-models.noindex" }
+        let localModels = "\(context.localBuildRoot)/models"
+        let activeRoot = extModels ?? localModels
+
+        let body = RuleHelpers.renderMountAwareEnv(
+            rootVarName: "_DEVMAC_MODELS_ROOT",
+            externalRoot: extModels,
+            localFallbackRoot: localModels,
+            exports: [
+                ("OLLAMA_MODELS", "ollama"),
+                ("HF_HUB_CACHE", "huggingface-hub"),
+            ],
+            for: context.detectedShell
+        )
+        let cmds = ["Write mount-aware OLLAMA_MODELS & HF_HUB_CACHE to \(context.shellEnvFile) (\(activeRoot))"]
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would route OLLAMA_MODELS and HF_HUB_CACHE to \(activeRoot) with automatic local fallback (preserving local HF auth token).",
+                commands: cmds
+            )
+        }
+        do {
+            try context.fs.createDirectory(atPath: "\(activeRoot)/ollama")
+            try context.fs.createDirectory(atPath: "\(activeRoot)/huggingface-hub")
+            _ = try RuleHelpers.upsertShellEnvSection(
+                ruleID: metadata.id,
+                section: "local-ai-models",
+                body: body,
+                preFormatted: true,
+                context: context,
+                dryRun: false,
+                records: &records
+            )
+            try context.fs.createDirectory(atPath: localModels)
+            if !context.runner.run("/usr/bin/tmutil", ["isexcluded", localModels]).stdout.contains("[Excluded]") {
+                if context.runner.run("/usr/bin/tmutil", ["addexclusion", localModels]).succeeded {
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .tmutilRemoveExclusions,
+                        summary: "Remove Time Machine exclusion on \(localModels)",
+                        payload: ["paths": localModels]
+                    ))
+                }
+            }
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .applied,
+                detail: "Configured mount-aware OLLAMA_MODELS and HF_HUB_CACHE at \(activeRoot).",
+                commands: cmds
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}
+
+public struct LocalAIOllamaTuningRule: SettingRule {
+    public let metadata = SettingMetadata(
+        id: "local-ai.ollama-tuning",
+        category: .localAI,
+        title: "Enable Ollama Flash Attention, q8_0 KV cache & disable App Nap on local LLM apps",
+        summary: "Sets OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0 to halve KV-cache memory for long coding contexts, and disables App Nap on Ollama / LM Studio.",
+        module: .localAI,
+        automation: .autoUser,
+        reversible: true
+    )
+
+    public init() {}
+
+    private static let aiApps: [(name: String, bundleID: String, path: String)] = [
+        ("Ollama", "com.electron.ollama", "/Applications/Ollama.app"),
+        ("LM Studio", "ai.elementlabs.lmstudio", "/Applications/LM Studio.app"),
+    ]
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        let envOK = RuleHelpers.isEnvConfigured(varName: "OLLAMA_FLASH_ATTENTION", expectedSubstring: "1", section: "local-ai-tuning", context: context)
+            && RuleHelpers.isEnvConfigured(varName: "OLLAMA_KV_CACHE_TYPE", expectedSubstring: "q8_0", section: "local-ai-tuning", context: context)
+        var pendingApps: [String] = []
+        for app in Self.aiApps where context.fs.isDirectory(atPath: app.path) {
+            let resolvedID = AppDetector.readBundleIdentifier(appPath: app.path, fs: context.fs) ?? app.bundleID
+            let cur = RuleHelpers.readDefault(domain: resolvedID, key: "NSAppSleepDisabled", runner: context.runner)
+            if cur != "1" && cur?.lowercased() != "true" {
+                pendingApps.append("\(app.name) (\(resolvedID))")
+            }
+        }
+        if envOK && pendingApps.isEmpty {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Ollama flash-attention + q8_0 KV cache configured and App Nap disabled on detected LLM apps.")
+        }
+        return AuditReportItem(
+            metadata: metadata,
+            status: .needsAction,
+            detail: "Ollama tuning pending (env=\(envOK ? "ok" : "missing"), App Nap apps pending=\(pendingApps.count)).",
+            remediation: "Run `devmac apply --local-ai`.",
+            suggestedItems: pendingApps
+        )
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        let body = """
+        export OLLAMA_FLASH_ATTENTION=1
+        export OLLAMA_KV_CACHE_TYPE=q8_0
+        """
+        var cmds = ["export OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0"]
+        var appsToUpdate: [(name: String, bundleID: String)] = []
+        for app in Self.aiApps where context.fs.isDirectory(atPath: app.path) {
+            let resolvedID = AppDetector.readBundleIdentifier(appPath: app.path, fs: context.fs) ?? app.bundleID
+            let cur = RuleHelpers.readDefault(domain: resolvedID, key: "NSAppSleepDisabled", runner: context.runner)
+            if cur != "1" && cur?.lowercased() != "true" {
+                appsToUpdate.append((app.name, resolvedID))
+                cmds.append("defaults write \(resolvedID) NSAppSleepDisabled -bool true")
+            }
+        }
+        if dryRun {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .wouldApply,
+                detail: "Would enable Ollama flash-attention/q8_0 KV cache and disable App Nap on \(appsToUpdate.count) local AI app(s).",
+                commands: cmds
+            )
+        }
+        do {
+            _ = try RuleHelpers.upsertShellEnvSection(
+                ruleID: metadata.id,
+                section: "local-ai-tuning",
+                body: body,
+                context: context,
+                dryRun: false,
+                records: &records
+            )
+            for app in appsToUpdate {
+                let res = RuleHelpers.writeDefaultBool(
+                    ruleID: metadata.id,
+                    domain: app.bundleID,
+                    key: "NSAppSleepDisabled",
+                    value: true,
+                    context: context,
+                    dryRun: false,
+                    records: &records
+                )
+                if !res.succeeded {
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "\(app.bundleID): \(res.stderr)")
+                }
+            }
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .applied,
+                detail: "Configured Ollama flash-attention + q8_0 KV cache" + (appsToUpdate.isEmpty ? "." : " and disabled App Nap on \(appsToUpdate.count) app(s)."),
+                commands: cmds
+            )
+        } catch {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        }
+    }
+}

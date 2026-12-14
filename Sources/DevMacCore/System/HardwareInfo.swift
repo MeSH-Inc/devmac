@@ -9,14 +9,44 @@ public enum HardwareInspector {
         let arch = runner.run("/usr/bin/uname", ["-m"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let version = runner.run("/usr/bin/sw_vers", ["-productVersion"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let battOut = runner.run("/usr/bin/pmset", ["-g", "batt"]).stdout
+        let hasBattery = battOut.contains("InternalBattery")
+
+        let pmCapOut = runner.run("/usr/bin/pmset", ["-g", "cap"]).stdout
+        let pmLiveOut = runner.run("/usr/bin/pmset", ["-g"]).stdout
+        let supportsHighPower = supportsHighPowerMode(pmsetCapOutput: pmCapOut, pmsetLiveOutput: pmLiveOut)
+
         return HardwareProfile(
             performanceCores: pCores ?? total,
             efficiencyCores: eCores,
             totalCores: total,
             memoryGiB: max(4, Int(memBytes / (1024 * 1024 * 1024))),
             architecture: arch.isEmpty ? "arm64" : arch,
-            macOSVersion: version.isEmpty ? "unknown" : version
+            macOSVersion: version.isEmpty ? "unknown" : version,
+            hasBattery: hasBattery,
+            supportsHighPowerMode: supportsHighPower
         )
+    }
+
+    /// Matches the exact `highpowermode` capability token in `pmset -g cap` (so `lowpowermode`
+    /// or generic `powermode` on non-High-Power Macs like MacBook Air never false-positives).
+    public static func supportsHighPowerMode(pmsetCapOutput: String, pmsetLiveOutput: String) -> Bool {
+        let capTokens = Set(
+            pmsetCapOutput
+                .lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        if !capTokens.isEmpty {
+            return capTokens.contains("highpowermode")
+        }
+        for raw in pmsetLiveOutput.components(separatedBy: .newlines) {
+            let parts = raw.trimmingCharacters(in: .whitespaces).split(whereSeparator: { $0.isWhitespace })
+            if let first = parts.first?.lowercased(), first == "highpowermode" {
+                return true
+            }
+        }
+        return false
     }
 
     private static func parseInt(_ raw: String) -> Int? {

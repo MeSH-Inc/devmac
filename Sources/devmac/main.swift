@@ -2,17 +2,34 @@ import Foundation
 import Darwin
 import DevMacCore
 
+func resolveEffectiveInvocation(
+    _ raw: CLIInvocation,
+    fs: FileSystemProviding
+) throws -> (invocation: CLIInvocation, manifestSource: String?) {
+    let store = HostManifestStore(fs: fs)
+    if let explicitPath = raw.configPath {
+        let expanded = fs.expandTilde(explicitPath)
+        let manifest = try store.load(fromPath: expanded)
+        return (raw.applyingManifest(manifest), expanded)
+    }
+    if raw.useSavedManifest && !raw.hasExplicitPostureFlags && store.exists() {
+        let manifest = try store.load()
+        return (raw.applyingManifest(manifest), store.defaultPath)
+    }
+    return (raw, nil)
+}
+
 func runMain() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
-    let invocation: CLIInvocation
+    let parsedInvocation: CLIInvocation
     do {
-        invocation = try CLIParser.parse(rawArgs)
+        parsedInvocation = try CLIParser.parse(rawArgs)
     } catch {
         fputs("Error: \(error.localizedDescription)\n", stderr)
         return 2
     }
 
-    switch invocation.subcommand {
+    switch parsedInvocation.subcommand {
     case .help:
         print(CLIParser.usageText())
         return 0
@@ -20,7 +37,7 @@ func runMain() -> Int32 {
         print("devmac \(CLIParser.versionString)")
         return 0
     case .completions:
-        let rawShell = invocation.positionalArgs.first ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh").lastPathComponent
+        let rawShell = parsedInvocation.positionalArgs.first ?? URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh").lastPathComponent
         guard let shell = DetectedShell(rawValue: rawShell.lowercased()) else {
             fputs("Error: unsupported shell '\(rawShell)'. Supported: zsh, bash, fish\n", stderr)
             return 2
@@ -31,9 +48,9 @@ func runMain() -> Int32 {
         break
     }
 
-    // P0.2 Guard: refuse accidental `sudo devmac` so user dotfiles/preferences aren't written as root.
-    let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .rust, .ack]
-    if geteuid() == 0 && ProcessInfo.processInfo.environment["SUDO_USER"] != nil && !invocation.allowRoot && mutatingSubcommands.contains(invocation.subcommand) {
+    // Refuse accidental `sudo devmac` so user dotfiles/preferences aren't written as root.
+    let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .ext, .rust, .gc, .ack]
+    if geteuid() == 0 && ProcessInfo.processInfo.environment["SUDO_USER"] != nil && !parsedInvocation.allowRoot && mutatingSubcommands.contains(parsedInvocation.subcommand) {
         fputs("Error: Do not run `devmac` with `sudo` — running as root writes root-owned files into your home directory and targets /var/root defaults.\n", stderr)
         fputs("Run `devmac` as your normal user; it will prompt for `sudo` automatically when needed (or pass `--allow-root` in headless root CI).\n", stderr)
         return 2
@@ -43,46 +60,180 @@ func runMain() -> Int32 {
     let runner = LiveCommandRunner()
     let hardware = HardwareInspector.detect(runner: runner)
 
-    switch invocation.subcommand {
+    switch parsedInvocation.subcommand {
     case .wizard:
-        return InteractiveWizard.run(fs: fs, runner: runner, hardware: hardware, noShellRC: invocation.noShellRC)
+        return InteractiveWizard.run(
+            fs: fs,
+            runner: runner,
+            hardware: hardware,
+            noShellRC: parsedInvocation.noShellRC,
+            dryRunOnly: parsedInvocation.dryRun,
+            allowSudoDefault: parsedInvocation.allowSudo,
+            saveManifest: parsedInvocation.saveManifest
+        )
+
+    case .status:
+        let manifestStore = HostManifestStore(fs: fs)
+        let resolved: (invocation: CLIInvocation, manifestSource: String?)
+        do {
+            resolved = try resolveEffectiveInvocation(parsedInvocation, fs: fs)
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        let inv = resolved.invocation
+        let loadedManifest: HostManifest? = resolved.manifestSource.flatMap { try? manifestStore.load(fromPath: $0) }
+        let context = SettingContext(
+            fs: fs,
+            runner: runner,
+            hardware: hardware,
+            profile: inv.profile,
+            role: inv.role,
+            preset: inv.preset,
+            externalVolumePath: inv.externalVolumePath,
+            gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
+            rustOptions: inv.rustOptions,
+            openGuidedPanes: false,
+            allowSudo: inv.allowSudo,
+            noShellRC: inv.noShellRC,
+            enabledModules: inv.enabledModules
+        )
+        let auditSummary = DevMacEngine.audit(context: context, onlyIDs: inv.onlyIDs, skipIDs: inv.skipIDs)
+        let extStatus = ExternalOffloadManager.status(fs: fs, runner: runner)
+        let bootVol = VolumeInspector.inspectVolume(atPath: "/", runner: runner, fs: fs)
+        let snapRes = runner.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"])
+        let snapCount = snapRes.succeeded
+            ? snapRes.stdout.components(separatedBy: .newlines).filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("com.apple.TimeMachine.") }.count
+            : 0
+        let activeReceipts = ReceiptStore(fs: fs).listReceipts().filter { !$0.receipt.isReverted }
+
+        let snapshot = HostStatusSnapshot(
+            hardware: hardware,
+            manifestPath: resolved.manifestSource,
+            manifest: loadedManifest,
+            audit: auditSummary,
+            externalOffload: extStatus,
+            bootVolumeFreeGiB: bootVol?.freeGiB ?? 0,
+            bootVolumeTotalGiB: bootVol?.totalGiB ?? 0,
+            bootVolumeFreePercent: bootVol?.freePercent ?? 0,
+            lowHeadroomWarning: (bootVol?.totalGiB ?? 0) > 0 && (bootVol?.freePercent ?? 100) < 15.0,
+            localSnapshotCount: snapCount,
+            activeReceiptCount: activeReceipts.count,
+            latestReceiptID: activeReceipts.first?.receipt.id
+        )
+        if inv.jsonOutput {
+            TerminalUI.printJSON(snapshot)
+        } else {
+            TerminalUI.printStatus(snapshot)
+        }
+        return auditSummary.errorCount > 0 ? 1 : 0
 
     case .list:
         let rules = RuleRegistry.selectRules(
-            profile: invocation.profile,
-            enabledModules: invocation.enabledModules,
-            onlyIDs: invocation.onlyIDs,
-            skipIDs: invocation.skipIDs,
-            includeAll: invocation.listAll
+            profile: parsedInvocation.profile,
+            enabledModules: parsedInvocation.enabledModules,
+            onlyIDs: parsedInvocation.onlyIDs,
+            skipIDs: parsedInvocation.skipIDs,
+            includeAll: parsedInvocation.listAll
         )
-        if invocation.jsonOutput {
+        if parsedInvocation.jsonOutput {
             TerminalUI.printJSON(rules.map(\.metadata))
         } else {
-            TerminalUI.printRuleList(rules, showingAll: invocation.listAll)
+            TerminalUI.printRuleList(rules, showingAll: parsedInvocation.listAll)
         }
         return 0
 
     case .volumes:
         let volumes = VolumeInspector.listExternalVolumes(runner: runner, fs: fs)
-        if invocation.jsonOutput {
+        if parsedInvocation.jsonOutput {
             TerminalUI.printJSON(volumes)
         } else {
             TerminalUI.printVolumes(volumes)
         }
         return 0
 
-    case .receipts:
-        let receipts = ReceiptStore(fs: fs).listReceipts()
-        if invocation.jsonOutput {
-            TerminalUI.printJSON(receipts)
+    case .ext:
+        let action = parsedInvocation.positionalArgs.first?.lowercased() ?? "status"
+        switch action {
+        case "status":
+            let st = ExternalOffloadManager.status(fs: fs, runner: runner)
+            if parsedInvocation.jsonOutput {
+                TerminalUI.printJSON(st)
+            } else {
+                TerminalUI.printExternalStatus(st)
+            }
+            return 0
+        case "pause":
+            do {
+                let res = try ExternalOffloadManager.pause(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
+                if parsedInvocation.jsonOutput {
+                    TerminalUI.printJSON(res)
+                } else {
+                    TerminalUI.printExternalTransition(res)
+                }
+                return res.succeeded ? 0 : 1
+            } catch {
+                fputs("Error: \(error.localizedDescription)\n", stderr)
+                return 1
+            }
+        case "resume":
+            do {
+                let res = try ExternalOffloadManager.resume(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
+                if parsedInvocation.jsonOutput {
+                    TerminalUI.printJSON(res)
+                } else {
+                    TerminalUI.printExternalTransition(res)
+                }
+                return res.succeeded ? 0 : 1
+            } catch {
+                fputs("Error: \(error.localizedDescription)\n", stderr)
+                return 1
+            }
+        default:
+            fputs("Unknown ext action '\(action)'. Usage: `devmac ext <status|pause|resume>`\n", stderr)
+            return 2
+        }
+
+    case .diskAudit:
+        let report = DiskAuditEngine.run(fs: fs, runner: runner)
+        if parsedInvocation.jsonOutput {
+            TerminalUI.printJSON(report)
         } else {
-            TerminalUI.printReceipts(receipts)
+            TerminalUI.printDiskAudit(report)
         }
         return 0
 
+    case .gc:
+        // Safe default: bare `devmac gc` runs in dry-run mode unless `--apply` is explicitly passed.
+        let isDryRun = parsedInvocation.dryRun || !parsedInvocation.explicitApply
+        let summary = StorageGCManager.run(fs: fs, runner: runner, dryRun: isDryRun, includeExtended: parsedInvocation.gcIncludeExtended)
+        if parsedInvocation.jsonOutput {
+            TerminalUI.printJSON(summary)
+        } else {
+            TerminalUI.printGC(summary)
+        }
+        let anyFailed = summary.tasks.contains { $0.status == "failed" }
+        return anyFailed ? 1 : 0
+
+    case .receipts:
+        let (receipts, errors) = ReceiptStore(fs: fs).listReceiptsWithErrors()
+        if parsedInvocation.jsonOutput {
+            TerminalUI.printJSON(receipts)
+            for err in errors {
+                fputs("Warning: unreadable receipt \(err.path): \(err.message)\n", stderr)
+            }
+        } else {
+            TerminalUI.printReceipts(receipts, errors: errors)
+        }
+        return errors.isEmpty ? 0 : 1
+
     case .ack:
         let store = AckStore(fs: fs)
-        if invocation.clearState {
+        if parsedInvocation.clearState {
+            if parsedInvocation.dryRun {
+                print("Dry-run: would clear all acknowledged manual GUI checks.")
+                return 0
+            }
             do {
                 try store.clear()
                 print("Cleared all acknowledged manual GUI checks.")
@@ -92,9 +243,9 @@ func runMain() -> Int32 {
                 return 1
             }
         }
-        if invocation.positionalArgs.isEmpty {
+        if parsedInvocation.positionalArgs.isEmpty {
             let current = store.loadAcknowledgedIDs().sorted()
-            if invocation.jsonOutput {
+            if parsedInvocation.jsonOutput {
                 TerminalUI.printJSON(current)
             } else if current.isEmpty {
                 print("No manual GUI checks acknowledged yet. Usage: `devmac ack security.dev-tools spotlight.privacy-guide`")
@@ -104,14 +255,18 @@ func runMain() -> Int32 {
             }
             return 0
         }
-        if let bad = RuleRegistry.validateRuleIDs(Set(invocation.positionalArgs)).first {
+        if let bad = RuleRegistry.validateRuleIDs(Set(parsedInvocation.positionalArgs)).first {
             let hint = bad.suggestion.map { " Did you mean '\($0)'?" } ?? ""
             fputs("Error: Unknown rule ID '\(bad.unknown)'.\(hint)\n", stderr)
             return 2
         }
+        if parsedInvocation.dryRun {
+            print("Dry-run: would acknowledge \(parsedInvocation.positionalArgs.joined(separator: ", ")).")
+            return 0
+        }
         do {
-            let updated = try store.acknowledge(invocation.positionalArgs)
-            print("Acknowledged \(invocation.positionalArgs.count) rule(s). Total acknowledged: \(updated.count).")
+            let updated = try store.acknowledge(parsedInvocation.positionalArgs)
+            print("Acknowledged \(parsedInvocation.positionalArgs.count) rule(s). Total acknowledged: \(updated.count).")
             return 0
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
@@ -119,11 +274,11 @@ func runMain() -> Int32 {
         }
 
     case .rust:
-        let action = invocation.positionalArgs.first?.lowercased() ?? "status"
+        let action = parsedInvocation.positionalArgs.first?.lowercased() ?? "status"
         switch action {
         case "status":
             let st = RustExternalManager.status(fs: fs, runner: runner)
-            if invocation.jsonOutput {
+            if parsedInvocation.jsonOutput {
                 TerminalUI.printJSON(st)
             } else {
                 TerminalUI.printRustStatus(st)
@@ -131,7 +286,7 @@ func runMain() -> Int32 {
             return 0
         case "pause":
             do {
-                let msg = try RustExternalManager.pauseExternalBuildDir(fs: fs, dryRun: invocation.dryRun)
+                let msg = try RustExternalManager.pauseExternalBuildDir(fs: fs, dryRun: parsedInvocation.dryRun)
                 print(msg)
                 return 0
             } catch {
@@ -140,7 +295,7 @@ func runMain() -> Int32 {
             }
         case "resume":
             do {
-                let msg = try RustExternalManager.resumeExternalBuildDir(fs: fs, dryRun: invocation.dryRun)
+                let msg = try RustExternalManager.resumeExternalBuildDir(fs: fs, dryRun: parsedInvocation.dryRun)
                 print(msg)
                 return 0
             } catch {
@@ -153,56 +308,81 @@ func runMain() -> Int32 {
         }
 
     case .audit:
+        let resolved: (invocation: CLIInvocation, manifestSource: String?)
+        do {
+            resolved = try resolveEffectiveInvocation(parsedInvocation, fs: fs)
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        let inv = resolved.invocation
         let context = SettingContext(
             fs: fs,
             runner: runner,
             hardware: hardware,
-            profile: invocation.profile,
-            rustOptions: invocation.rustOptions,
+            profile: inv.profile,
+            role: inv.role,
+            preset: inv.preset,
+            externalVolumePath: inv.externalVolumePath,
+            gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
+            rustOptions: inv.rustOptions,
             openGuidedPanes: false,
-            allowSudo: invocation.allowSudo,
-            noShellRC: invocation.noShellRC,
-            enabledModules: invocation.enabledModules
+            allowSudo: inv.allowSudo,
+            noShellRC: inv.noShellRC,
+            enabledModules: inv.enabledModules
         )
         let summary = DevMacEngine.audit(
             context: context,
-            onlyIDs: invocation.onlyIDs,
-            skipIDs: invocation.skipIDs
+            onlyIDs: inv.onlyIDs,
+            skipIDs: inv.skipIDs
         )
-        let showHint = !invocation.profileExplicitlySet && invocation.enabledModules.isEmpty && invocation.onlyIDs.isEmpty
-        if invocation.jsonOutput {
+        let showHint = resolved.manifestSource == nil && !parsedInvocation.hasExplicitPostureFlags
+        if inv.jsonOutput {
             TerminalUI.printJSON(summary)
         } else {
-            TerminalUI.printAudit(summary, showProfileHint: showHint)
+            TerminalUI.printAudit(summary, manifestSource: resolved.manifestSource, showProfileHint: showHint)
         }
         if summary.errorCount > 0 { return 1 }
-        if invocation.strictExit && summary.needsActionCount > 0 { return 1 }
+        if inv.strictExit && summary.needsActionCount > 0 { return 1 }
         return 0
 
     case .apply:
+        let resolved: (invocation: CLIInvocation, manifestSource: String?)
+        do {
+            resolved = try resolveEffectiveInvocation(parsedInvocation, fs: fs)
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        let inv = resolved.invocation
         let context = SettingContext(
             fs: fs,
             runner: runner,
             hardware: hardware,
-            profile: invocation.profile,
-            rustOptions: invocation.rustOptions,
-            openGuidedPanes: invocation.openPanes,
-            allowSudo: invocation.allowSudo,
-            noShellRC: invocation.noShellRC,
-            enabledModules: invocation.enabledModules
+            profile: inv.profile,
+            role: inv.role,
+            preset: inv.preset,
+            externalVolumePath: inv.externalVolumePath,
+            gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
+            rustOptions: inv.rustOptions,
+            openGuidedPanes: inv.openPanes,
+            allowSudo: inv.allowSudo,
+            noShellRC: inv.noShellRC,
+            enabledModules: inv.enabledModules
         )
 
-        if !invocation.dryRun && !invocation.assumeYes && !invocation.jsonOutput {
-            guard isatty(STDIN_FILENO) != 0 else {
-                fputs("Error: `devmac apply` requires confirmation on an interactive terminal. Pass `--yes` to apply non-interactively or `--dry-run` to preview.\n", stderr)
+        // Authorization is independent of output format: `--json` NEVER bypasses confirmation!
+        if !inv.dryRun && !inv.assumeYes {
+            if inv.jsonOutput || isatty(STDIN_FILENO) == 0 {
+                fputs("Error: `devmac apply` requires confirmation on an interactive terminal. Pass `--yes` to apply non-interactively or with `--json`, or pass `--dry-run` to preview.\n", stderr)
                 return 2
             }
             do {
                 let preview = try DevMacEngine.apply(
                     context: context,
                     dryRun: true,
-                    onlyIDs: invocation.onlyIDs,
-                    skipIDs: invocation.skipIDs
+                    onlyIDs: inv.onlyIDs,
+                    skipIDs: inv.skipIDs
                 )
                 TerminalUI.printApply(preview, hardware: hardware)
                 print("")
@@ -222,11 +402,12 @@ func runMain() -> Int32 {
         do {
             let summary = try DevMacEngine.apply(
                 context: context,
-                dryRun: invocation.dryRun,
-                onlyIDs: invocation.onlyIDs,
-                skipIDs: invocation.skipIDs
+                dryRun: inv.dryRun,
+                onlyIDs: inv.onlyIDs,
+                skipIDs: inv.skipIDs,
+                saveManifest: inv.saveManifest
             )
-            if invocation.jsonOutput {
+            if inv.jsonOutput {
                 TerminalUI.printJSON(summary)
             } else {
                 TerminalUI.printApply(summary, hardware: hardware)
@@ -240,7 +421,7 @@ func runMain() -> Int32 {
 
     case .revert:
         let store = ReceiptStore(fs: fs)
-        if invocation.revertAll {
+        if parsedInvocation.revertAll {
             let active = store.listReceipts().filter { !$0.receipt.isReverted }
             guard !active.isEmpty else {
                 fputs("Error: No active unreverted receipts found. Run `devmac receipts` to inspect history.\n", stderr)
@@ -254,15 +435,15 @@ func runMain() -> Int32 {
                     receiptPath: stored.path,
                     fs: fs,
                     runner: runner,
-                    allowSudo: invocation.allowSudo,
-                    dryRun: invocation.dryRun
+                    allowSudo: parsedInvocation.allowSudo,
+                    dryRun: parsedInvocation.dryRun
                 )
                 summaries.append(summary)
                 if summary.outcomes.contains(where: { $0.status == .failed }) {
                     anyFailed = true
                 }
             }
-            if invocation.jsonOutput {
+            if parsedInvocation.jsonOutput {
                 TerminalUI.printJSON(summaries)
             } else {
                 for s in summaries {
@@ -275,7 +456,7 @@ func runMain() -> Int32 {
 
         let target: StoredReceipt
         do {
-            if let path = invocation.receiptPath {
+            if let path = parsedInvocation.receiptPath {
                 let receipt = try store.load(fromPath: path)
                 if receipt.isReverted {
                     throw ReceiptStoreError.alreadyReverted(receipt.id)
@@ -294,10 +475,10 @@ func runMain() -> Int32 {
             receiptPath: target.path,
             fs: fs,
             runner: runner,
-            allowSudo: invocation.allowSudo,
-            dryRun: invocation.dryRun
+            allowSudo: parsedInvocation.allowSudo,
+            dryRun: parsedInvocation.dryRun
         )
-        if invocation.jsonOutput {
+        if parsedInvocation.jsonOutput {
             TerminalUI.printJSON(summary)
         } else {
             TerminalUI.printRevert(summary)
@@ -306,7 +487,7 @@ func runMain() -> Int32 {
         return failed ? 1 : 0
 
     case .openPanes:
-        let requested = invocation.positionalArgs.isEmpty ? ["all"] : invocation.positionalArgs
+        let requested = parsedInvocation.positionalArgs.isEmpty ? ["all"] : parsedInvocation.positionalArgs
         let paneMap: [(key: String, label: String, url: String)] = [
             ("spotlight", "Spotlight > Search Privacy", SpotlightPrivacyGuideRule.settingsURL),
             ("devtools", "Privacy & Security > Developer Tools", DeveloperToolsTCCRule.settingsURL),
@@ -331,7 +512,7 @@ func runMain() -> Int32 {
                     if !dirs.isEmpty {
                         print("  Tip: in the Spotlight Privacy dialog press Cmd+Shift+. (show dotfiles) or Cmd+Shift+G (paste path):")
                         for d in dirs { print("    • \(d)") }
-                        if invocation.copyToClipboard {
+                        if parsedInvocation.copyToClipboard {
                             let pb = Process()
                             pb.executableURL = URL(fileURLWithPath: "/usr/bin/pbcopy")
                             let pipe = Pipe()
@@ -342,7 +523,7 @@ func runMain() -> Int32 {
                             pb.waitUntilExit()
                             print("  Copied \(dirs.count) detected dev/cache path(s) to clipboard via pbcopy.")
                         }
-                        if invocation.revealInFinder {
+                        if parsedInvocation.revealInFinder {
                             for d in dirs.prefix(6) {
                                 _ = runner.run("/usr/bin/open", ["-R", d])
                             }
@@ -358,16 +539,20 @@ func runMain() -> Int32 {
         return opened > 0 ? 0 : 1
 
     case .unquarantine:
-        guard !invocation.positionalArgs.isEmpty else {
+        guard !parsedInvocation.positionalArgs.isEmpty else {
             fputs("Usage: devmac unquarantine <path> [path...]\n", stderr)
             return 2
         }
         var exitCode: Int32 = 0
-        for rawPath in invocation.positionalArgs {
+        for rawPath in parsedInvocation.positionalArgs {
             let path = fs.expandTilde(rawPath)
             guard fs.fileExists(atPath: path) else {
                 fputs("Path not found: \(path)\n", stderr)
                 exitCode = 1
+                continue
+            }
+            if parsedInvocation.dryRun {
+                print("Dry-run: would remove com.apple.quarantine recursively from \(path)")
                 continue
             }
             let res = runner.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", path])
@@ -381,11 +566,11 @@ func runMain() -> Int32 {
         return exitCode
 
     case .awake:
-        guard !invocation.positionalArgs.isEmpty else {
+        guard !parsedInvocation.positionalArgs.isEmpty else {
             fputs("Usage: devmac awake -- <command> [args...]\n", stderr)
             return 2
         }
-        return LiveCommandRunner.runForeground("/usr/bin/caffeinate", arguments: ["-dims", "--"] + invocation.positionalArgs)
+        return LiveCommandRunner.runForeground("/usr/bin/caffeinate", arguments: ["-dims", "--"] + parsedInvocation.positionalArgs)
 
     case .help, .version, .completions:
         return 0
