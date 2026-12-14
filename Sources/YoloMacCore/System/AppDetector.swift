@@ -1,0 +1,139 @@
+import Foundation
+
+public struct DetectedApp: Codable, Sendable, Equatable {
+    public let name: String
+    public let bundleID: String
+    public let appPath: String
+    public let kind: Kind
+
+    public enum Kind: String, Codable, Sendable {
+        case terminal
+        case ide
+        case multiplexer
+    }
+
+    public init(name: String, bundleID: String, appPath: String, kind: Kind) {
+        self.name = name
+        self.bundleID = bundleID
+        self.appPath = appPath
+        self.kind = kind
+    }
+}
+
+public enum AppDetector {
+    private static let knownGUIApps: [(name: String, bundleID: String, paths: [String], kind: DetectedApp.Kind)] = [
+        ("Terminal", "com.apple.Terminal", ["/System/Applications/Utilities/Terminal.app"], .terminal),
+        ("iTerm2", "com.googlecode.iterm2", ["/Applications/iTerm.app", "~/Applications/iTerm.app"], .terminal),
+        ("Ghostty", "com.mitchellh.ghostty", ["/Applications/Ghostty.app", "~/Applications/Ghostty.app"], .terminal),
+        ("WezTerm", "com.github.wez.wezterm", ["/Applications/WezTerm.app", "~/Applications/WezTerm.app"], .terminal),
+        ("Alacritty", "org.alacritty", ["/Applications/Alacritty.app", "~/Applications/Alacritty.app"], .terminal),
+        ("Kitty", "net.kovidgoyal.kitty", ["/Applications/kitty.app", "~/Applications/kitty.app"], .terminal),
+        ("Warp", "dev.warp.Warp-Stable", ["/Applications/Warp.app", "~/Applications/Warp.app"], .terminal),
+        ("VS Code", "com.microsoft.VSCode", ["/Applications/Visual Studio Code.app", "~/Applications/Visual Studio Code.app"], .ide),
+        ("Cursor", "com.todesktop.230313mzl4w4u92", ["/Applications/Cursor.app", "~/Applications/Cursor.app"], .ide),
+        ("Zed", "dev.zed.Zed", ["/Applications/Zed.app", "~/Applications/Zed.app"], .ide),
+        ("Xcode", "com.apple.dt.Xcode", ["/Applications/Xcode.app"], .ide),
+        ("Antigravity", "com.google.antigravity", ["/Applications/Antigravity.app", "~/Applications/Antigravity.app"], .ide),
+        ("Claude", "com.anthropic.claudefordesktop", ["/Applications/Claude.app", "~/Applications/Claude.app"], .ide),
+        ("Codex", "com.openai.codex", ["/Applications/Codex.app", "~/Applications/Codex.app"], .ide),
+    ]
+
+    public static func detectInstalledApps(fs: FileSystemProviding, runner: CommandRunner) -> [DetectedApp] {
+        var found: [DetectedApp] = []
+        for entry in knownGUIApps {
+            for rawPath in entry.paths {
+                let path = fs.expandTilde(rawPath)
+                if fs.isDirectory(atPath: path) {
+                    let resolvedBundleID = readBundleIdentifier(appPath: path, fs: fs) ?? entry.bundleID
+                    found.append(DetectedApp(name: entry.name, bundleID: resolvedBundleID, appPath: path, kind: entry.kind))
+                    break
+                }
+            }
+        }
+        // Detect terminal multiplexers (crucial for macOS Developer Tools inheritance!)
+        for mux in ["tmux", "zellij"] {
+            if let binPath = runner.which(mux) {
+                found.append(DetectedApp(name: mux, bundleID: "cli.\(mux)", appPath: binPath, kind: .multiplexer))
+            }
+        }
+        return found
+    }
+
+    public static func readBundleIdentifier(appPath: String, fs: FileSystemProviding) -> String? {
+        let infoPath = "\(appPath)/Contents/Info.plist"
+        guard let data = try? fs.readData(atPath: infoPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let bundleID = plist["CFBundleIdentifier"] as? String,
+              !bundleID.isEmpty else {
+            return nil
+        }
+        return bundleID
+    }
+
+    public static func detectDevAndCacheDirectories(fs: FileSystemProviding) -> [String] {
+        let candidates = [
+            "~/Developer",
+            "~/apps",
+            "~/src",
+            "~/code",
+            "~/projects",
+            "~/Projects",
+            "~/workspace",
+            "~/work",
+            "~/DevBuild.noindex",
+            "~/Library/Developer/Xcode/DerivedData",
+            "~/.cargo",
+            "~/.rustup",
+            "~/.npm",
+            "~/.pnpm-store",
+            "~/.yarn",
+            "~/.cache",
+            "~/.gradle",
+            "~/go/pkg",
+            "~/.nvm",
+            "~/Library/Caches/ms-playwright",
+        ]
+        var existing: [String] = []
+        var seen = Set<String>()
+        for raw in candidates {
+            let expanded = fs.expandTilde(raw)
+            if fs.isDirectory(atPath: expanded) && !seen.contains(expanded) {
+                seen.insert(expanded)
+                existing.append(expanded)
+            }
+        }
+        return existing
+    }
+
+    /// Cache & build roots safe to exclude from Time Machine (excludes user source code repos!).
+    public static func detectTimeMachineCacheDirectories(fs: FileSystemProviding) -> [String] {
+        let candidates = [
+            "~/DevBuild.noindex",
+            "~/Library/Developer/Xcode/DerivedData",
+            "~/Library/Developer/CoreSimulator/Caches",
+            "~/.cargo",
+            "~/.rustup",
+            "~/.npm",
+            "~/.pnpm-store",
+            "~/.yarn",
+            "~/.cache",
+            "~/.gradle",
+            "~/go/pkg",
+            "~/Library/Caches/ms-playwright",
+            "~/Library/Caches/Homebrew",
+            "~/Library/Caches/CocoaPods",
+            "~/Library/Caches/pip",
+            "~/Library/Caches/uv",
+        ]
+        var existing: [String] = []
+        var seen = Set<String>()
+        for raw in candidates {
+            let expanded = fs.expandTilde(raw)
+            if fs.isDirectory(atPath: expanded) && !seen.contains(expanded) {
+                seen.insert(expanded)
+                existing.append(expanded)
+            }
+        }
+        return existing
+    }
+}

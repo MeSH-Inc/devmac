@@ -1,0 +1,123 @@
+import Foundation
+@testable import YoloMacCore
+
+final class MockCommandRunner: CommandRunner, @unchecked Sendable {
+    struct Call: Equatable {
+        let executable: String
+        let arguments: [String]
+    }
+
+    private let lock = NSLock()
+    private var _calls: [Call] = []
+    private var handler: (String, [String]) -> CommandResult
+    var isRoot: Bool = false
+
+    init(handler: @escaping (String, [String]) -> CommandResult = { _, _ in CommandResult(exitCode: 0, stdout: "", stderr: "") }) {
+        self.handler = handler
+    }
+
+    var calls: [Call] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _calls
+    }
+
+    func setHandler(_ newHandler: @escaping (String, [String]) -> CommandResult) {
+        lock.lock()
+        self.handler = newHandler
+        lock.unlock()
+    }
+
+    func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]?,
+        timeoutSeconds: Double?
+    ) -> CommandResult {
+        lock.lock()
+        _calls.append(Call(executable: executable, arguments: arguments))
+        let h = handler
+        lock.unlock()
+        return h(executable, arguments)
+    }
+}
+
+final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
+    let rootDir: String
+    let homeDirectory: String
+    let currentUser: String = "testdev"
+    private let fm = FileManager.default
+
+    init() throws {
+        let base = NSTemporaryDirectory() + "yolomac-tests-\(UUID().uuidString)"
+        self.rootDir = base
+        self.homeDirectory = base + "/home"
+        try fm.createDirectory(atPath: homeDirectory, withIntermediateDirectories: true)
+    }
+
+    func cleanup() {
+        try? fm.removeItem(atPath: rootDir)
+    }
+
+    private func mapPath(_ path: String) -> String {
+        // Redirect absolute system paths (/etc, /Library, /Volumes, /tmp) inside sandbox root unless already inside rootDir.
+        if path.hasPrefix(rootDir) {
+            return path
+        }
+        return rootDir + "/sys" + path
+    }
+
+    func fileExists(atPath path: String) -> Bool {
+        fm.fileExists(atPath: mapPath(path))
+    }
+
+    func isDirectory(atPath path: String) -> Bool {
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: mapPath(path), isDirectory: &isDir)
+        return exists && isDir.boolValue
+    }
+
+    func isWritable(atPath path: String) -> Bool {
+        fm.isWritableFile(atPath: mapPath(path))
+    }
+
+    func readString(atPath path: String) throws -> String {
+        try String(contentsOfFile: mapPath(path), encoding: .utf8)
+    }
+
+    func readData(atPath path: String) throws -> Data {
+        try Data(contentsOf: URL(fileURLWithPath: mapPath(path)))
+    }
+
+    func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {
+        let mapped = mapPath(path)
+        let url = URL(fileURLWithPath: mapped)
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        if let perms = posixPermissions {
+            try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: mapped)
+        }
+    }
+
+    func writeData(_ data: Data, toPath path: String) throws {
+        let mapped = mapPath(path)
+        let url = URL(fileURLWithPath: mapped)
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+
+    func createDirectory(atPath path: String) throws {
+        try fm.createDirectory(atPath: mapPath(path), withIntermediateDirectories: true)
+    }
+
+    func removeItem(atPath path: String) throws {
+        let mapped = mapPath(path)
+        if fm.fileExists(atPath: mapped) {
+            try fm.removeItem(atPath: mapped)
+        }
+    }
+
+    func listDirectory(atPath path: String) -> [String] {
+        (try? fm.contentsOfDirectory(atPath: mapPath(path))) ?? []
+    }
+}

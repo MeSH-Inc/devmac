@@ -1,0 +1,315 @@
+import XCTest
+@testable import YoloMacCore
+
+final class EngineApplyRevertTests: XCTestCase {
+    private let sampleHardware = HardwareProfile(
+        performanceCores: 8,
+        efficiencyCores: 4,
+        totalCores: 12,
+        memoryGiB: 32,
+        architecture: "arm64",
+        macOSVersion: "26.7.4"
+    )
+
+    private func makeAPFSPlist(mountPoint: String, name: String) -> String {
+        let dict: [String: Any] = [
+            "MountPoint": mountPoint,
+            "VolumeName": name,
+            "FilesystemName": "APFS",
+            "Internal": false,
+            "WritableVolume": true,
+            "APFSContainerFree": NSNumber(value: Int64(300) * 1024 * 1024 * 1024),
+            "APFSContainerSize": NSNumber(value: Int64(1000) * 1024 * 1024 * 1024),
+        ]
+        let data = try! PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        return String(data: data, encoding: .utf8)!
+    }
+
+    func testDryRunNeverMutatesFilesystemOrWritesReceipt() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let originalZshrc = "export EDITOR=vim\n"
+        try fs.writeString(originalZshrc, toPath: fs.expandTilde("~/.zshrc"))
+        try fs.createDirectory(atPath: fs.expandTilde("~/.cache"))
+
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/which", args == ["git"] { return CommandResult(exitCode: 0, stdout: "/usr/bin/git\n", stderr: "") }
+            if exe == "/usr/bin/defaults", args.first == "read" { return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist") }
+            if exe == "/usr/bin/git", args.contains("--get") { return CommandResult(exitCode: 1, stdout: "", stderr: "") }
+            if exe == "/usr/bin/tmutil", args.first == "isexcluded" { return CommandResult(exitCode: 0, stdout: "[Included] path\n", stderr: "") }
+            if exe == "/bin/launchctl", args == ["limit", "maxfiles"] { return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "") }
+            if exe == "/usr/sbin/DevToolsSecurity" { return CommandResult(exitCode: 0, stdout: "Developer mode is currently disabled.\n", stderr: "") }
+            if exe == "/usr/sbin/dseditgroup" { return CommandResult(exitCode: 0, stdout: "no testdev is NOT a member of _developer\n", stderr: "") }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
+        let summary = try YoloMacEngine.apply(context: ctx, dryRun: true)
+
+        XCTAssertTrue(summary.dryRun)
+        XCTAssertNil(summary.receiptPath)
+        XCTAssertFalse(fs.isDirectory(atPath: fs.expandTilde("~/DevBuild.noindex")))
+        XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/latest-receipt.json")))
+        // Verify no mutating defaults/git/sudo commands were executed
+        XCTAssertFalse(runner.calls.contains(where: { $0.executable == "/usr/bin/sudo" }))
+        XCTAssertFalse(runner.calls.contains(where: { $0.executable == "/usr/bin/defaults" && $0.arguments.first == "write" }))
+    }
+
+    func testApplyAndFullRevertRoundTripRestoresExactOriginalState() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+
+        let originalZshrc = "# My custom zshrc\nexport FOO=bar\n"
+        try fs.writeString(originalZshrc, toPath: fs.expandTilde("~/.zshrc"))
+        try fs.createDirectory(atPath: fs.expandTilde("~/.cache"))
+        try fs.writeString("# template\n#auth sufficient pam_tid.so\n", toPath: TouchIDSudoRule.sudoTemplatePath)
+
+        // Track mutable mocked system state for defaults & git
+        var defaultsStore: [String: String] = [:]
+        var gitStore: [String: String] = [:]
+        var tmExcluded: Set<String> = []
+        var devToolsEnabled = false
+
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/which" {
+                if args == ["git"] { return CommandResult(exitCode: 0, stdout: "/usr/bin/git\n", stderr: "") }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "")
+            }
+            if exe == "/usr/bin/defaults" {
+                if args.count >= 3, args[0] == "read" {
+                    let key = "\(args[1])::\(args[2])"
+                    if let v = defaultsStore[key] { return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "") }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "not found")
+                }
+                if args.count >= 5, args[0] == "write" {
+                    defaultsStore["\(args[1])::\(args[2])"] = args[4]
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                if args.count >= 3, args[0] == "delete" {
+                    defaultsStore.removeValue(forKey: "\(args[1])::\(args[2])")
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+            }
+            if exe == "/usr/bin/git" {
+                if args.count == 4, args[2] == "--get" {
+                    if let v = gitStore[args[3]] { return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "") }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "")
+                }
+                if args.count == 4, args[2] == "--unset" {
+                    gitStore.removeValue(forKey: args[3])
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                if args.count == 4, args[1] == "--global" {
+                    gitStore[args[2]] = args[3]
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+            }
+            if exe == "/usr/bin/tmutil" {
+                if args.count == 2, args[0] == "isexcluded" {
+                    return CommandResult(exitCode: 0, stdout: tmExcluded.contains(args[1]) ? "[Excluded] \(args[1])\n" : "[Included] \(args[1])\n", stderr: "")
+                }
+                if args.count == 2, args[0] == "addexclusion" {
+                    tmExcluded.insert(args[1])
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                if args.count == 2, args[0] == "removeexclusion" {
+                    tmExcluded.remove(args[1])
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+            }
+            if exe == "/usr/sbin/DevToolsSecurity" {
+                return CommandResult(exitCode: 0, stdout: devToolsEnabled ? "Developer mode is currently enabled.\n" : "Developer mode is currently disabled.\n", stderr: "")
+            }
+            if exe == "/usr/bin/sudo", args.first == "/usr/sbin/DevToolsSecurity" {
+                devToolsEnabled = args.contains("-enable")
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if exe == "/usr/sbin/dseditgroup" {
+                return CommandResult(exitCode: 0, stdout: "yes testdev is a member of _developer\n", stderr: "")
+            }
+            if exe == "/bin/launchctl", args == ["limit", "maxfiles"] {
+                return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
+        let applied = try YoloMacEngine.apply(context: ctx, dryRun: false)
+
+        let receiptPath = try XCTUnwrap(applied.receiptPath)
+        XCTAssertTrue(fs.fileExists(atPath: receiptPath))
+        XCTAssertTrue(fs.isDirectory(atPath: fs.expandTilde("~/DevBuild.noindex")))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.zshrc")).contains("yolomac:shell"))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")).contains("HOMEBREW_NO_AUTO_UPDATE=1"))
+        XCTAssertEqual(defaultsStore["com.apple.CrashReporter::DialogType"], "none")
+        XCTAssertEqual(gitStore["core.fsmonitor"], "true")
+        XCTAssertTrue(devToolsEnabled)
+        XCTAssertTrue(tmExcluded.contains(fs.expandTilde("~/.cache")))
+
+        // Now revert via saved receipt!
+        let store = ReceiptStore(fs: fs)
+        let loaded = try store.loadLatest()
+        let reverted = YoloMacEngine.revert(receipt: loaded, fs: fs, runner: runner, allowSudo: true, dryRun: false)
+
+        XCTAssertFalse(reverted.outcomes.contains(where: { $0.status == .failed }))
+        XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")))
+        XCTAssertFalse(fs.isDirectory(atPath: fs.expandTilde("~/DevBuild.noindex")))
+        XCTAssertNil(defaultsStore["com.apple.CrashReporter::DialogType"])
+        XCTAssertNil(gitStore["core.fsmonitor"])
+        XCTAssertFalse(devToolsEnabled)
+        XCTAssertFalse(tmExcluded.contains(fs.expandTilde("~/.cache")))
+    }
+
+    func testRustExternalAPFSWithCargo199AndSccachePlusConflictProtection() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        try fs.createDirectory(atPath: "/Volumes/DevSSD")
+
+        let apfsPlist = makeAPFSPlist(mountPoint: "/Volumes/DevSSD", name: "DevSSD")
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", "/Volumes/DevSSD"] {
+                return CommandResult(exitCode: 0, stdout: apfsPlist, stderr: "")
+            }
+            if exe == "cargo", args == ["--version"] {
+                return CommandResult(exitCode: 0, stdout: "cargo 1.99.1 (5f94df478 2026-08-27)\n", stderr: "")
+            }
+            if exe == "/usr/bin/which", args == ["sccache"] {
+                return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/sccache\n", stderr: "")
+            }
+            if exe == "/usr/bin/which", args == ["cargo-nextest"] {
+                return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/cargo-nextest\n", stderr: "")
+            }
+            if exe == "/usr/bin/mdutil", args == ["-s", "/Volumes/DevSSD"] {
+                return CommandResult(exitCode: 0, stdout: "/Volumes/DevSSD:\n\tIndexing enabled.\n", stderr: "")
+            }
+            if exe == "/usr/bin/tmutil", args == ["isexcluded", "/Volumes/DevSSD"] {
+                return CommandResult(exitCode: 0, stdout: "[Included] /Volumes/DevSSD\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let rustOpts = RustOptions(
+            enabled: true,
+            externalVolumePath: "/Volumes/DevSSD",
+            routingMode: .auto,
+            cacheBackend: .sccache,
+            ssdFriendlyDebugProfile: true,
+            agenticConcurrency: true
+        )
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard, rustOptions: rustOpts)
+        let result = try YoloMacEngine.apply(
+            context: ctx,
+            dryRun: false,
+            onlyIDs: ["rust.ext-volume-prep", "rust.cargo-config", "rust.cache-env", "rust.tooling-audit"]
+        )
+
+        XCTAssertFalse(result.outcomes.contains(where: { $0.status == .failed }))
+        XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/yolomac-build.noindex"))
+        XCTAssertTrue(fs.isDirectory(atPath: "/Volumes/DevSSD/yolomac-cache.noindex"))
+
+        let cargoToml = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
+        XCTAssertTrue(cargoToml.contains("build-dir = \"/Volumes/DevSSD/yolomac-build.noindex/{workspace-path-hash}\""))
+        XCTAssertTrue(cargoToml.contains("rustc-wrapper = \"/opt/homebrew/bin/sccache\""))
+        XCTAssertTrue(cargoToml.contains("auto-clean-frequency = \"1 day\""))
+        XCTAssertTrue(cargoToml.contains("split-debuginfo = \"unpacked\""))
+        XCTAssertTrue(cargoToml.contains("debug = \"line-tables-only\""))
+
+        // Verify stable-TMPDIR sccache LaunchAgent was written
+        let agentPath = fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)
+        let agentPlist = try fs.readString(atPath: agentPath)
+        XCTAssertTrue(agentPlist.contains("<key>TMPDIR</key>"))
+        XCTAssertTrue(agentPlist.contains("/Volumes/DevSSD/yolomac-cache.noindex/sccache"))
+
+        // Verify revert removes everything cleanly
+        let receipt = try ReceiptStore(fs: fs).loadLatest()
+        let rev = YoloMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: true, dryRun: false)
+        XCTAssertFalse(rev.outcomes.contains(where: { $0.status == .failed }))
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.cargo/config.toml")))
+        XCTAssertFalse(fs.fileExists(atPath: agentPath))
+
+        // Now verify TOML duplicate-table protection preserves user's existing ~/.cargo/config.toml!
+        let userCargo = "[build]\njobs = 3\n"
+        try fs.writeString(userCargo, toPath: fs.expandTilde("~/.cargo/config.toml"))
+        let protected = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config"])
+        XCTAssertEqual(protected.outcomes.first?.status, .warning)
+        XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")), userCargo)
+        XCTAssertTrue(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/cargo-recommended.toml")))
+    }
+
+    func testBootSpotlightNeverRunsWithoutExplicitOptInEvenInYoloProfile() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let runner = MockCommandRunner()
+
+        let yoloCtx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .yolo)
+        let selected = RuleRegistry.selectRules(profile: .yolo, rustEnabled: false, explicitOptIns: yoloCtx.explicitOptIns)
+        XCTAssertFalse(selected.contains(where: { $0.metadata.id == "spotlight.global-disable" }))
+
+        let explicitSelected = RuleRegistry.selectRules(profile: .yolo, rustEnabled: false, explicitOptIns: ["spotlight.global-disable"])
+        XCTAssertTrue(explicitSelected.contains(where: { $0.metadata.id == "spotlight.global-disable" }))
+    }
+
+    func testOlderCargoFallsBackToWorkspaceWrapperAndOmitsMissingCacheBinary() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        try fs.createDirectory(atPath: "/Volumes/DevSSD")
+
+        let apfsPlist = makeAPFSPlist(mountPoint: "/Volumes/DevSSD", name: "DevSSD")
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", "/Volumes/DevSSD"] {
+                return CommandResult(exitCode: 0, stdout: apfsPlist, stderr: "")
+            }
+            if exe == "cargo", args == ["--version"] {
+                return CommandResult(exitCode: 0, stdout: "cargo 1.86.0 (abc 2025-04-01)\n", stderr: "")
+            }
+            if exe == "/usr/bin/which", args == ["kache"] {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let rustOpts = RustOptions(
+            enabled: true,
+            externalVolumePath: "/Volumes/DevSSD",
+            routingMode: .auto,
+            cacheBackend: .kache,
+            ssdFriendlyDebugProfile: false,
+            agenticConcurrency: true
+        )
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard, rustOptions: rustOpts)
+        let result = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config", "rust.cache-env"])
+
+        XCTAssertFalse(result.outcomes.contains(where: { $0.status == .failed }))
+        let cargoToml = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
+        // Missing `kache` must NOT write a broken rustc-wrapper line
+        XCTAssertFalse(cargoToml.contains("rustc-wrapper"))
+        // Older Cargo < 1.91 installs per-workspace wrapper instead of build-dir
+        XCTAssertFalse(cargoToml.contains("build-dir"))
+        let wrapperPath = fs.expandTilde("~/.local/bin/yolomac-cargo")
+        XCTAssertTrue(fs.fileExists(atPath: wrapperPath))
+        let wrapperScript = try fs.readString(atPath: wrapperPath)
+        XCTAssertTrue(wrapperScript.contains("/Volumes/DevSSD"))
+        // KACHE_DIR set in shell env without sccache LaunchAgent
+        let envZsh = try fs.readString(atPath: fs.expandTilde("~/.config/yolomac/env.zsh"))
+        XCTAssertTrue(envZsh.contains("export KACHE_DIR=\"/Volumes/DevSSD/yolomac-cache.noindex/kache\""))
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde(RustCacheEnvAndDaemonRule.sccacheAgentRelPath)))
+    }
+
+    func testAppDetectorReadsRealInfoPlistBundleID() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let appDir = "/Applications/Cursor.app"
+        let infoDict: [String: Any] = ["CFBundleIdentifier": "com.cursor.real.bundleid"]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: infoDict, format: .xml, options: 0)
+        try fs.createDirectory(atPath: "\(appDir)/Contents")
+        try fs.writeData(plistData, toPath: "\(appDir)/Contents/Info.plist")
+
+        let detected = AppDetector.detectInstalledApps(fs: fs, runner: MockCommandRunner { _, _ in CommandResult(exitCode: 1, stdout: "", stderr: "") })
+        let cursor = try XCTUnwrap(detected.first(where: { $0.name == "Cursor" }))
+        XCTAssertEqual(cursor.bundleID, "com.cursor.real.bundleid")
+    }
+}
