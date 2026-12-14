@@ -218,20 +218,7 @@ func runMain() -> Int32 {
             fputs("Usage: yolomac awake -- <command> [args...]\n", stderr)
             return 2
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        process.arguments = ["-dims", "--"] + invocation.positionalArgs
-        process.standardInput = FileHandle.standardInput
-        process.standardOutput = FileHandle.standardOutput
-        process.standardError = FileHandle.standardError
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus
-        } catch {
-            fputs("Failed to launch caffeinate: \(error.localizedDescription)\n", stderr)
-            return 1
-        }
+        return LiveCommandRunner.runForeground("/usr/bin/caffeinate", arguments: ["-dims", "--"] + invocation.positionalArgs)
 
     case .help, .version:
         return 0

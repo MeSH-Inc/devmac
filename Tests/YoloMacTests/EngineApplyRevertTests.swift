@@ -388,4 +388,14 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
         XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")))
     }
+
+    func testForegroundSpawnPreservesParentProcessGroupForTTYAuth() throws {
+        let tmpOut = NSTemporaryDirectory() + "yolomac-pgid-\(UUID().uuidString).txt"
+        defer { try? FileManager.default.removeItem(atPath: tmpOut) }
+        let script = "import os; open(\(String(reflecting: tmpOut)), 'w').write(str(os.getpgrp()))"
+        let exitCode = LiveCommandRunner.runForeground("/usr/bin/python3", arguments: ["-c", script])
+        XCTAssertEqual(exitCode, 0)
+        let childPgid = Int32(try String(contentsOfFile: tmpOut, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertEqual(childPgid, getpgrp())
+    }
 }

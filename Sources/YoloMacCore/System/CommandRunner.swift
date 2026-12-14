@@ -67,21 +67,45 @@ public final class LiveCommandRunner: CommandRunner, @unchecked Sendable {
         if run("/usr/bin/sudo", arguments: ["-n", "true"], environment: nil, timeoutSeconds: 5.0).succeeded {
             return true
         }
-        // Run `sudo -v` with inherited terminal stdio (no pipes, no timeout) so
-        // macOS renders the real Password / Touch ID prompt directly to the user's TTY.
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = ["-v"]
-        process.standardInput = FileHandle.standardInput
-        process.standardOutput = FileHandle.standardOutput
-        process.standardError = FileHandle.standardError
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
+        // IMPORTANT: Foundation.Process on macOS unconditionally sets POSIX_SPAWN_SETPGROUP,
+        // moving the child into a background process group where sudo's tcsetattr(/dev/tty, ~ECHO)
+        // triggers SIGTTOU and stops sudo with visible echoed input.
+        // Using Darwin.posix_spawn without POSIX_SPAWN_SETPGROUP preserves our foreground pgid
+        // so sudo can toggle terminal echo and read the password / Touch ID cleanly.
+        return Self.runForeground("/usr/bin/sudo", arguments: ["-v"]) == 0
+    }
+
+    /// Spawns an interactive command in the caller's own foreground process group
+    /// (preserving controlling TTY ownership for sudo password prompts and interactive tools).
+    public static func runForeground(_ executable: String, arguments: [String]) -> Int32 {
+        let argv = [executable] + arguments
+        var cArgs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
+        defer {
+            for ptr in cArgs where ptr != nil {
+                free(ptr)
+            }
         }
+
+        var pid: pid_t = 0
+        let spawnStatus = posix_spawn(&pid, executable, nil, nil, &cArgs, environ)
+        guard spawnStatus == 0 else {
+            return 127
+        }
+
+        var waitStatus: Int32 = 0
+        while true {
+            let waited = waitpid(pid, &waitStatus, 0)
+            if waited == -1 && errno == EINTR {
+                continue
+            }
+            break
+        }
+
+        let signalNum = waitStatus & 0x7f
+        if signalNum == 0 {
+            return (waitStatus >> 8) & 0xff
+        }
+        return 128 + signalNum
     }
 
     public func run(
