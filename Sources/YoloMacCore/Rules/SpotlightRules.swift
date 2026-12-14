@@ -85,7 +85,7 @@ public struct SpotlightPrivacyGuideRule: SettingRule {
             metadata: metadata,
             status: .guidedRequired,
             detail: detail,
-            remediation: "Open System Settings > Spotlight > Search Privacy and add the listed folders.",
+            remediation: "Run `yolomac open-panes spotlight --copy` (in the folder picker press Cmd+Shift+. to show dotfiles or Cmd+Shift+G to paste hidden paths like ~/.cargo).",
             guidedURLs: [Self.settingsURL],
             suggestedItems: detected
         )
@@ -98,7 +98,7 @@ public struct SpotlightPrivacyGuideRule: SettingRule {
             ruleID: metadata.id,
             title: metadata.title,
             status: .guided,
-            detail: "Add these \(detected.count) detected dev/cache directories under System Settings > Spotlight > Search Privacy (do NOT use deprecated .metadata_never_index or edit VolumeConfiguration.plist directly).",
+            detail: "Add these \(detected.count) detected dev/cache directories under System Settings > Spotlight > Search Privacy (tip: press Cmd+Shift+. or Cmd+Shift+G in the file dialog for hidden paths like ~/.cargo; or run `yolomac open-panes spotlight --copy`).",
             commands: ["open \"\(Self.settingsURL)\""],
             guidedURLs: [Self.settingsURL],
             suggestedItems: detected

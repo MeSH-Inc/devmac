@@ -44,6 +44,11 @@ public struct StateReceipt: Codable, Sendable, Equatable {
     public let macOSVersion: String
     public let backupDirectory: String
     public let records: [RevertRecord]
+    public var revertedAtISO8601: String?
+
+    public var isReverted: Bool {
+        revertedAtISO8601 != nil
+    }
 
     public init(
         id: String,
@@ -51,7 +56,8 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         profile: Profile,
         macOSVersion: String,
         backupDirectory: String,
-        records: [RevertRecord]
+        records: [RevertRecord],
+        revertedAtISO8601: String? = nil
     ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.id = id
@@ -60,5 +66,6 @@ public struct StateReceipt: Codable, Sendable, Equatable {
         self.macOSVersion = macOSVersion
         self.backupDirectory = backupDirectory
         self.records = records
+        self.revertedAtISO8601 = revertedAtISO8601
     }
 }

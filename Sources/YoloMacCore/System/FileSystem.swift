@@ -3,6 +3,8 @@ import Foundation
 public protocol FileSystemProviding: Sendable {
     var homeDirectory: String { get }
     var currentUser: String { get }
+    var loginShellPath: String { get }
+    func environmentVariable(_ name: String) -> String?
     func fileExists(atPath path: String) -> Bool
     func isDirectory(atPath path: String) -> Bool
     func isWritable(atPath path: String) -> Bool
@@ -10,12 +12,16 @@ public protocol FileSystemProviding: Sendable {
     func readData(atPath path: String) throws -> Data
     func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws
     func writeData(_ data: Data, toPath path: String) throws
-    func createDirectory(atPath path: String) throws
+    func createDirectory(atPath path: String, posixPermissions: Int?) throws
     func removeItem(atPath path: String) throws
     func listDirectory(atPath path: String) -> [String]
 }
 
 public extension FileSystemProviding {
+    var loginShellPath: String { "/bin/zsh" }
+
+    func environmentVariable(_ name: String) -> String? { nil }
+
     func expandTilde(_ path: String) -> String {
         if path == "~" { return homeDirectory }
         if path.hasPrefix("~/") {
@@ -27,18 +33,29 @@ public extension FileSystemProviding {
     func writeString(_ content: String, toPath path: String) throws {
         try writeString(content, toPath: path, posixPermissions: nil)
     }
+
+    func createDirectory(atPath path: String) throws {
+        try createDirectory(atPath: path, posixPermissions: nil)
+    }
 }
 
 public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
     public let homeDirectory: String
     public let currentUser: String
+    public let loginShellPath: String
 
     public init(
         homeDirectory: String = NSHomeDirectory(),
-        currentUser: String = NSUserName()
+        currentUser: String = NSUserName(),
+        loginShellPath: String = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
     ) {
         self.homeDirectory = homeDirectory
         self.currentUser = currentUser
+        self.loginShellPath = loginShellPath
+    }
+
+    public func environmentVariable(_ name: String) -> String? {
+        ProcessInfo.processInfo.environment[name]
     }
 
     public func fileExists(atPath path: String) -> Bool {
@@ -84,8 +101,11 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
         try data.write(to: url, options: .atomic)
     }
 
-    public func createDirectory(atPath path: String) throws {
+    public func createDirectory(atPath path: String, posixPermissions: Int?) throws {
         try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        if let perms = posixPermissions {
+            try FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: path)
+        }
     }
 
     public func removeItem(atPath path: String) throws {

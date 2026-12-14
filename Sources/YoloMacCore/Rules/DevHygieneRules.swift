@@ -26,9 +26,22 @@ public struct GitMacOSPerfRule: SettingRule {
         return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func hasRealGit(runner: CommandRunner) -> Bool {
+        guard let gitPath = runner.which("git") else { return false }
+        // On a fresh Mac without Xcode CLT, /usr/bin/git is an Apple shim that triggers a GUI install dialog.
+        if gitPath == "/usr/bin/git" {
+            return XcodeCLTRule.isInstalled(runner: runner)
+        }
+        return true
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
-        guard context.runner.which("git") != nil else {
-            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "git is not installed yet.")
+        guard hasRealGit(runner: context.runner) else {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .notApplicable,
+                detail: "git is not installed yet (install Xcode Command Line Tools via `xcode-select --install` first)."
+            )
         }
         var missing: [String] = []
         for entry in keys {
@@ -48,8 +61,8 @@ public struct GitMacOSPerfRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        guard context.runner.which("git") != nil else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "git not found on PATH.")
+        guard hasRealGit(runner: context.runner) else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "git / Xcode Command Line Tools not installed yet (`xcode-select --install`).")
         }
         var pending: [(key: String, value: String, prior: String?)] = []
         for entry in keys {
@@ -95,18 +108,21 @@ public struct HomebrewAgentEnvRule: SettingRule {
     public init() {}
 
     public func audit(context: SettingContext) -> AuditReportItem {
-        if RuleHelpers.shellEnvContains(section: "homebrew", expectedSubstring: "HOMEBREW_NO_AUTO_UPDATE=1", context: context) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent-friendly Homebrew env vars configured in ~/.config/yolomac/env.zsh.")
+        if RuleHelpers.isEnvConfigured(varName: "HOMEBREW_NO_AUTO_UPDATE", expectedSubstring: "1", section: "homebrew", context: context) {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "Agent-friendly Homebrew env vars (HOMEBREW_NO_AUTO_UPDATE=1) are active.")
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "HOMEBREW_NO_AUTO_UPDATE=1 is not configured in yolomac shell env.",
+            detail: "HOMEBREW_NO_AUTO_UPDATE=1 is not configured.",
             remediation: "Run `yolomac apply --profile agentic`."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Agent-friendly Homebrew env vars are already configured.")
+        }
         let body = """
         export HOMEBREW_NO_AUTO_UPDATE=1
         export HOMEBREW_NO_ANALYTICS=1
@@ -122,13 +138,13 @@ public struct HomebrewAgentEnvRule: SettingRule {
                 records: &records
             )
             if !changed {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured in ~/.config/yolomac/env.zsh.")
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured in \(context.shellEnvFile).")
             }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: dryRun ? .wouldApply : .applied,
-                detail: dryRun ? "Would write Homebrew agent env vars to ~/.config/yolomac/env.zsh." : "Configured Homebrew agent env vars in ~/.config/yolomac/env.zsh.",
+                detail: dryRun ? "Would write Homebrew agent env vars to \(context.shellEnvFile)." : "Configured Homebrew agent env vars in \(context.shellEnvFile).",
                 commands: ["export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1"]
             )
         } catch {

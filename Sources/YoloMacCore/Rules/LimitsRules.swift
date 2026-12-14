@@ -138,14 +138,14 @@ public struct MaxFilesLimitRule: SettingRule {
             )
         }
 
-        let tempPath = "/tmp/yolomac-maxfiles-\(UUID().uuidString).plist"
         do {
-            try context.fs.writeString(Self.plistContent() + "\n", toPath: tempPath)
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "maxfiles", content: Self.plistContent() + "\n", context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
             let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
-            try? context.fs.removeItem(atPath: tempPath)
             guard install.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
             }
+            _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             _ = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
             _ = context.runner.runSudo("/bin/launchctl", ["limit", "maxfiles", "\(Self.softLimit)", "\(Self.hardLimit)"])
             records.append(RevertRecord(

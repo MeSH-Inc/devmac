@@ -462,8 +462,21 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
 
     public init() {}
 
-    public static func renderSccacheAgentPlist(sccacheBinary: String, cacheDir: String, cacheSizeGiB: Int) -> String {
-        """
+    public static func renderSccacheAgentPlist(
+        sccacheBinary: String,
+        cacheDir: String,
+        cacheSizeGiB: Int,
+        privateTmpDir: String,
+        baseDirs: String? = nil
+    ) -> String {
+        var extraEnv = ""
+        if let base = baseDirs, !base.isEmpty {
+            extraEnv = """
+                    <key>SCCACHE_BASEDIRS</key>
+                    <string>\(base)</string>
+            """
+        }
+        return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
@@ -478,19 +491,35 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
             <key>EnvironmentVariables</key>
             <dict>
                 <key>TMPDIR</key>
-                <string>/tmp</string>
+                <string>\(privateTmpDir)</string>
                 <key>SCCACHE_DIR</key>
                 <string>\(cacheDir)</string>
                 <key>SCCACHE_CACHE_SIZE</key>
                 <string>\(cacheSizeGiB)G</string>
                 <key>SCCACHE_IDLE_TIMEOUT</key>
                 <string>0</string>
+        \(extraEnv)
             </dict>
             <key>RunAtLoad</key>
             <true/>
         </dict>
         </plist>
         """
+    }
+
+    /// Reads `size = <bytes>` from `~/Library/Application Support/Mozilla.sccache/config` if present.
+    public static func readMozillaSccacheConfigSizeBytes(fs: FileSystemProviding) -> Int64? {
+        let configPath = fs.expandTilde("~/Library/Application Support/Mozilla.sccache/config")
+        guard let content = try? fs.readString(atPath: configPath) else { return nil }
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("size"), let eq = line.firstIndex(of: "=") else { continue }
+            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let bytes = Int64(val) {
+                return bytes
+            }
+        }
+        return nil
     }
 
     private func computeCacheRootAndSize(context: SettingContext) -> (cacheDir: String, sizeGiB: Int) {
@@ -509,6 +538,21 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Rust compiler cache not enabled.")
         }
         let (cacheDir, sizeGiB) = computeCacheRootAndSize(context: context)
+        if context.rustOptions.cacheBackend == .sccache,
+           let mozillaSize = Self.readMozillaSccacheConfigSizeBytes(fs: context.fs) {
+            let mozillaGiB = Int(mozillaSize / (1024 * 1024 * 1024))
+            if mozillaGiB < sizeGiB {
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "Existing ~/Library/Application Support/Mozilla.sccache/config caps sccache at \(mozillaGiB) GiB (recommended: \(sizeGiB) GiB).",
+                    remediation: "Increase `size` in ~/Library/Application Support/Mozilla.sccache/config and restart `sccache --stop-server`."
+                )
+            }
+            if RuleHelpers.isEnvConfigured(varName: "SCCACHE_BASEDIRS", expectedSubstring: "/", section: "rust-cache", context: context) {
+                return AuditReportItem(metadata: metadata, status: .configured, detail: "sccache configured via Mozilla.sccache/config (\(mozillaGiB) GiB) with SCCACHE_BASEDIRS active.")
+            }
+        }
         let configuredEnv = RuleHelpers.shellEnvContains(section: "rust-cache", expectedSubstring: cacheDir, context: context)
         if configuredEnv {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Rust cache (\(context.rustOptions.cacheBackend.rawValue)) configured at \(cacheDir) (\(sizeGiB)G).")
@@ -526,14 +570,21 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Rust compiler cache not enabled.")
         }
         let (cacheDir, sizeGiB) = computeCacheRootAndSize(context: context)
+        let workspaceRoots = AppDetector.detectWorkspaceRoots(fs: context.fs)
+        let baseDirs = workspaceRoots.isEmpty ? nil : workspaceRoots.joined(separator: ",")
+        let privateTmpDir = context.fs.expandTilde("~/Library/Caches/yolomac-tmp")
         let envBody: String
         switch context.rustOptions.cacheBackend {
         case .sccache:
-            envBody = """
-            export SCCACHE_DIR="\(cacheDir)"
-            export SCCACHE_CACHE_SIZE="\(sizeGiB)G"
-            export SCCACHE_IDLE_TIMEOUT="600"
-            """
+            var sccacheLines = [
+                "export SCCACHE_DIR=\"\(cacheDir)\"",
+                "export SCCACHE_CACHE_SIZE=\"\(sizeGiB)G\"",
+                "export SCCACHE_IDLE_TIMEOUT=\"600\"",
+            ]
+            if let base = baseDirs {
+                sccacheLines.append("export SCCACHE_BASEDIRS=\"\(base)\"")
+            }
+            envBody = sccacheLines.joined(separator: "\n")
         case .kache:
             envBody = """
             export KACHE_DIR="\(cacheDir)"
@@ -549,7 +600,7 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
         let agentPath = context.fs.expandTilde(Self.sccacheAgentRelPath)
         let sccacheBin = context.rustOptions.cacheBackend == .sccache ? context.runner.which("sccache") : nil
 
-        var cmds = ["Configure rust-cache env in ~/.config/yolomac/env.zsh (\(cacheDir))"]
+        var cmds = ["Configure rust-cache env in \(context.shellEnvFile) (\(cacheDir))"]
         if sccacheBin != nil {
             cmds.append("Install stable-TMPDIR sccache LaunchAgent at \(agentPath)")
         }
@@ -576,7 +627,14 @@ public struct RustCacheEnvAndDaemonRule: SettingRule {
             )
 
             if let bin = sccacheBin {
-                let plist = Self.renderSccacheAgentPlist(sccacheBinary: bin, cacheDir: cacheDir, cacheSizeGiB: sizeGiB)
+                try context.fs.createDirectory(atPath: privateTmpDir, posixPermissions: 0o700)
+                let plist = Self.renderSccacheAgentPlist(
+                    sccacheBinary: bin,
+                    cacheDir: cacheDir,
+                    cacheSizeGiB: sizeGiB,
+                    privateTmpDir: privateTmpDir,
+                    baseDirs: baseDirs
+                )
                 try RuleHelpers.snapshotFileForRevert(
                     ruleID: metadata.id,
                     path: agentPath,
@@ -703,5 +761,120 @@ public struct RustToolingAuditRule: SettingRule {
             detail: item.detail,
             suggestedItems: item.suggestedItems
         )
+    }
+}
+
+/// Laptop ergonomics: inspect Rust external-SSD routing state, and pause/resume external `build-dir`
+/// when unplugging an external APFS drive on the road.
+public struct RustExternalStatus: Codable, Sendable, Equatable {
+    public let cargoVersion: String?
+    public let cargoConfigPath: String
+    public let activeBuildDir: String?
+    public let pausedExternalBuildDir: String?
+    public let externalVolumeMounted: Bool?
+    public let sccacheStats: String?
+}
+
+public enum RustExternalManager {
+    private static func pausedStatePath(fs: FileSystemProviding) -> String {
+        fs.expandTilde("~/.config/yolomac/rust-paused-build-dir.txt")
+    }
+
+    public static func extractBuildDirLine(from cargoToml: String) -> String? {
+        for rawLine in cargoToml.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("build-dir"), let firstQuote = trimmed.firstIndex(of: "\""),
+               let lastQuote = trimmed.lastIndex(of: "\""), firstQuote < lastQuote {
+                return String(trimmed[trimmed.index(after: firstQuote)..<lastQuote])
+            }
+        }
+        return nil
+    }
+
+    public static func status(fs: FileSystemProviding, runner: CommandRunner) -> RustExternalStatus {
+        let cargoVer = RustCargoConfigRule.detectCargoVersion(runner: runner).map { "\($0.major).\($0.minor).\($0.patch)" }
+        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        let toml = (try? fs.readString(atPath: cargoPath)) ?? ""
+        let activeBuildDir = extractBuildDirLine(from: toml)
+        let paused = (try? fs.readString(atPath: pausedStatePath(fs: fs)))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pausedVal = (paused?.isEmpty == false) ? paused : nil
+
+        var mounted: Bool? = nil
+        if let dir = activeBuildDir ?? pausedVal, dir.hasPrefix("/Volumes/") {
+            let comps = dir.split(separator: "/")
+            if comps.count >= 2 {
+                let volPath = "/Volumes/\(comps[1])"
+                mounted = fs.isDirectory(atPath: volPath)
+            }
+        }
+
+        var sccacheOut: String? = nil
+        if runner.which("sccache") != nil {
+            let res = runner.run("sccache", ["--show-stats"])
+            if res.succeeded {
+                let lines = res.stdout.components(separatedBy: .newlines).filter {
+                    $0.contains("Cache location") || $0.contains("Cache size") || $0.contains("Max cache size")
+                        || $0.contains("Base directories") || $0.contains("Cache hits") || $0.contains("Compile requests")
+                }
+                sccacheOut = lines.joined(separator: "\n")
+            }
+        }
+
+        return RustExternalStatus(
+            cargoVersion: cargoVer,
+            cargoConfigPath: cargoPath,
+            activeBuildDir: activeBuildDir,
+            pausedExternalBuildDir: pausedVal,
+            externalVolumeMounted: mounted,
+            sccacheStats: sccacheOut
+        )
+    }
+
+    /// Temporarily switches external `/Volumes/...` `build-dir` in `~/.cargo/config.toml`
+    /// to Spotlight-skipped local `~/DevBuild.noindex/cargo/{workspace-path-hash}` while unplugged.
+    public static func pauseExternalBuildDir(fs: FileSystemProviding, dryRun: Bool) throws -> String {
+        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        guard let toml = try? fs.readString(atPath: cargoPath),
+              let active = extractBuildDirLine(from: toml),
+              active.hasPrefix("/Volumes/") else {
+            return "No active external /Volumes/... build-dir found in \(cargoPath)."
+        }
+        let localFallback = fs.expandTilde("~/DevBuild.noindex/cargo/{workspace-path-hash}")
+        if dryRun {
+            return "Would pause external build-dir '\(active)' and switch to '\(localFallback)'."
+        }
+        try fs.createDirectory(atPath: fs.expandTilde("~/DevBuild.noindex/cargo"))
+        try fs.writeString(active + "\n", toPath: pausedStatePath(fs: fs))
+        let updated = toml.replacingOccurrences(of: "build-dir = \"\(active)\"", with: "build-dir = \"\(localFallback)\"")
+        try fs.writeString(updated, toPath: cargoPath)
+        return "Paused external build-dir '\(active)' -> local '\(localFallback)'. Run `yolomac rust resume` when reconnected."
+    }
+
+    /// Restores a previously paused external `/Volumes/...` `build-dir`.
+    public static func resumeExternalBuildDir(fs: FileSystemProviding, dryRun: Bool) throws -> String {
+        let stateFile = pausedStatePath(fs: fs)
+        guard let saved = (try? fs.readString(atPath: stateFile))?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !saved.isEmpty else {
+            return "No paused external build-dir state found."
+        }
+        let comps = saved.split(separator: "/")
+        if comps.count >= 2 {
+            let volPath = "/Volumes/\(comps[1])"
+            if !fs.isDirectory(atPath: volPath) {
+                return "External volume \(volPath) is not mounted yet; mount it first before running `yolomac rust resume`."
+            }
+        }
+        let cargoPath = fs.expandTilde("~/.cargo/config.toml")
+        guard let toml = try? fs.readString(atPath: cargoPath),
+              let current = extractBuildDirLine(from: toml) else {
+            return "Could not find build-dir line in \(cargoPath) to restore."
+        }
+        if dryRun {
+            return "Would resume external build-dir '\(saved)' (replacing '\(current)')."
+        }
+        let updated = toml.replacingOccurrences(of: "build-dir = \"\(current)\"", with: "build-dir = \"\(saved)\"")
+        try fs.writeString(updated, toPath: cargoPath)
+        try? fs.removeItem(atPath: stateFile)
+        return "Resumed external build-dir '\(saved)'."
     }
 }

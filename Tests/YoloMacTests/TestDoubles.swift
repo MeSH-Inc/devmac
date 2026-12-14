@@ -62,6 +62,8 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     let rootDir: String
     let homeDirectory: String
     let currentUser: String = "testdev"
+    var loginShellPath: String = "/bin/zsh"
+    var envVars: [String: String] = [:]
     private let fm = FileManager.default
 
     init() throws {
@@ -69,6 +71,10 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         self.rootDir = base
         self.homeDirectory = base + "/home"
         try fm.createDirectory(atPath: homeDirectory, withIntermediateDirectories: true)
+    }
+
+    func environmentVariable(_ name: String) -> String? {
+        envVars[name]
     }
 
     func cleanup() {
@@ -122,8 +128,12 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
         try data.write(to: url, options: .atomic)
     }
 
-    func createDirectory(atPath path: String) throws {
-        try fm.createDirectory(atPath: mapPath(path), withIntermediateDirectories: true)
+    func createDirectory(atPath path: String, posixPermissions: Int?) throws {
+        let mapped = mapPath(path)
+        try fm.createDirectory(atPath: mapped, withIntermediateDirectories: true)
+        if let perms = posixPermissions {
+            try fm.setAttributes([.posixPermissions: perms], ofItemAtPath: mapped)
+        }
     }
 
     func removeItem(atPath path: String) throws {

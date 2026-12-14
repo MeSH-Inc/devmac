@@ -29,10 +29,18 @@ public enum AppDetector {
         ("Alacritty", "org.alacritty", ["/Applications/Alacritty.app", "~/Applications/Alacritty.app"], .terminal),
         ("Kitty", "net.kovidgoyal.kitty", ["/Applications/kitty.app", "~/Applications/kitty.app"], .terminal),
         ("Warp", "dev.warp.Warp-Stable", ["/Applications/Warp.app", "~/Applications/Warp.app"], .terminal),
+        ("Tabby", "org.tabby", ["/Applications/Tabby.app", "~/Applications/Tabby.app"], .terminal),
         ("VS Code", "com.microsoft.VSCode", ["/Applications/Visual Studio Code.app", "~/Applications/Visual Studio Code.app"], .ide),
         ("Cursor", "com.todesktop.230313mzl4w4u92", ["/Applications/Cursor.app", "~/Applications/Cursor.app"], .ide),
+        ("Windsurf", "com.exafunction.windsurf", ["/Applications/Windsurf.app", "~/Applications/Windsurf.app"], .ide),
         ("Zed", "dev.zed.Zed", ["/Applications/Zed.app", "~/Applications/Zed.app"], .ide),
         ("Xcode", "com.apple.dt.Xcode", ["/Applications/Xcode.app"], .ide),
+        ("RustRover", "com.jetbrains.rustrover", ["/Applications/RustRover.app", "~/Applications/RustRover.app"], .ide),
+        ("IntelliJ IDEA", "com.jetbrains.intellij", ["/Applications/IntelliJ IDEA.app", "~/Applications/IntelliJ IDEA.app"], .ide),
+        ("WebStorm", "com.jetbrains.WebStorm", ["/Applications/WebStorm.app", "~/Applications/WebStorm.app"], .ide),
+        ("PyCharm", "com.jetbrains.pycharm", ["/Applications/PyCharm.app", "~/Applications/PyCharm.app"], .ide),
+        ("GoLand", "com.jetbrains.goland", ["/Applications/GoLand.app", "~/Applications/GoLand.app"], .ide),
+        ("Sublime Text", "com.sublimetext.4", ["/Applications/Sublime Text.app", "~/Applications/Sublime Text.app"], .ide),
         ("Antigravity", "com.google.antigravity", ["/Applications/Antigravity.app", "~/Applications/Antigravity.app"], .ide),
         ("Claude", "com.anthropic.claudefordesktop", ["/Applications/Claude.app", "~/Applications/Claude.app"], .ide),
         ("Codex", "com.openai.codex", ["/Applications/Codex.app", "~/Applications/Codex.app"], .ide),
@@ -135,5 +143,11 @@ public enum AppDetector {
             }
         }
         return existing
+    }
+
+    /// Returns the most likely primary source workspace root(s) for SCCACHE_BASEDIRS.
+    public static func detectWorkspaceRoots(fs: FileSystemProviding) -> [String] {
+        let candidates = ["~/Developer", "~/apps", "~/src", "~/code", "~/projects", "~/Projects", "~/workspace", "~/work"]
+        return candidates.map { fs.expandTilde($0) }.filter { fs.isDirectory(atPath: $0) }
     }
 }

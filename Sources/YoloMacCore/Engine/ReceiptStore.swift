@@ -2,15 +2,31 @@ import Foundation
 
 public enum ReceiptStoreError: Error, LocalizedError {
     case noReceiptFound(String)
+    case allReceiptsReverted
+    case alreadyReverted(String)
     case corruptReceipt(String)
 
     public var errorDescription: String? {
         switch self {
         case .noReceiptFound(let path):
             return "No yolomac state receipt found at \(path). Nothing to revert."
+        case .allReceiptsReverted:
+            return "All recorded yolomac receipts have already been reverted. Run `yolomac receipts` to inspect history."
+        case .alreadyReverted(let id):
+            return "Receipt '\(id)' was already reverted. Run `yolomac receipts` to see remaining active receipts."
         case .corruptReceipt(let msg):
             return "Could not decode yolomac state receipt: \(msg)"
         }
+    }
+}
+
+public struct StoredReceipt: Codable, Sendable, Equatable {
+    public let path: String
+    public let receipt: StateReceipt
+
+    public init(path: String, receipt: StateReceipt) {
+        self.path = path
+        self.receipt = receipt
     }
 }
 
@@ -46,7 +62,26 @@ public struct ReceiptStore: Sendable {
     }
 
     public func loadLatest() throws -> StateReceipt {
-        try load(fromPath: latestReceiptPath)
+        try loadLatestUnreverted().receipt
+    }
+
+    public func loadLatestUnreverted() throws -> StoredReceipt {
+        let all = listReceipts()
+        if let active = all.first(where: { !$0.receipt.isReverted }) {
+            return active
+        }
+        if !all.isEmpty {
+            throw ReceiptStoreError.allReceiptsReverted
+        }
+        // Backwards compatibility if only latest-receipt.json exists
+        if fs.fileExists(atPath: latestReceiptPath) {
+            let receipt = try load(fromPath: latestReceiptPath)
+            if receipt.isReverted {
+                throw ReceiptStoreError.alreadyReverted(receipt.id)
+            }
+            return StoredReceipt(path: latestReceiptPath, receipt: receipt)
+        }
+        throw ReceiptStoreError.noReceiptFound(latestReceiptPath)
     }
 
     public func load(fromPath path: String) throws -> StateReceipt {
@@ -61,11 +96,72 @@ public struct ReceiptStore: Sendable {
         }
     }
 
+    public func markReverted(receiptPath: String, atISO8601 iso: String = ISO8601DateFormatter().string(from: Date())) throws {
+        var receipt = try load(fromPath: receiptPath)
+        receipt.revertedAtISO8601 = iso
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let updatedData = try encoder.encode(receipt)
+        try fs.writeData(updatedData, toPath: receiptPath)
+
+        // Advance latest-receipt.json to the next most-recent unreverted receipt, or remove it if none remain.
+        let remaining = listReceipts().filter { !$0.receipt.isReverted }
+        if let nextActive = remaining.first {
+            let nextData = try encoder.encode(nextActive.receipt)
+            try fs.writeData(nextData, toPath: latestReceiptPath)
+        } else {
+            try? fs.removeItem(atPath: latestReceiptPath)
+        }
+    }
+
     public func listReceiptPaths() -> [String] {
         fs.listDirectory(atPath: receiptsDirectory)
             .filter { $0.hasSuffix(".json") }
             .sorted()
             .reversed()
             .map { "\(receiptsDirectory)/\($0)" }
+    }
+
+    public func listReceipts() -> [StoredReceipt] {
+        listReceiptPaths().compactMap { path in
+            guard let receipt = try? load(fromPath: path) else { return nil }
+            return StoredReceipt(path: path, receipt: receipt)
+        }
+    }
+}
+
+/// Tracks user-acknowledged manual GUI checks (`yolomac ack <rule-id>`).
+public struct AckStore: Sendable {
+    public let fs: FileSystemProviding
+
+    public init(fs: FileSystemProviding) {
+        self.fs = fs
+    }
+
+    public var ackFilePath: String {
+        fs.expandTilde("~/.config/yolomac/acked.json")
+    }
+
+    public func loadAcknowledgedIDs() -> Set<String> {
+        guard let data = try? fs.readData(atPath: ackFilePath),
+              let ids = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(ids)
+    }
+
+    public func acknowledge(_ ids: [String]) throws -> Set<String> {
+        var current = loadAcknowledgedIDs()
+        current.formUnion(ids)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(current.sorted())
+        try fs.writeData(data, toPath: ackFilePath)
+        return current
+    }
+
+    public func clear() throws {
+        try fs.removeItem(atPath: ackFilePath)
     }
 }

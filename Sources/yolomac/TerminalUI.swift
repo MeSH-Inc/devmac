@@ -51,7 +51,7 @@ enum TerminalUI {
         print("")
     }
 
-    static func printAudit(_ summary: AuditSummary) {
+    static func printAudit(_ summary: AuditSummary, showProfileHint: Bool = false) {
         printBanner(hardware: summary.hardware)
         print(bold("Audit Profile: ") + cyan(summary.profile.rawValue))
         print("")
@@ -80,12 +80,57 @@ enum TerminalUI {
         }
 
         print("")
-        print(bold("Summary: ")
+        print(bold("Automated: ")
             + green("\(summary.configuredCount) ok") + " · "
             + yellow("\(summary.needsActionCount) needs-fix") + " · "
-            + cyan("\(summary.guidedCount) guided-gui") + " · "
             + magenta("\(summary.warningCount) warnings") + " · "
             + red("\(summary.errorCount) errors"))
+        if summary.guidedCount > 0 {
+            print(bold("Manual GUI: ")
+                + cyan("\(summary.guidedCount) one-time check(s)")
+                + dim(" (verify via `yolomac open-panes`, then silence with `yolomac ack <rule-id>`)"))
+        }
+        if showProfileHint {
+            print(dim("Tip: run `yolomac audit --profile agentic --rust` to also check agentic and Rust build settings."))
+        }
+    }
+
+    static func printReceipts(_ receipts: [StoredReceipt]) {
+        print(bold("yolomac Saved Receipts (\(receipts.count)):"))
+        print("")
+        if receipts.isEmpty {
+            print("  No receipts saved yet.")
+            return
+        }
+        for item in receipts {
+            let r = item.receipt
+            let state = r.isReverted ? dim("[REVERTED \(r.revertedAtISO8601 ?? "")]") : green("[ACTIVE]")
+            print("  \(state) \(bold(r.id))  profile=\(cyan(r.profile.rawValue))  records=\(r.records.count)  created=\(r.createdAtISO8601)")
+            print("          \(dim(item.path))")
+        }
+        print("")
+        print(dim("Revert latest active receipt: `yolomac revert`  |  Revert all active: `yolomac revert --all`"))
+    }
+
+    static func printRustStatus(_ st: RustExternalStatus) {
+        print(bold("yolomac Rust Routing & Cache Status"))
+        print("")
+        print("  Cargo version:       \(st.cargoVersion ?? "not found")")
+        print("  Cargo config:        \(st.cargoConfigPath)")
+        print("  Active build-dir:    \(st.activeBuildDir ?? dim("(default per-workspace target/ or symlink)"))")
+        if let paused = st.pausedExternalBuildDir {
+            print("  Paused external dir: \(yellow(paused)) \(dim("(run `yolomac rust resume` when reconnected)"))")
+        }
+        if let mounted = st.externalVolumeMounted {
+            print("  External volume:     \(mounted ? green("mounted") : red("NOT mounted"))")
+        }
+        if let stats = st.sccacheStats, !stats.isEmpty {
+            print("")
+            print(bold("  sccache telemetry:"))
+            for line in stats.components(separatedBy: .newlines) where !line.isEmpty {
+                print("    \(line)")
+            }
+        }
     }
 
     static func printApply(_ summary: ApplySummary, hardware: HardwareProfile) {

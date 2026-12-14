@@ -1,6 +1,7 @@
 import Foundation
 
 public enum SettingCategory: String, CaseIterable, Codable, Sendable {
+    case prerequisites = "Prerequisites (CLT & Rosetta)"
     case spotlight = "Spotlight & Indexing"
     case security = "Security, Gatekeeper & TCC"
     case storage = "Storage, Time Machine & iCloud"

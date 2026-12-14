@@ -40,6 +40,7 @@ public enum YoloMacEngine {
         onlyIDs: Set<String> = [],
         skipIDs: Set<String> = []
     ) -> AuditSummary {
+        let acked = AckStore(fs: context.fs).loadAcknowledgedIDs()
         let rules = RuleRegistry.selectRules(
             profile: context.profile,
             rustEnabled: context.rustOptions.enabled,
@@ -47,7 +48,20 @@ public enum YoloMacEngine {
             skipIDs: skipIDs,
             explicitOptIns: context.explicitOptIns
         )
-        let items = rules.map { $0.audit(context: context) }
+        let items = rules.map { rule -> AuditReportItem in
+            let item = rule.audit(context: context)
+            if item.status == .guidedRequired && acked.contains(item.metadata.id) {
+                return AuditReportItem(
+                    metadata: item.metadata,
+                    status: .configured,
+                    detail: "Acknowledged manual GUI check via `yolomac ack` (\(item.detail)).",
+                    remediation: nil,
+                    guidedURLs: item.guidedURLs,
+                    suggestedItems: []
+                )
+            }
+            return item
+        }
         return AuditSummary(profile: context.profile, hardware: context.hardware, items: items)
     }
 
@@ -73,6 +87,7 @@ public enum YoloMacEngine {
             rustOptions: baseContext.rustOptions,
             openGuidedPanes: baseContext.openGuidedPanes,
             allowSudo: baseContext.allowSudo,
+            noShellRC: baseContext.noShellRC,
             explicitOptIns: baseContext.explicitOptIns,
             backupDirectory: backupDir
         )
@@ -132,6 +147,7 @@ public enum YoloMacEngine {
 
     public static func revert(
         receipt: StateReceipt,
+        receiptPath: String? = nil,
         fs: FileSystemProviding,
         runner: CommandRunner,
         allowSudo: Bool,
@@ -165,6 +181,12 @@ public enum YoloMacEngine {
         for record in receipt.records.reversed() {
             let outcome = revertSingle(record: record, fs: fs, runner: runner, allowSudo: allowSudo, dryRun: dryRun)
             outcomes.append(outcome)
+        }
+
+        let anyFailed = outcomes.contains(where: { $0.status == .failed })
+        let anySkippedSudo = outcomes.contains(where: { $0.status == .skipped && $0.detail.contains("--no-sudo") })
+        if !dryRun && !anyFailed && !anySkippedSudo, let path = receiptPath {
+            try? ReceiptStore(fs: fs).markReverted(receiptPath: path)
         }
 
         return RevertSummary(dryRun: dryRun, receiptID: receipt.id, outcomes: outcomes)

@@ -149,21 +149,45 @@ public struct TouchIDSudoRule: SettingRule {
 
     public init() {}
 
+    private func findPamReattach(fs: FileSystemProviding) -> String? {
+        for candidate in ["/opt/homebrew/lib/pam/pam_reattach.so", "/usr/local/lib/pam/pam_reattach.so"] {
+            if fs.fileExists(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
+        let hasTmux = context.runner.which("tmux") != nil
         if let content = try? context.fs.readString(atPath: Self.sudoLocalPath),
            content.components(separatedBy: .newlines).contains(where: {
                let t = $0.trimmingCharacters(in: .whitespaces)
                return !t.hasPrefix("#") && t.contains("pam_tid.so")
            }) {
+            let hasReattachLine = content.components(separatedBy: .newlines).contains(where: {
+                let t = $0.trimmingCharacters(in: .whitespaces)
+                return !t.hasPrefix("#") && t.contains("pam_reattach.so")
+            })
+            if hasTmux && !hasReattachLine {
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .configured,
+                    detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux detected — install `brew install pam-reattach` if you also want Touch ID inside tmux."
+                )
+            }
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local.")
         }
         guard context.fs.fileExists(atPath: Self.sudoTemplatePath) else {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "/etc/pam.d/sudo_local.template not found (requires macOS Sonoma 14+).")
         }
+        let tmuxTip = hasTmux && findPamReattach(fs: context.fs) == nil
+            ? " (tmux detected: install `brew install pam-reattach` for Touch ID inside tmux)"
+            : ""
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Touch ID is not yet enabled in /etc/pam.d/sudo_local.",
+            detail: "Touch ID is not yet enabled in /etc/pam.d/sudo_local.\(tmuxTip)",
             remediation: "Create /etc/pam.d/sudo_local with `auth sufficient pam_tid.so`."
         )
     }
@@ -176,13 +200,15 @@ public struct TouchIDSudoRule: SettingRule {
         if auditItem.status == .notApplicable {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
         }
-        let cmd = "sudo install -m 0444 /dev/stdin /etc/pam.d/sudo_local"
+        let pamReattach = findPamReattach(fs: context.fs)
+        let cmd = "sudo install -m 0444 -o root -g wheel <private-tmp> /etc/pam.d/sudo_local"
         if dryRun {
+            let reattachNote = pamReattach != nil ? " (including detected pam_reattach.so for tmux)" : ""
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would write update-safe /etc/pam.d/sudo_local enabling pam_tid.so.",
+                detail: "Would write update-safe /etc/pam.d/sudo_local enabling pam_tid.so\(reattachNote).",
                 commands: [cmd]
             )
         }
@@ -194,16 +220,17 @@ public struct TouchIDSudoRule: SettingRule {
         if existed {
             priorContent = (try? context.fs.readString(atPath: Self.sudoLocalPath)) ?? ""
         }
-        let tempPath = "/tmp/yolomac-sudo_local-\(UUID().uuidString)"
-        let pamContent = """
-        # sudo_local: managed by yolomac (survives macOS updates)
-        auth       sufficient     pam_tid.so
-        """
+        var pamLines = ["# sudo_local: managed by yolomac (survives macOS updates)"]
+        if let reattachPath = pamReattach {
+            pamLines.append("auth       optional       \(reattachPath)")
+        }
+        pamLines.append("auth       sufficient     pam_tid.so")
+        let pamContent = pamLines.joined(separator: "\n")
         do {
             let finalContent = existed ? (priorContent + "\n" + pamContent + "\n") : (pamContent + "\n")
-            try context.fs.writeString(finalContent, toPath: tempPath)
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sudo_local", content: finalContent, context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
             let res = context.runner.runSudo("/usr/bin/install", ["-m", "0444", "-o", "root", "-g", "wheel", tempPath, Self.sudoLocalPath])
-            try? context.fs.removeItem(atPath: tempPath)
             guard res.succeeded else {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
             }
@@ -219,7 +246,10 @@ public struct TouchIDSudoRule: SettingRule {
                 summary: "Restore /etc/pam.d/sudo_local",
                 payload: payload
             ))
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled Touch ID for sudo in /etc/pam.d/sudo_local.", commands: [cmd])
+            let tmuxNote = (context.runner.which("tmux") != nil && pamReattach == nil)
+                ? " Tip: install `brew install pam-reattach` if you also want Touch ID inside tmux."
+                : (pamReattach != nil ? " (with pam_reattach.so for tmux)" : "")
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled Touch ID for sudo in /etc/pam.d/sudo_local.\(tmuxNote)", commands: [cmd])
         } catch {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
         }
@@ -330,18 +360,21 @@ public struct BrewNoQuarantineRule: SettingRule {
     public init() {}
 
     public func audit(context: SettingContext) -> AuditReportItem {
-        if RuleHelpers.shellEnvContains(section: "quarantine", expectedSubstring: "--no-quarantine", context: context) {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" configured in ~/.config/yolomac/env.zsh.")
+        if RuleHelpers.isEnvConfigured(varName: "HOMEBREW_CASK_OPTS", expectedSubstring: "--no-quarantine", section: "quarantine", context: context) {
+            return AuditReportItem(metadata: metadata, status: .configured, detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is active.")
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is not set in yolomac shell env.",
+            detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is not configured.",
             remediation: "Run `yolomac apply --profile agentic`."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        if audit(context: context).status == .configured {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "HOMEBREW_CASK_OPTS=\"--no-quarantine\" is already configured.")
+        }
         let body = """
         export HOMEBREW_CASK_OPTS="--no-quarantine"
         """
@@ -355,13 +388,13 @@ public struct BrewNoQuarantineRule: SettingRule {
                 records: &records
             )
             if !changed {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured in ~/.config/yolomac/env.zsh.")
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured in \(context.shellEnvFile).")
             }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: dryRun ? .wouldApply : .applied,
-                detail: dryRun ? "Would export HOMEBREW_CASK_OPTS=\"--no-quarantine\" in ~/.config/yolomac/env.zsh" : "Exported HOMEBREW_CASK_OPTS=\"--no-quarantine\" in ~/.config/yolomac/env.zsh.",
+                detail: dryRun ? "Would export HOMEBREW_CASK_OPTS=\"--no-quarantine\" in \(context.shellEnvFile)" : "Exported HOMEBREW_CASK_OPTS=\"--no-quarantine\" in \(context.shellEnvFile).",
                 commands: ["export HOMEBREW_CASK_OPTS=\"--no-quarantine\""]
             )
         } catch {

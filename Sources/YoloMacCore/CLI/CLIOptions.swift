@@ -1,12 +1,16 @@
 import Foundation
 
-public enum CLISubcommand: String, Sendable, Equatable {
+public enum CLISubcommand: String, CaseIterable, Sendable, Equatable {
     case wizard
     case audit
     case apply
     case revert
+    case receipts
     case list
     case volumes
+    case rust
+    case ack
+    case completions
     case openPanes = "open-panes"
     case unquarantine
     case awake
@@ -17,9 +21,17 @@ public enum CLISubcommand: String, Sendable, Equatable {
 public struct CLIInvocation: Sendable, Equatable {
     public var subcommand: CLISubcommand
     public var profile: Profile
+    public var profileExplicitlySet: Bool
     public var dryRun: Bool
     public var assumeYes: Bool
     public var allowSudo: Bool
+    public var allowRoot: Bool
+    public var noShellRC: Bool
+    public var strictExit: Bool
+    public var revertAll: Bool
+    public var copyToClipboard: Bool
+    public var revealInFinder: Bool
+    public var clearState: Bool
     public var openPanes: Bool
     public var jsonOutput: Bool
     public var onlyIDs: Set<String>
@@ -32,9 +44,17 @@ public struct CLIInvocation: Sendable, Equatable {
     public init(
         subcommand: CLISubcommand = .wizard,
         profile: Profile = .standard,
+        profileExplicitlySet: Bool = false,
         dryRun: Bool = false,
         assumeYes: Bool = false,
         allowSudo: Bool = true,
+        allowRoot: Bool = false,
+        noShellRC: Bool = false,
+        strictExit: Bool = false,
+        revertAll: Bool = false,
+        copyToClipboard: Bool = false,
+        revealInFinder: Bool = false,
+        clearState: Bool = false,
         openPanes: Bool = false,
         jsonOutput: Bool = false,
         onlyIDs: Set<String> = [],
@@ -46,9 +66,17 @@ public struct CLIInvocation: Sendable, Equatable {
     ) {
         self.subcommand = subcommand
         self.profile = profile
+        self.profileExplicitlySet = profileExplicitlySet
         self.dryRun = dryRun
         self.assumeYes = assumeYes
         self.allowSudo = allowSudo
+        self.allowRoot = allowRoot
+        self.noShellRC = noShellRC
+        self.strictExit = strictExit
+        self.revertAll = revertAll
+        self.copyToClipboard = copyToClipboard
+        self.revealInFinder = revealInFinder
+        self.clearState = clearState
         self.openPanes = openPanes
         self.jsonOutput = jsonOutput
         self.onlyIDs = onlyIDs
@@ -65,6 +93,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
     case unknownFlag(String)
     case missingValue(String)
     case invalidValue(flag: String, value: String, allowed: String)
+    case unknownRuleID(flag: String, id: String, suggestion: String?)
 
     public var errorDescription: String? {
         switch self {
@@ -76,6 +105,9 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
             return "Option '\(flag)' requires a value."
         case .invalidValue(let flag, let value, let allowed):
             return "Invalid value '\(value)' for '\(flag)'. Allowed: \(allowed)."
+        case .unknownRuleID(let flag, let id, let suggestion):
+            let hint = suggestion.map { " Did you mean '\($0)'?" } ?? ""
+            return "Unknown rule ID '\(id)' passed to \(flag).\(hint) Run `yolomac list --profile yolo --rust` to view all rule IDs."
         }
     }
 }
@@ -83,42 +115,70 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
 public enum CLIParser {
     public static let versionString = "0.1.0"
 
-    public static func parse(_ args: [String]) throws -> CLIInvocation {
-        // Strip executable name if passed as args[0] is handled by caller (pass CommandLine.arguments.dropFirst()).
-        if args.isEmpty {
+    /// Splits `--flag=value` tokens into `["--flag", "value"]` (stops splitting after `--`).
+    private static func normalizeEqualsArgs(_ rawArgs: [String]) -> [String] {
+        var result: [String] = []
+        var passthrough = false
+        for arg in rawArgs {
+            if passthrough {
+                result.append(arg)
+                continue
+            }
+            if arg == "--" {
+                passthrough = true
+                result.append(arg)
+                continue
+            }
+            if arg.hasPrefix("--"), let eqIdx = arg.firstIndex(of: "=") {
+                let flag = String(arg[..<eqIdx])
+                let val = String(arg[arg.index(after: eqIdx)...])
+                result.append(flag)
+                result.append(val)
+            } else {
+                result.append(arg)
+            }
+        }
+        return result
+    }
+
+    public static func parse(_ rawArgs: [String]) throws -> CLIInvocation {
+        if rawArgs.isEmpty {
             return CLIInvocation(subcommand: .wizard)
         }
 
-        if args[0] == "-h" || args[0] == "--help" {
+        if rawArgs[0] == "-h" || rawArgs[0] == "--help" {
             return CLIInvocation(subcommand: .help)
         }
-        if args[0] == "-V" || args[0] == "--version" {
+        if rawArgs[0] == "-V" || rawArgs[0] == "--version" {
             return CLIInvocation(subcommand: .version)
         }
 
-        guard let sub = CLISubcommand(rawValue: args[0]) else {
-            throw CLIParseError.unknownSubcommand(args[0])
+        guard let sub = CLISubcommand(rawValue: rawArgs[0]) else {
+            throw CLIParseError.unknownSubcommand(rawArgs[0])
         }
 
         var inv = CLIInvocation(subcommand: sub)
-        var i = 1
 
-        // For `awake`, pass everything after optional `--` straight through as positional command args.
+        // For `awake`, preserve raw command tokens verbatim without `--flag=value` splitting.
         if sub == .awake {
-            while i < args.count {
-                if args[i] == "--" {
+            var i = 1
+            while i < rawArgs.count {
+                if rawArgs[i] == "--" {
                     i += 1
                     break
                 }
-                if args[i] == "-h" || args[i] == "--help" {
+                if rawArgs[i] == "-h" || rawArgs[i] == "--help" {
                     inv.subcommand = .help
                     return inv
                 }
                 break
             }
-            inv.positionalArgs = Array(args[i...])
+            inv.positionalArgs = Array(rawArgs[i...])
             return inv
         }
+
+        let args = normalizeEqualsArgs(rawArgs)
+        var i = 1
 
         func nextValue(for flag: String) throws -> String {
             i += 1
@@ -143,22 +203,45 @@ public enum CLIParser {
                     throw CLIParseError.invalidValue(flag: arg, value: val, allowed: Profile.allCases.map(\.rawValue).joined(separator: ", "))
                 }
                 inv.profile = profile
+                inv.profileExplicitlySet = true
             case "--dry-run", "-n":
                 inv.dryRun = true
             case "--yes", "-y":
                 inv.assumeYes = true
             case "--no-sudo":
                 inv.allowSudo = false
+            case "--allow-root":
+                inv.allowRoot = true
+            case "--no-shell-rc":
+                inv.noShellRC = true
+            case "--strict":
+                inv.strictExit = true
+            case "--all":
+                inv.revertAll = true
+            case "--copy":
+                inv.copyToClipboard = true
+            case "--reveal":
+                inv.revealInFinder = true
+            case "--clear":
+                inv.clearState = true
             case "--open-panes":
                 inv.openPanes = true
             case "--json":
                 inv.jsonOutput = true
             case "--only":
                 let val = try nextValue(for: arg)
-                inv.onlyIDs.formUnion(val.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) })
+                let ids = val.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                if ids.isEmpty {
+                    throw CLIParseError.missingValue(arg)
+                }
+                inv.onlyIDs.formUnion(ids)
             case "--skip":
                 let val = try nextValue(for: arg)
-                inv.skipIDs.formUnion(val.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) })
+                let ids = val.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                if ids.isEmpty {
+                    throw CLIParseError.missingValue(arg)
+                }
+                inv.skipIDs.formUnion(ids)
             case "--disable-boot-spotlight":
                 inv.explicitOptIns.insert("spotlight.global-disable")
             case "--rust":
@@ -208,6 +291,14 @@ public enum CLIParser {
             i += 1
         }
 
+        // Strict validation of --only / --skip rule IDs so typos never silently pass.
+        if let bad = RuleRegistry.validateRuleIDs(inv.onlyIDs).first {
+            throw CLIParseError.unknownRuleID(flag: "--only", id: bad.unknown, suggestion: bad.suggestion)
+        }
+        if let bad = RuleRegistry.validateRuleIDs(inv.skipIDs).first {
+            throw CLIParseError.unknownRuleID(flag: "--skip", id: bad.unknown, suggestion: bad.suggestion)
+        }
+
         return inv
     }
 
@@ -219,27 +310,38 @@ public enum CLIParser {
           yolomac [subcommand] [options]
 
         SUBCOMMANDS:
-          wizard           Interactive one-time setup wizard (default when run with no args)
-          audit            Read-only health check of macOS Spotlight, Security/TCC, Storage, Limits & Rust
-          apply            Apply selected profile (supports --dry-run, saves state receipt for revert)
-          revert           Revert changes from the latest (or --receipt <path>) apply run
-          list             Tabulate all settings, profiles, and automation modes
-          volumes          Inspect mounted external drives for APFS qualification
-          open-panes       Open macOS System Settings panes (spotlight|devtools|local-network|fda|accessibility|automation|all)
-          unquarantine     Strip com.apple.quarantine recursively from path(s)
-          awake -- <cmd>   Run a build or agent loop under `caffeinate -dims` without changing pmset
+          wizard                   Interactive one-time setup wizard (default when run with no args)
+          audit                    Read-only health check of Spotlight, Security/TCC, Storage, Limits & Rust
+          apply                    Apply selected profile (supports --dry-run, saves state receipt for revert)
+          revert                   Revert the latest unreverted receipt (or --all / --receipt <path>)
+          receipts                 List saved apply receipts and their active/reverted state
+          list                     Tabulate all settings, profiles, and automation modes
+          volumes                  Inspect mounted external drives for APFS qualification
+          rust <status|pause|resume>
+                                   Inspect Rust routing/sccache state or pause/resume external SSD build-dir
+          ack [<rule-id>|--clear]  Acknowledge completed manual GUI checks so audit stays quiet
+          open-panes [pane]        Open System Settings panes (spotlight|devtools|local-network|fda|accessibility|automation|all)
+                                   Supports `--copy` (copy detected paths) and `--reveal` (open Finder) for spotlight
+          unquarantine <path>...   Strip com.apple.quarantine recursively from path(s)
+          awake -- <cmd>           Run a build or agent loop under `caffeinate -dims` without changing pmset
+          completions <zsh|bash|fish>
+                                   Print shell completion script
 
         PROFILES & CORE OPTIONS:
           -p, --profile <standard|agentic|yolo>   Target profile (default: standard)
           -n, --dry-run                           Preview exact actions without modifying the system
           -y, --yes                               Skip confirmation prompt on apply
               --no-sudo                           Skip rules requiring sudo (apply user-level tweaks only)
+              --no-shell-rc                       Write ~/.config/yolomac/env.* without modifying ~/.zshrc or ~/.bash_profile
               --open-panes                        Automatically open System Settings deep-links for guided rules
-              --only <id1,id2>                    Run only specific rule IDs
-              --skip <id1,id2>                    Exclude specific rule IDs
+              --only <id1,id2>                    Run only specific rule IDs (validated strictly)
+              --skip <id1,id2>                    Exclude specific rule IDs (validated strictly)
+              --strict                            For `audit`: exit 1 if any automated fix is still pending
+              --all                               For `revert`: revert all unreverted receipts in reverse order
               --disable-boot-spotlight            Explicitly opt in to disabling Spotlight on / (breaks Cmd+Space)
               --json                              Emit machine-readable JSON output
               --receipt <path>                    Specific receipt JSON file for `revert`
+              --allow-root                        Override safety check against running `sudo yolomac`
 
         OPTIONAL EXTERNAL-SSD & AGENTIC RUST OPTIONS:
               --rust                              Enable the high-velocity agentic Rust module
@@ -254,10 +356,139 @@ public enum CLIParser {
 
         EXAMPLES:
           yolomac audit --profile agentic --rust
-          yolomac apply --profile agentic --dry-run
+          yolomac apply --profile=agentic --dry-run
           yolomac apply --profile agentic --rust --ext-volume /Volumes/DevSSD --rust-cache sccache --dry-run
-          yolomac revert --dry-run
-          yolomac open-panes devtools
+          yolomac rust pause && yolomac rust resume
+          yolomac receipts && yolomac revert --dry-run
+          yolomac open-panes spotlight --copy
         """
+    }
+}
+
+public enum ShellCompletions {
+    public static func generate(for shell: DetectedShell) -> String {
+        let subcommands = CLISubcommand.allCases
+            .filter { $0 != .help && $0 != .version }
+            .map(\.rawValue)
+            .joined(separator: " ")
+        let ruleIDs = RuleRegistry.allRuleIDs().sorted().joined(separator: " ")
+
+        switch shell {
+        case .zsh:
+            return """
+            #compdef yolomac
+            # Generated by `yolomac completions zsh`
+
+            _yolomac() {
+              local -a subcommands rules profiles rust_cmds
+              subcommands=(\(subcommands))
+              rules=(\(ruleIDs))
+              profiles=(standard agentic yolo)
+              rust_cmds=(status pause resume)
+
+              if (( CURRENT == 2 )); then
+                _describe 'command' subcommands
+                return
+              fi
+
+              case "$words[2]" in
+                rust)
+                  _describe 'rust action' rust_cmds
+                  ;;
+                ack)
+                  _describe 'rule id' rules
+                  ;;
+                open-panes)
+                  _values 'pane' spotlight devtools local-network fda accessibility automation all
+                  ;;
+                completions)
+                  _values 'shell' zsh bash fish
+                  ;;
+                *)
+                  _arguments \\
+                    '(-p --profile)'{-p,--profile}'[Target profile]:profile:(standard agentic yolo)' \\
+                    '(-n --dry-run)'{-n,--dry-run}'[Preview without mutating]' \\
+                    '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \\
+                    '--no-sudo[Skip sudo rules]' \\
+                    '--no-shell-rc[Do not touch ~/.zshrc or ~/.bash_profile]' \\
+                    '--open-panes[Open System Settings panes]' \\
+                    '--only[Run specific rule IDs]:rule:(\(ruleIDs))' \\
+                    '--skip[Skip specific rule IDs]:rule:(\(ruleIDs))' \\
+                    '--strict[Exit non-zero if fixes needed]' \\
+                    '--all[Revert all unreverted receipts]' \\
+                    '--rust[Enable agentic Rust module]' \\
+                    '--ext-volume[External APFS SSD mount]:directory:_directories' \\
+                    '--rust-routing[Cargo routing mode]:mode:(auto build-dir wrapper global-target none)' \\
+                    '--rust-cache[Compiler cache backend]:backend:(sccache kache zccache none)' \\
+                    '--json[JSON output]'
+                  ;;
+              esac
+            }
+
+            compdef _yolomac yolomac
+            """
+
+        case .bash:
+            return """
+            # Generated by `yolomac completions bash`
+            _yolomac_completions() {
+              local cur prev
+              cur="${COMP_WORDS[COMP_CWORD]}"
+              prev="${COMP_WORDS[COMP_CWORD-1]}"
+              if [[ ${COMP_CWORD} -eq 1 ]]; then
+                COMPREPLY=( $(compgen -W "\(subcommands)" -- "$cur") )
+                return
+              fi
+              case "$prev" in
+                --profile|-p)
+                  COMPREPLY=( $(compgen -W "standard agentic yolo" -- "$cur") )
+                  ;;
+                --only|--skip|ack)
+                  COMPREPLY=( $(compgen -W "\(ruleIDs)" -- "$cur") )
+                  ;;
+                --rust-cache)
+                  COMPREPLY=( $(compgen -W "sccache kache zccache none" -- "$cur") )
+                  ;;
+                --rust-routing)
+                  COMPREPLY=( $(compgen -W "auto build-dir wrapper global-target none" -- "$cur") )
+                  ;;
+                rust)
+                  COMPREPLY=( $(compgen -W "status pause resume" -- "$cur") )
+                  ;;
+                open-panes)
+                  COMPREPLY=( $(compgen -W "spotlight devtools local-network fda accessibility automation all" -- "$cur") )
+                  ;;
+                completions)
+                  COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
+                  ;;
+                *)
+                  COMPREPLY=( $(compgen -W "--profile --dry-run --yes --no-sudo --no-shell-rc --open-panes --only --skip --strict --all --rust --ext-volume --rust-routing --rust-cache --json" -- "$cur") )
+                  ;;
+              esac
+            }
+            complete -F _yolomac_completions yolomac
+            """
+
+        case .fish:
+            var lines = ["# Generated by `yolomac completions fish`"]
+            for sub in CLISubcommand.allCases where sub != .help && sub != .version {
+                lines.append("complete -c yolomac -n '__fish_use_subcommand' -a '\(sub.rawValue)'")
+            }
+            lines.append("complete -c yolomac -l profile -s p -xa 'standard agentic yolo'")
+            lines.append("complete -c yolomac -l dry-run -s n")
+            lines.append("complete -c yolomac -l yes -s y")
+            lines.append("complete -c yolomac -l no-sudo")
+            lines.append("complete -c yolomac -l no-shell-rc")
+            lines.append("complete -c yolomac -l strict")
+            lines.append("complete -c yolomac -l all")
+            lines.append("complete -c yolomac -l rust")
+            lines.append("complete -c yolomac -l rust-cache -xa 'sccache kache zccache none'")
+            lines.append("complete -c yolomac -l rust-routing -xa 'auto build-dir wrapper global-target none'")
+            lines.append("complete -c yolomac -l json")
+            lines.append("complete -c yolomac -n '__fish_seen_subcommand_from rust' -xa 'status pause resume'")
+            lines.append("complete -c yolomac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")
+            lines.append("complete -c yolomac -n '__fish_seen_subcommand_from completions' -xa 'zsh bash fish'")
+            return lines.joined(separator: "\n")
+        }
     }
 }

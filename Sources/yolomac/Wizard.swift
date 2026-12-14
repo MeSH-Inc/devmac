@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import YoloMacCore
 
 enum InteractiveWizard {
@@ -19,7 +20,11 @@ enum InteractiveWizard {
         return ans == "y" || ans == "yes"
     }
 
-    static func run(fs: FileSystemProviding, runner: CommandRunner, hardware: HardwareProfile) -> Int32 {
+    static func run(fs: FileSystemProviding, runner: CommandRunner, hardware: HardwareProfile, noShellRC: Bool = false) -> Int32 {
+        guard isatty(STDIN_FILENO) != 0 else {
+            fputs("Error: `yolomac wizard` requires an interactive terminal (TTY). For non-interactive runs, use `yolomac apply --profile agentic --yes` (or `--dry-run`).\n", stderr)
+            return 2
+        }
         TerminalUI.printBanner(hardware: hardware)
         print("Welcome to the one-time macOS developer & agentic setup wizard.")
         print("Every change is previewed in dry-run first and recorded in a revertible receipt.")
@@ -105,7 +110,8 @@ enum InteractiveWizard {
             profile: profile,
             rustOptions: rustOptions,
             openGuidedPanes: false,
-            allowSudo: allowSudo
+            allowSudo: allowSudo,
+            noShellRC: noShellRC
         )
 
         do {
@@ -132,7 +138,8 @@ enum InteractiveWizard {
             profile: profile,
             rustOptions: rustOptions,
             openGuidedPanes: openPanes,
-            allowSudo: allowSudo
+            allowSudo: allowSudo,
+            noShellRC: noShellRC
         )
 
         do {

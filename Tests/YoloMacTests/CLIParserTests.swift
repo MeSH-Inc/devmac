@@ -49,4 +49,45 @@ final class CLIParserTests: XCTestCase {
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--rust-cache", "unknown"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--ext-volume"]))
     }
+
+    func testEqualsSyntaxNormalizationAndStrictRuleIDValidation() throws {
+        let inv = try CLIParser.parse([
+            "apply",
+            "--profile=agentic",
+            "--only=limits.crash-reporter,storage.dsstore-off",
+            "--no-shell-rc",
+            "--strict",
+            "--dry-run",
+        ])
+        XCTAssertEqual(inv.profile, .agentic)
+        XCTAssertTrue(inv.profileExplicitlySet)
+        XCTAssertEqual(inv.onlyIDs, ["limits.crash-reporter", "storage.dsstore-off"])
+        XCTAssertTrue(inv.noShellRC)
+        XCTAssertTrue(inv.strictExit)
+
+        // Unknown rule ID must fail loudly with a suggestion
+        do {
+            _ = try CLIParser.parse(["apply", "--only=limits.crash-reportr"])
+            XCTFail("Expected unknownRuleID error")
+        } catch let err as CLIParseError {
+            guard case .unknownRuleID(let flag, let id, let suggestion) = err else {
+                return XCTFail("Unexpected error: \(err)")
+            }
+            XCTAssertEqual(flag, "--only")
+            XCTAssertEqual(id, "limits.crash-reportr")
+            XCTAssertEqual(suggestion, "limits.crash-reporter")
+        }
+    }
+
+    func testNewSubcommandsAndShellCompletions() throws {
+        XCTAssertEqual(try CLIParser.parse(["receipts", "--json"]).subcommand, .receipts)
+        XCTAssertEqual(try CLIParser.parse(["revert", "--all", "--dry-run"]).revertAll, true)
+        XCTAssertEqual(try CLIParser.parse(["rust", "pause"]).positionalArgs, ["pause"])
+        XCTAssertEqual(try CLIParser.parse(["ack", "--clear"]).clearState, true)
+        XCTAssertEqual(try CLIParser.parse(["open-panes", "spotlight", "--copy", "--reveal"]).copyToClipboard, true)
+
+        XCTAssertTrue(ShellCompletions.generate(for: .zsh).contains("#compdef yolomac"))
+        XCTAssertTrue(ShellCompletions.generate(for: .bash).contains("complete -F _yolomac_completions yolomac"))
+        XCTAssertTrue(ShellCompletions.generate(for: .fish).contains("complete -c yolomac"))
+    }
 }

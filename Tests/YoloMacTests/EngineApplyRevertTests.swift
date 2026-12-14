@@ -72,6 +72,7 @@ final class EngineApplyRevertTests: XCTestCase {
         var devToolsEnabled = false
 
         let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/xcode-select", args == ["-p"] { return CommandResult(exitCode: 0, stdout: "/Library/Developer/CommandLineTools\n", stderr: "") }
             if exe == "/usr/bin/which" {
                 if args == ["git"] { return CommandResult(exitCode: 0, stdout: "/usr/bin/git\n", stderr: "") }
                 return CommandResult(exitCode: 1, stdout: "", stderr: "")
@@ -397,5 +398,150 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertEqual(exitCode, 0)
         let childPgid = Int32(try String(contentsOfFile: tmpOut, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
         XCTAssertEqual(childPgid, getpgrp())
+    }
+
+    func testFreshMacWithoutXcodeCLTSkipsAppleGitStubWithoutCallingGit() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/which", args == ["git"] {
+                return CommandResult(exitCode: 0, stdout: "/usr/bin/git\n", stderr: "")
+            }
+            if exe == "/usr/bin/xcode-select", args == ["-p"] {
+                return CommandResult(exitCode: 2, stdout: "", stderr: "unable to get active developer directory")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+        let audit = GitMacOSPerfRule().audit(context: ctx)
+        XCTAssertEqual(audit.status, .notApplicable)
+        XCTAssertFalse(runner.calls.contains(where: { $0.executable == "/usr/bin/git" }))
+    }
+
+    func testMultiRunReceiptStackAdvancesLatestOnRevert() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        var defaultsStore: [String: String] = [:]
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/defaults", args.first == "read", args.count >= 3 {
+                if let v = defaultsStore["\(args[1])::\(args[2])"] {
+                    return CommandResult(exitCode: 0, stdout: v + "\n", stderr: "")
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
+            }
+            if exe == "/usr/bin/defaults", args.first == "write", args.count >= 5 {
+                defaultsStore["\(args[1])::\(args[2])"] = args[4]
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if exe == "/usr/bin/defaults", args.first == "delete", args.count >= 3 {
+                defaultsStore.removeValue(forKey: "\(args[1])::\(args[2])")
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+        let run1 = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.crash-reporter"])
+        usleep(1_100_000) // Ensure distinct timestamped receipt IDs
+        let run2 = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["storage.dsstore-off"])
+
+        XCTAssertNotNil(run1.receiptPath)
+        XCTAssertNotNil(run2.receiptPath)
+
+        let store = ReceiptStore(fs: fs)
+        XCTAssertEqual(store.listReceipts().count, 2)
+
+        // First revert unwinds run2 and advances active pointer to run1
+        let top1 = try store.loadLatestUnreverted()
+        XCTAssertEqual(top1.path, run2.receiptPath)
+        _ = YoloMacEngine.revert(receipt: top1.receipt, receiptPath: top1.path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        XCTAssertNil(defaultsStore["com.apple.desktopservices::DSDontWriteUSBStores"])
+        XCTAssertEqual(defaultsStore["com.apple.CrashReporter::DialogType"], "none")
+
+        // Second revert unwinds run1
+        let top2 = try store.loadLatestUnreverted()
+        XCTAssertEqual(top2.path, run1.receiptPath)
+        _ = YoloMacEngine.revert(receipt: top2.receipt, receiptPath: top2.path, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        XCTAssertNil(defaultsStore["com.apple.CrashReporter::DialogType"])
+
+        // Third load reports all receipts reverted
+        XCTAssertThrowsError(try store.loadLatestUnreverted())
+    }
+
+    func testFishShellNoShellRCAndLiveEnvDetection() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        fs.loginShellPath = "/opt/homebrew/bin/fish"
+        let runner = MockCommandRunner()
+
+        let fishCtx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
+        let res = try YoloMacEngine.apply(context: fishCtx, dryRun: false, onlyIDs: ["dev.homebrew-agent-env"])
+        XCTAssertEqual(res.outcomes.first?.status, .applied)
+        let fishFile = try fs.readString(atPath: fs.expandTilde("~/.config/fish/conf.d/yolomac.fish"))
+        XCTAssertTrue(fishFile.contains("set -gx HOMEBREW_NO_AUTO_UPDATE 1"))
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.zshrc")))
+
+        // Live env var should satisfy audit even without yolomac shell file
+        let fs2 = try SandboxFileSystem()
+        defer { fs2.cleanup() }
+        fs2.envVars["HOMEBREW_CASK_OPTS"] = "--no-quarantine"
+        let ctx2 = SettingContext(fs: fs2, runner: runner, hardware: sampleHardware, profile: .agentic)
+        XCTAssertEqual(BrewNoQuarantineRule().audit(context: ctx2).status, .configured)
+    }
+
+    func testTouchIDSudoIncludesPamReattachAndPrivateStaging() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        try fs.writeString("# template\n", toPath: TouchIDSudoRule.sudoTemplatePath)
+        try fs.writeString("binary", toPath: "/opt/homebrew/lib/pam/pam_reattach.so")
+
+        var stagedSource: String? = nil
+        var capturedContent: String? = nil
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/which", args == ["tmux"] {
+                return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/tmux\n", stderr: "")
+            }
+            if exe == "/usr/bin/sudo", args.contains("/usr/bin/install") {
+                // args: ["-n", "/usr/bin/install", "-m", "0444", "-o", "root", "-g", "wheel", tempPath, dest]
+                if args.count >= 9 {
+                    stagedSource = args[8]
+                    capturedContent = try? fs.readString(atPath: args[8])
+                }
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+        let res = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.touchid-sudo"])
+        XCTAssertEqual(res.outcomes.first?.status, .applied)
+        XCTAssertTrue(stagedSource?.contains("/.config/yolomac/tmp/") == true, "Must stage in user-private 0700 dir, never /tmp")
+        XCTAssertTrue(capturedContent?.contains("pam_reattach.so") == true)
+        XCTAssertTrue(capturedContent?.contains("pam_tid.so") == true)
+    }
+
+    func testAckStoreAndRustPauseResumeRoundTrip() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let runner = MockCommandRunner()
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+
+        // Before ack, security.dev-tools is guidedRequired
+        let before = YoloMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
+        XCTAssertEqual(before.items.first?.status, .guidedRequired)
+
+        _ = try AckStore(fs: fs).acknowledge(["security.dev-tools"])
+        let after = YoloMacEngine.audit(context: ctx, onlyIDs: ["security.dev-tools"])
+        XCTAssertEqual(after.items.first?.status, .configured)
+
+        // Rust external pause & resume
+        try fs.createDirectory(atPath: "/Volumes/DevSSD")
+        try fs.writeString("[build]\nbuild-dir = \"/Volumes/DevSSD/yolomac-build.noindex/{workspace-path-hash}\"\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
+        let pausedMsg = try RustExternalManager.pauseExternalBuildDir(fs: fs, dryRun: false)
+        XCTAssertTrue(pausedMsg.contains("Paused external build-dir"))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("DevBuild.noindex/cargo/{workspace-path-hash}"))
+
+        let resumedMsg = try RustExternalManager.resumeExternalBuildDir(fs: fs, dryRun: false)
+        XCTAssertTrue(resumedMsg.contains("Resumed external build-dir"))
+        XCTAssertTrue(try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml")).contains("/Volumes/DevSSD/yolomac-build.noindex/{workspace-path-hash}"))
     }
 }

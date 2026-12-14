@@ -1,5 +1,18 @@
 import Foundation
 
+public enum DetectedShell: String, Sendable, Equatable {
+    case zsh
+    case bash
+    case fish
+
+    public static func from(loginShellPath: String) -> DetectedShell {
+        let lower = URL(fileURLWithPath: loginShellPath).lastPathComponent.lowercased()
+        if lower == "fish" { return .fish }
+        if lower == "bash" { return .bash }
+        return .zsh
+    }
+}
+
 public struct SettingContext: Sendable {
     public let fs: FileSystemProviding
     public let runner: CommandRunner
@@ -8,6 +21,7 @@ public struct SettingContext: Sendable {
     public let rustOptions: RustOptions
     public let openGuidedPanes: Bool
     public let allowSudo: Bool
+    public let noShellRC: Bool
     public let explicitOptIns: Set<String>
     public let backupDirectory: String
 
@@ -19,6 +33,7 @@ public struct SettingContext: Sendable {
         rustOptions: RustOptions = RustOptions(),
         openGuidedPanes: Bool = false,
         allowSudo: Bool = true,
+        noShellRC: Bool = false,
         explicitOptIns: Set<String> = [],
         backupDirectory: String = ""
     ) {
@@ -29,16 +44,37 @@ public struct SettingContext: Sendable {
         self.rustOptions = rustOptions
         self.openGuidedPanes = openGuidedPanes
         self.allowSudo = allowSudo
+        self.noShellRC = noShellRC
         self.explicitOptIns = explicitOptIns
         self.backupDirectory = backupDirectory
+    }
+
+    public var detectedShell: DetectedShell {
+        DetectedShell.from(loginShellPath: fs.loginShellPath)
     }
 
     public var yolomacConfigDir: String {
         fs.expandTilde("~/.config/yolomac")
     }
 
+    public var privateTempDir: String {
+        "\(yolomacConfigDir)/tmp"
+    }
+
     public var shellEnvFile: String {
-        "\(yolomacConfigDir)/env.zsh"
+        switch detectedShell {
+        case .zsh: return "\(yolomacConfigDir)/env.zsh"
+        case .bash: return "\(yolomacConfigDir)/env.sh"
+        case .fish: return fs.expandTilde("~/.config/fish/conf.d/yolomac.fish")
+        }
+    }
+
+    public var shellRCFile: String? {
+        switch detectedShell {
+        case .zsh: return fs.expandTilde("~/.zshrc")
+        case .bash: return fs.expandTilde("~/.bash_profile")
+        case .fish: return nil // fish auto-loads ~/.config/fish/conf.d/*.fish natively
+        }
     }
 
     public var zshrcFile: String {
@@ -59,6 +95,19 @@ public protocol SettingRule: Sendable {
 // MARK: - Shared Helpers for Rules
 
 public enum RuleHelpers {
+    /// Creates a temporary file inside a user-private `0700` directory (`~/.config/yolomac/tmp`)
+    /// rather than world-writable `/tmp`, preventing symlink/TOCTOU risks before `sudo install`.
+    public static func writePrivateTempFile(
+        prefix: String,
+        content: String,
+        context: SettingContext
+    ) throws -> String {
+        try context.fs.createDirectory(atPath: context.privateTempDir, posixPermissions: 0o700)
+        let path = "\(context.privateTempDir)/\(prefix)-\(UUID().uuidString)"
+        try context.fs.writeString(content, toPath: path, posixPermissions: 0o600)
+        return path
+    }
+
     public static func snapshotFileForRevert(
         ruleID: String,
         path: String,
@@ -66,7 +115,6 @@ public enum RuleHelpers {
         records: inout [RevertRecord],
         summary: String
     ) throws {
-        // Avoid duplicate snapshot of the same path within one receipt.
         if records.contains(where: { $0.kind == .restoreFile && $0.payload["path"] == path }) {
             return
         }
@@ -92,7 +140,28 @@ public enum RuleHelpers {
         ))
     }
 
-    /// Updates a named section in `~/.config/yolomac/env.zsh` and ensures `~/.zshrc` sources it.
+    /// Converts simple POSIX `export KEY="VALUE"` lines into fish `set -gx KEY "VALUE"` when shell == .fish.
+    public static func renderShellBody(posixLines: String, for shell: DetectedShell) -> String {
+        guard shell == .fish else { return posixLines }
+        return posixLines.components(separatedBy: .newlines).map { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("export "), let eqIdx = line.firstIndex(of: "=") {
+                let key = String(line[line.index(line.startIndex, offsetBy: 7)..<eqIdx]).trimmingCharacters(in: .whitespaces)
+                let val = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+                return "set -gx \(key) \(val)"
+            }
+            if line.hasPrefix("ulimit -n ") {
+                let parts = line.split(whereSeparator: { $0.isWhitespace })
+                if parts.count >= 3 {
+                    return "ulimit -n \(parts[2]) 2>/dev/null; or true"
+                }
+            }
+            return raw
+        }.joined(separator: "\n")
+    }
+
+    /// Updates a named section in `~/.config/yolomac/env.{zsh,sh}` (or fish conf.d)
+    /// and hooks `~/.zshrc` / `~/.bash_profile` unless `context.noShellRC` is set.
     public static func upsertShellEnvSection(
         ruleID: String,
         section: String,
@@ -101,22 +170,30 @@ public enum RuleHelpers {
         dryRun: Bool,
         records: inout [RevertRecord]
     ) throws -> Bool {
-        let existingEnv = (try? context.fs.readString(atPath: context.shellEnvFile)) ?? """
+        let shell = context.detectedShell
+        let formattedBody = renderShellBody(posixLines: body, for: shell)
+        let envFile = context.shellEnvFile
+
+        let existingEnv = (try? context.fs.readString(atPath: envFile)) ?? """
         # Managed by yolomac — safe to inspect, reverted via `yolomac revert`
         """
-        let updatedEnv = ManagedBlock.upsert(section: section, body: body, in: existingEnv)
+        let updatedEnv = ManagedBlock.upsert(section: section, body: formattedBody, in: existingEnv)
+        let envChanged = updatedEnv != existingEnv || !context.fs.fileExists(atPath: envFile)
 
-        let existingZshrc = (try? context.fs.readString(atPath: context.zshrcFile)) ?? ""
-        let hookBody = """
-        # Load yolomac developer environment settings
-        [[ -f "$HOME/.config/yolomac/env.zsh" ]] && source "$HOME/.config/yolomac/env.zsh"
-        """
-        let updatedZshrc = ManagedBlock.upsert(section: "shell", body: hookBody, in: existingZshrc)
+        var rcChanged = false
+        var updatedRC = ""
+        if !context.noShellRC, let rcFile = context.shellRCFile {
+            let existingRC = (try? context.fs.readString(atPath: rcFile)) ?? ""
+            let envRel = shell == .bash ? "$HOME/.config/yolomac/env.sh" : "$HOME/.config/yolomac/env.zsh"
+            let hookBody = """
+            # Load yolomac developer environment settings
+            [ -f "\(envRel)" ] && . "\(envRel)"
+            """
+            updatedRC = ManagedBlock.upsert(section: "shell", body: hookBody, in: existingRC)
+            rcChanged = updatedRC != existingRC || !context.fs.fileExists(atPath: rcFile)
+        }
 
-        let envChanged = updatedEnv != existingEnv || !context.fs.fileExists(atPath: context.shellEnvFile)
-        let zshrcChanged = updatedZshrc != existingZshrc || !context.fs.fileExists(atPath: context.zshrcFile)
-
-        guard envChanged || zshrcChanged else {
+        guard envChanged || rcChanged else {
             return false
         }
 
@@ -127,34 +204,72 @@ public enum RuleHelpers {
         if envChanged {
             try snapshotFileForRevert(
                 ruleID: ruleID,
-                path: context.shellEnvFile,
+                path: envFile,
                 context: context,
                 records: &records,
-                summary: "Restore ~/.config/yolomac/env.zsh"
+                summary: "Restore \(envFile)"
             )
-            try context.fs.writeString(updatedEnv, toPath: context.shellEnvFile)
+            try context.fs.writeString(updatedEnv, toPath: envFile)
         }
-        if zshrcChanged {
+        if rcChanged, let rcFile = context.shellRCFile {
             try snapshotFileForRevert(
                 ruleID: ruleID,
-                path: context.zshrcFile,
+                path: rcFile,
                 context: context,
                 records: &records,
-                summary: "Restore ~/.zshrc"
+                summary: "Restore \(rcFile)"
             )
-            try context.fs.writeString(updatedZshrc, toPath: context.zshrcFile)
+            try context.fs.writeString(updatedRC, toPath: rcFile)
         }
         return true
     }
 
     public static func shellEnvContains(section: String, expectedSubstring: String, context: SettingContext) -> Bool {
-        guard let env = try? context.fs.readString(atPath: context.shellEnvFile),
-              let zshrc = try? context.fs.readString(atPath: context.zshrcFile) else {
+        guard let env = try? context.fs.readString(atPath: context.shellEnvFile) else {
             return false
         }
-        return ManagedBlock.contains(section: section, in: env)
-            && env.contains(expectedSubstring)
-            && ManagedBlock.contains(section: "shell", in: zshrc)
+        guard ManagedBlock.contains(section: section, in: env) && env.contains(expectedSubstring) else {
+            return false
+        }
+        if context.noShellRC || context.shellRCFile == nil {
+            return true
+        }
+        if let rcFile = context.shellRCFile,
+           let rc = try? context.fs.readString(atPath: rcFile) {
+            return ManagedBlock.contains(section: "shell", in: rc)
+        }
+        return false
+    }
+
+    /// Checks whether an environment setting is already active either in the live process environment,
+    /// modular `~/.config/zsh/conf.d/*.zsh`, `~/.config/fish/conf.d/*.fish`, or yolomac's managed shell env.
+    public static func isEnvConfigured(
+        varName: String,
+        expectedSubstring: String,
+        section: String,
+        context: SettingContext
+    ) -> Bool {
+        if let live = context.fs.environmentVariable(varName), live.contains(expectedSubstring) {
+            return true
+        }
+        if shellEnvContains(section: section, expectedSubstring: expectedSubstring, context: context) {
+            return true
+        }
+        let zshConfD = context.fs.expandTilde("~/.config/zsh/conf.d")
+        for file in context.fs.listDirectory(atPath: zshConfD) where file.hasSuffix(".zsh") {
+            if let text = try? context.fs.readString(atPath: "\(zshConfD)/\(file)"),
+               text.contains(varName) && text.contains(expectedSubstring) {
+                return true
+            }
+        }
+        let fishConfD = context.fs.expandTilde("~/.config/fish/conf.d")
+        for file in context.fs.listDirectory(atPath: fishConfD) where file.hasSuffix(".fish") {
+            if let text = try? context.fs.readString(atPath: "\(fishConfD)/\(file)"),
+               text.contains(varName) && text.contains(expectedSubstring) {
+                return true
+            }
+        }
+        return false
     }
 
     public static func readDefault(domain: String, key: String, runner: CommandRunner) -> String? {
