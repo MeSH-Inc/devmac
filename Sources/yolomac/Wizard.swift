@@ -68,9 +68,9 @@ enum InteractiveWizard {
 
             print("")
             print("Select Rust compiler cache backend:")
-            print("  1) \(TerminalUI.cyan("sccache")) — Mature, Homebrew-bottled, pairs with stable-TMPDIR LaunchAgent (Recommended)")
-            print("  2) \(TerminalUI.cyan("kache"))   — Blake3 + SQLite + zero-copy APFS reflinks/hardlinks for multi-worktree dedup")
-            print("  3) \(TerminalUI.cyan("zccache")) — Persistent daemon + redb + APFS reflinks/hardlinks (Rust + C/C++)")
+            print("  1) \(TerminalUI.cyan("sccache")) — Best default: Homebrew-bottled, Rust + C/C++ -sys crates, stable-TMPDIR LaunchAgent")
+            print("  2) \(TerminalUI.cyan("kache"))   — Best for heavy git worktrees: blake3 + SQLite + zero-copy APFS reflinks/hardlinks")
+            print("  3) \(TerminalUI.cyan("zccache")) — Experimental: persistent daemon + redb + FS watcher + APFS reflinks")
             print("  4) \(TerminalUI.cyan("none"))    — Rely on Cargo build-dir + incremental compilation only")
             let cacheChoice = prompt("Cache backend (1/2/3/4)", defaultValue: "1")
             switch cacheChoice {
@@ -78,6 +78,10 @@ enum InteractiveWizard {
             case "3", "zccache": rustOptions.cacheBackend = .zccache
             case "4", "none": rustOptions.cacheBackend = .none
             default: rustOptions.cacheBackend = .sccache
+            }
+            if let bin = rustOptions.cacheBackend.binaryName, runner.which(bin) == nil {
+                print(TerminalUI.yellow("  Note: `\(bin)` is not on PATH yet — yolomac will configure env dirs cleanly and omit rustc-wrapper until you install it:"))
+                print(TerminalUI.dim("        \(rustOptions.cacheBackend.installHint)"))
             }
 
             rustOptions.ssdFriendlyDebugProfile = promptYesNo(

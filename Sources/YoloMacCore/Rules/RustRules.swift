@@ -613,8 +613,8 @@ public struct RustToolingAuditRule: SettingRule {
     public let metadata = SettingMetadata(
         id: "rust.tooling-audit",
         category: .rust,
-        title: "Audit Rust toolchain, cache binary & cargo-nextest",
-        summary: "Verifies Cargo version (1.91+ for native build.build-dir, 1.88+ for cache GC), selected compiler cache binary, and cargo-nextest for fast agentic tests.",
+        title: "Audit Rust toolchain, cache backend, nextest, binstall, hakari & sweep",
+        summary: "Verifies Cargo version (1.91+ build.build-dir, 1.88+ cache GC), compiler cache binary (sccache/kache/zccache), cargo-nextest, cargo-binstall, cargo-hakari, and cargo-sweep.",
         profile: .standard,
         automation: .auditOnly,
         reversible: true
@@ -626,43 +626,71 @@ public struct RustToolingAuditRule: SettingRule {
         guard context.rustOptions.enabled else {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "Optional Rust module not enabled.")
         }
-        var notes: [String] = []
-        var missing: [String] = []
+        var installed: [String] = []
+        var missingRequired: [String] = []
+        var recommendedTools: [String] = []
 
         if let ver = RustCargoConfigRule.detectCargoVersion(runner: context.runner) {
             if ver >= SemanticVersion(1, 91, 0) {
-                notes.append("Cargo \(ver.major).\(ver.minor).\(ver.patch) (supports native build.build-dir + cache GC)")
+                installed.append("Cargo \(ver.major).\(ver.minor).\(ver.patch) (native build.build-dir + cache GC)")
             } else if ver >= SemanticVersion(1, 88, 0) {
-                notes.append("Cargo \(ver.major).\(ver.minor).\(ver.patch) (supports cache GC; upgrade to ≥1.91 for native build.build-dir)")
+                installed.append("Cargo \(ver.major).\(ver.minor).\(ver.patch) (cache GC; upgrade ≥1.91 for build.build-dir)")
             } else {
-                notes.append("Cargo \(ver.major).\(ver.minor).\(ver.patch) (upgrade to ≥1.91 for native build.build-dir)")
+                installed.append("Cargo \(ver.major).\(ver.minor).\(ver.patch) (upgrade ≥1.91 for build.build-dir)")
             }
         } else {
-            missing.append("cargo not found on PATH (install via rustup)")
+            missingRequired.append("cargo not found on PATH (install via rustup)")
         }
 
         if let bin = context.rustOptions.cacheBackend.binaryName {
             if let path = context.runner.which(bin) {
-                notes.append("\(bin): \(path)")
+                installed.append("\(bin): \(path)")
             } else {
-                missing.append("\(bin) missing (\(context.rustOptions.cacheBackend.installHint))")
+                missingRequired.append("\(bin) missing — \(context.rustOptions.cacheBackend.installHint)")
             }
         }
 
-        if let nextest = context.runner.which("cargo-nextest") {
-            notes.append("cargo-nextest: \(nextest)")
+        let hasBinstall = context.runner.which("cargo-binstall") != nil
+        if let path = context.runner.which("cargo-binstall") {
+            installed.append("cargo-binstall: \(path)")
         } else {
-            missing.append("cargo-nextest missing (install via `brew install cargo-nextest` or `cargo binstall cargo-nextest`)")
+            recommendedTools.append("cargo-binstall (fast pre-built ARM64 installs): brew install cargo-binstall")
         }
 
-        if missing.isEmpty {
-            return AuditReportItem(metadata: metadata, status: .configured, detail: notes.joined(separator: " | "))
+        let installPrefix = hasBinstall ? "cargo binstall -y" : "cargo install"
+
+        if let nextest = context.runner.which("cargo-nextest") {
+            installed.append("cargo-nextest: \(nextest)")
+        } else {
+            missingRequired.append("cargo-nextest (fast parallel tests + per-test timeouts): brew install cargo-nextest (or `\(installPrefix) cargo-nextest`)")
+        }
+
+        if let hakari = context.runner.which("cargo-hakari") {
+            installed.append("cargo-hakari: \(hakari)")
+        } else {
+            recommendedTools.append("cargo-hakari (unifies workspace features to stop duplicate dep rebuilds): \(installPrefix) cargo-hakari")
+        }
+
+        if let sweep = context.runner.which("cargo-sweep") {
+            installed.append("cargo-sweep: \(sweep)")
+        } else {
+            recommendedTools.append("cargo-sweep (safe stale target/ pruning): \(installPrefix) cargo-sweep")
+        }
+
+        let allMissing = missingRequired + recommendedTools
+        if allMissing.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .configured,
+                detail: installed.joined(separator: " | ")
+            )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .warning,
-            detail: (notes + missing).joined(separator: " | "),
-            remediation: "Install missing Rust tooling for fastest agentic loops."
+            detail: installed.joined(separator: " | ") + (installed.isEmpty ? "" : " | ") + "\(allMissing.count) recommended tool(s) not installed.",
+            remediation: "Install missing tools (start with `brew install cargo-binstall` to fetch pre-built ARM64 binaries instead of compiling from source).",
+            suggestedItems: allMissing
         )
     }
 
@@ -672,7 +700,8 @@ public struct RustToolingAuditRule: SettingRule {
             ruleID: metadata.id,
             title: metadata.title,
             status: item.status == .warning ? .warning : .alreadyConfigured,
-            detail: item.detail
+            detail: item.detail,
+            suggestedItems: item.suggestedItems
         )
     }
 }

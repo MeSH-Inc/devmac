@@ -312,4 +312,33 @@ final class EngineApplyRevertTests: XCTestCase {
         let cursor = try XCTUnwrap(detected.first(where: { $0.name == "Cursor" }))
         XCTAssertEqual(cursor.bundleID, "com.cursor.real.bundleid")
     }
+
+    func testRustToolingAuditSurfacesMissingBinstallHakariSweep() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let runner = MockCommandRunner { exe, args in
+            if exe == "cargo", args == ["--version"] {
+                return CommandResult(exitCode: 0, stdout: "cargo 1.99.1 (5f94df478 2026-08-27)\n", stderr: "")
+            }
+            if exe == "/usr/bin/which", args == ["sccache"] {
+                return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/sccache\n", stderr: "")
+            }
+            if exe == "/usr/bin/which", args == ["cargo-nextest"] {
+                return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/cargo-nextest\n", stderr: "")
+            }
+            return CommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let ctx = SettingContext(
+            fs: fs,
+            runner: runner,
+            hardware: sampleHardware,
+            profile: .standard,
+            rustOptions: RustOptions(enabled: true, cacheBackend: .sccache)
+        )
+        let report = RustToolingAuditRule().audit(context: ctx)
+        XCTAssertEqual(report.status, .warning)
+        XCTAssertTrue(report.suggestedItems.contains(where: { $0.contains("cargo-binstall") }))
+        XCTAssertTrue(report.suggestedItems.contains(where: { $0.contains("cargo-hakari") }))
+        XCTAssertTrue(report.suggestedItems.contains(where: { $0.contains("cargo-sweep") }))
+    }
 }

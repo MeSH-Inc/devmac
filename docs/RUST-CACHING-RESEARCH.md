@@ -45,4 +45,18 @@ Neither layer alone solves everything:
 4. **SSD-Write-Friendly Debug Profile (Opt-In)**:
    - `split-debuginfo = "unpacked"` skips slow, write-heavy `dsymutil` bundling on macOS.
    - `debug = "line-tables-only"` in `[profile.dev]` + `debug = false` in `[profile.dev.package."*"]` cuts object-file write amplification dramatically while keeping readable panic backtraces.
-5. **Incremental vs. Cache Trade-Off**: Cargo's default `incremental = true` skips `sccache` for local workspace crates (while still letting `sccache` cache every non-incremental registry dependency!). For ephemeral agent worktrees, passing `CARGO_INCREMENTAL=0` (or using `kache`/`zccache` with APFS reflinks) maximizes cross-worktree hits and slashes `incremental/` disk bloat.
+5. **Incremental vs. Cache Trade-Off**: Cargo's default `incremental = true` skips `sccache` for local workspace crates (while still letting `sccache` cache every non-incremental registry dependency!). For ephemeral agent worktrees, passing `CARGO_INCREMENTAL=0` (or using `kache` with APFS reflinks) maximizes cross-worktree hits and slashes `incremental/` disk bloat.
+
+---
+
+## Recommended Non-Default Rust Tooling on macOS Apple Silicon
+
+| Tool | Role | Verdict |
+|---|---|---|
+| **`cargo-nextest`** | Per-test process isolation, fast parallel scheduling, clean LLM-friendly output, hard per-test timeouts (`slow-timeout` / `terminate-after`) | **Must-have** *(pair with macOS Developer Tools exemption so `syspolicyd` doesn't scan every test binary)* |
+| **`cargo-binstall`** | Fetches pre-built macOS ARM64 binaries instead of compiling Cargo plugins from source | **Must-have** *(saves minutes + SSD writes)* |
+| **`cargo-hakari`** | Generates a `workspace-hack` crate to unify dependency feature flags across multi-crate workspaces | **High ROI** for 5+ crate workspaces *(stops 10×–50× duplicate `serde`/`tokio`/`sqlx-core` feature-variant rebuilds)* |
+| **`cargo-sweep`** | Prunes stale workspace `target/` / `build-dir` artifacts older than N days or from old toolchains | **Recommended** alongside Cargo 1.88+ global cache GC |
+| **`bacon`** | Low-overhead background `check`/`clippy`/`nextest` TUI watcher | **Recommended** for human inner loop |
+| **`rustc_codegen_cranelift`** | Nightly-only fast debug codegen backend (2–4× faster codegen on Apple Silicon) | **Selective opt-in** per pure-Rust repo (keep out of global default config) |
+| **`wild` / `mold` / `zld` / `lld`** | Alternative linkers | **Skip on macOS** (`wild` targets Linux/Wasm; Apple's native `ld_prime` + `split-debuginfo = "unpacked"` wins on Mach-O) |
