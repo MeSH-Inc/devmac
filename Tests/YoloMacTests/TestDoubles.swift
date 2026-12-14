@@ -9,8 +9,10 @@ final class MockCommandRunner: CommandRunner, @unchecked Sendable {
 
     private let lock = NSLock()
     private var _calls: [Call] = []
+    private var _sudoAuthCalls: Int = 0
     private var handler: (String, [String]) -> CommandResult
     var isRoot: Bool = false
+    var sudoAuthSucceeds: Bool = true
 
     init(handler: @escaping (String, [String]) -> CommandResult = { _, _ in CommandResult(exitCode: 0, stdout: "", stderr: "") }) {
         self.handler = handler
@@ -20,6 +22,20 @@ final class MockCommandRunner: CommandRunner, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _calls
+    }
+
+    var sudoAuthCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _sudoAuthCalls
+    }
+
+    func authenticateSudoInteractively() -> Bool {
+        lock.lock()
+        _sudoAuthCalls += 1
+        let ok = sudoAuthSucceeds
+        lock.unlock()
+        return ok
     }
 
     func setHandler(_ newHandler: @escaping (String, [String]) -> CommandResult) {

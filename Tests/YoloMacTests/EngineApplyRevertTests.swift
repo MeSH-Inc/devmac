@@ -121,7 +121,7 @@ final class EngineApplyRevertTests: XCTestCase {
             if exe == "/usr/sbin/DevToolsSecurity" {
                 return CommandResult(exitCode: 0, stdout: devToolsEnabled ? "Developer mode is currently enabled.\n" : "Developer mode is currently disabled.\n", stderr: "")
             }
-            if exe == "/usr/bin/sudo", args.first == "/usr/sbin/DevToolsSecurity" {
+            if exe == "/usr/bin/sudo", args.contains("/usr/sbin/DevToolsSecurity") {
                 devToolsEnabled = args.contains("-enable")
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
@@ -340,5 +340,52 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertTrue(report.suggestedItems.contains(where: { $0.contains("cargo-binstall") }))
         XCTAssertTrue(report.suggestedItems.contains(where: { $0.contains("cargo-hakari") }))
         XCTAssertTrue(report.suggestedItems.contains(where: { $0.contains("cargo-sweep") }))
+    }
+
+    func testInteractiveSudoWarmupCalledOnceAndAbortsCleanlyOnFailure() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let runner = MockCommandRunner { exe, _ in
+            if exe == "/usr/sbin/DevToolsSecurity" {
+                return CommandResult(exitCode: 0, stdout: "Developer mode is currently disabled.\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+
+        // Dry-run must never prompt for sudo.
+        _ = try YoloMacEngine.apply(context: ctx, dryRun: true, onlyIDs: ["security.devtools-security"])
+        XCTAssertEqual(runner.sudoAuthCalls, 0)
+
+        // Failed sudo auth aborts cleanly before mutating anything.
+        runner.sudoAuthSucceeds = false
+        let failed = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.devtools-security"])
+        XCTAssertEqual(runner.sudoAuthCalls, 1)
+        XCTAssertEqual(failed.outcomes.first?.ruleID, "sudo.auth")
+        XCTAssertEqual(failed.outcomes.first?.status, .failed)
+        XCTAssertFalse(runner.calls.contains(where: { $0.executable == "/usr/bin/sudo" }))
+    }
+
+    func testMaxFilesRespectsExistingZshConfDUlimitWithoutTouchingZshrc() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let originalZshrc = "# managed by fluffyzsh\n"
+        try fs.writeString(originalZshrc, toPath: fs.expandTilde("~/.zshrc"))
+        try fs.writeString("ulimit -n 65536 2>/dev/null || true\n", toPath: fs.expandTilde("~/.config/zsh/conf.d/25-dev-hygiene.zsh"))
+
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/bin/launchctl", args == ["limit", "maxfiles"] {
+                return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
+        let res = try YoloMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["limits.maxfiles"])
+        XCTAssertEqual(res.outcomes.first?.status, .applied)
+        // ~/.zshrc stayed completely untouched!
+        XCTAssertEqual(try fs.readString(atPath: fs.expandTilde("~/.zshrc")), originalZshrc)
+        XCTAssertFalse(fs.fileExists(atPath: fs.expandTilde("~/.config/yolomac/env.zsh")))
     }
 }

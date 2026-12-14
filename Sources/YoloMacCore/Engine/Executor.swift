@@ -85,6 +85,21 @@ public enum YoloMacEngine {
             explicitOptIns: context.explicitOptIns
         )
 
+        let needsSudo = rules.contains {
+            $0.metadata.automation == .autoSudo || $0.metadata.id == "security.dev-tools"
+        }
+        if !dryRun && context.allowSudo && needsSudo && !context.runner.isRoot {
+            guard context.runner.authenticateSudoInteractively() else {
+                let failedOutcome = ActionOutcome(
+                    ruleID: "sudo.auth",
+                    title: "Administrator authentication (sudo -v)",
+                    status: .failed,
+                    detail: "Interactive sudo authentication failed or was cancelled. Re-run with `--no-sudo` to apply user-level rules only, or run `sudo -v` first."
+                )
+                return ApplySummary(dryRun: false, profile: context.profile, receiptPath: nil, outcomes: [failedOutcome])
+            }
+        }
+
         var outcomes: [ActionOutcome] = []
         var records: [RevertRecord] = []
 
@@ -122,6 +137,28 @@ public enum YoloMacEngine {
         allowSudo: Bool,
         dryRun: Bool
     ) -> RevertSummary {
+        let sudoRevertKinds: Set<RevertActionKind> = [
+            .mdutilRestore, .tmutilRemoveVolumeExclusion, .devToolsSecurityRestore,
+            .sudoLocalRestore, .launchDaemonRemove, .pmsetACRestore,
+        ]
+        let needsSudo = receipt.records.contains { sudoRevertKinds.contains($0.kind) }
+        if !dryRun && allowSudo && needsSudo && !runner.isRoot {
+            guard runner.authenticateSudoInteractively() else {
+                return RevertSummary(
+                    dryRun: false,
+                    receiptID: receipt.id,
+                    outcomes: [
+                        ActionOutcome(
+                            ruleID: "sudo.auth",
+                            title: "Administrator authentication (sudo -v)",
+                            status: .failed,
+                            detail: "Interactive sudo authentication failed or was cancelled. Re-run with `--no-sudo` to revert user-level items only."
+                        ),
+                    ]
+                )
+            }
+        }
+
         var outcomes: [ActionOutcome] = []
 
         // Revert in reverse order of application so dependencies unwind cleanly.

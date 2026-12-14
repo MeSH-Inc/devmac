@@ -23,6 +23,10 @@ public protocol CommandRunner: Sendable {
         timeoutSeconds: Double?
     ) -> CommandResult
 
+    /// Authenticates sudo interactively on the real terminal TTY (`sudo -v`)
+    /// so password / Touch ID prompts are never swallowed behind captured pipes.
+    func authenticateSudoInteractively() -> Bool
+
     var isRoot: Bool { get }
 }
 
@@ -31,11 +35,15 @@ public extension CommandRunner {
         run(executable, arguments: arguments, environment: nil, timeoutSeconds: 15.0)
     }
 
+    func authenticateSudoInteractively() -> Bool {
+        true
+    }
+
     func runSudo(_ executable: String, _ arguments: [String] = []) -> CommandResult {
         if isRoot {
             return run(executable, arguments: arguments, environment: nil, timeoutSeconds: 30.0)
         }
-        return run("/usr/bin/sudo", arguments: [executable] + arguments, environment: nil, timeoutSeconds: 60.0)
+        return run("/usr/bin/sudo", arguments: ["-n", executable] + arguments, environment: nil, timeoutSeconds: 60.0)
     }
 
     func which(_ binary: String) -> String? {
@@ -51,6 +59,29 @@ public final class LiveCommandRunner: CommandRunner, @unchecked Sendable {
 
     public var isRoot: Bool {
         geteuid() == 0
+    }
+
+    public func authenticateSudoInteractively() -> Bool {
+        if isRoot { return true }
+        // Fast path: already have a warm sudo credential timestamp.
+        if run("/usr/bin/sudo", arguments: ["-n", "true"], environment: nil, timeoutSeconds: 5.0).succeeded {
+            return true
+        }
+        // Run `sudo -v` with inherited terminal stdio (no pipes, no timeout) so
+        // macOS renders the real Password / Touch ID prompt directly to the user's TTY.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-v"]
+        process.standardInput = FileHandle.standardInput
+        process.standardOutput = FileHandle.standardOutput
+        process.standardError = FileHandle.standardError
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     public func run(

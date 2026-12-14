@@ -52,10 +52,25 @@ public struct MaxFilesLimitRule: SettingRule {
         return Int(tokens[1])
     }
 
+    private func shellAlreadyRaisesUlimit(context: SettingContext) -> Bool {
+        let target = "ulimit -n \(Self.softLimit)"
+        if RuleHelpers.shellEnvContains(section: "limits", expectedSubstring: target, context: context) {
+            return true
+        }
+        // Respect modular zsh conf.d setups (e.g., ~/.config/zsh/conf.d/*.zsh) without mutating ~/.zshrc.
+        let confD = context.fs.expandTilde("~/.config/zsh/conf.d")
+        for file in context.fs.listDirectory(atPath: confD) where file.hasSuffix(".zsh") {
+            if let body = try? context.fs.readString(atPath: "\(confD)/\(file)"), body.contains(target) {
+                return true
+            }
+        }
+        return false
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         let soft = currentLaunchdSoftLimit(runner: context.runner)
         let daemonExists = context.fs.fileExists(atPath: Self.launchDaemonPath)
-        let shellSet = RuleHelpers.shellEnvContains(section: "limits", expectedSubstring: "ulimit -n \(Self.softLimit)", context: context)
+        let shellSet = shellAlreadyRaisesUlimit(context: context)
 
         if let s = soft, s >= Self.softLimit, shellSet {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "launchd maxfiles soft limit is \(s) and shell ulimit -n \(Self.softLimit) is configured.")
@@ -65,7 +80,7 @@ public struct MaxFilesLimitRule: SettingRule {
             metadata: metadata,
             status: .needsAction,
             detail: "launchd maxfiles soft limit is \(softDesc) (daemon installed: \(daemonExists ? "yes" : "no"), shell ulimit: \(shellSet ? "yes" : "no")).",
-            remediation: "Install \(Self.launchDaemonPath) and set `ulimit -n \(Self.softLimit)` in ~/.config/yolomac/env.zsh."
+            remediation: "Install \(Self.launchDaemonPath) and set `ulimit -n \(Self.softLimit)` in your shell config."
         )
     }
 
@@ -74,40 +89,52 @@ public struct MaxFilesLimitRule: SettingRule {
         if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
         }
-        let cmds = [
-            "Write ulimit -n \(Self.softLimit) to ~/.config/yolomac/env.zsh",
-            "sudo install -m 0644 \(Self.launchDaemonPath)",
-            "sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)",
-        ]
+        let needsShellEdit = !shellAlreadyRaisesUlimit(context: context)
+        var cmds: [String] = []
+        if needsShellEdit {
+            cmds.append("Write ulimit -n \(Self.softLimit) to ~/.config/yolomac/env.zsh")
+        }
+        cmds.append("sudo install -m 0644 \(Self.launchDaemonPath)")
+        cmds.append("sudo launchctl limit maxfiles \(Self.softLimit) \(Self.hardLimit)")
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would raise launchd maxfiles to \(Self.softLimit)/\(Self.hardLimit) and configure shell ulimit -n \(Self.softLimit).",
+                detail: "Would raise launchd maxfiles to \(Self.softLimit)/\(Self.hardLimit)" + (needsShellEdit ? " and configure shell ulimit -n \(Self.softLimit)." : " (shell ulimit already configured)."),
                 commands: cmds
             )
         }
-        do {
-            _ = try RuleHelpers.upsertShellEnvSection(
-                ruleID: metadata.id,
-                section: "limits",
-                body: "ulimit -n \(Self.softLimit) 2>/dev/null || true",
-                context: context,
-                dryRun: false,
-                records: &records
-            )
-        } catch {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+        if needsShellEdit {
+            do {
+                _ = try RuleHelpers.upsertShellEnvSection(
+                    ruleID: metadata.id,
+                    section: "limits",
+                    body: "ulimit -n \(Self.softLimit) 2>/dev/null || true",
+                    context: context,
+                    dryRun: false,
+                    records: &records
+                )
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
+            }
         }
 
         if !context.allowSudo {
+            if needsShellEdit {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .applied,
+                    detail: "Configured shell `ulimit -n \(Self.softLimit)` (skipped system LaunchDaemon because --no-sudo was specified).",
+                    commands: ["Write ulimit -n \(Self.softLimit) to ~/.config/yolomac/env.zsh"]
+                )
+            }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
-                status: .applied,
-                detail: "Configured shell `ulimit -n \(Self.softLimit)` (skipped system LaunchDaemon because --no-sudo was specified).",
-                commands: [cmds[0]]
+                status: .skipped,
+                detail: "Shell ulimit already configured; skipped system LaunchDaemon because --no-sudo was specified."
             )
         }
 
