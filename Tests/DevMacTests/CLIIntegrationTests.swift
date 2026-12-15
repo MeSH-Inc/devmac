@@ -129,5 +129,62 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(presetFlip.exitCode, 0)
         XCTAssertFalse(presetFlip.stdout.contains("headless.ssh-hardening"))
         XCTAssertFalse(presetFlip.stdout.contains("power.ac-awake"))
+
+        // Removed flags & moved `devmac rust pause` must exit 2 cleanly with helpful diagnostics
+        let oldSpot = try runCLI(["apply", "--disable-boot-spotlight", "--dry-run"])
+        XCTAssertEqual(oldSpot.exitCode, 2)
+        let oldMerge = try runCLI(["apply", "--force-cargo-merge", "--dry-run"])
+        XCTAssertEqual(oldMerge.exitCode, 2)
+        let movedRustPause = try runCLI(["rust", "pause"])
+        XCTAssertEqual(movedRustPause.exitCode, 2)
+        XCTAssertTrue(movedRustPause.stderr.contains("devmac ext pause"))
+    }
+
+    func testLiveHostReadOnlyParsersAndUXFlags() throws {
+        // 1. Default --help stays concise; `help --advanced` exposes Rust fine-tuning & manifest flags.
+        let basicHelp = try runCLI(["--help"])
+        XCTAssertEqual(basicHelp.exitCode, 0)
+        XCTAssertTrue(basicHelp.stdout.contains("devmac help --advanced"))
+        XCTAssertFalse(basicHelp.stdout.contains("--rust-routing"))
+
+        let advHelp = try runCLI(["help", "--advanced"])
+        XCTAssertEqual(advHelp.exitCode, 0)
+        XCTAssertTrue(advHelp.stdout.contains("ADVANCED OPTIONS:"))
+        XCTAssertTrue(advHelp.stdout.contains("--rust-routing"))
+
+        // 2. Real-host `audit --no-manifest --json` parses live macOS launchctl / pmset / sysctl / git cleanly.
+        let auditJSON = try runCLI(["audit", "--no-manifest", "--profile", "standard", "--json"])
+        XCTAssertEqual(auditJSON.exitCode, 0)
+        let auditSummary = try JSONDecoder().decode(AuditSummary.self, from: Data(auditJSON.stdout.utf8))
+        XCTAssertEqual(auditSummary.profile, .standard)
+        XCTAssertFalse(auditSummary.items.isEmpty)
+        XCTAssertGreaterThan(auditSummary.hardware.totalCores, 0)
+        XCTAssertGreaterThan(auditSummary.hardware.memoryGiB, 0)
+
+        // 3. Actionable-first `audit` hides `[OK]` rules unless `--verbose` is passed.
+        let auditDefault = try runCLI(["audit", "--no-manifest", "--profile", "standard"])
+        XCTAssertEqual(auditDefault.exitCode, 0)
+        if auditSummary.configuredCount > 0 {
+            XCTAssertFalse(auditDefault.stdout.contains("[OK]"))
+            XCTAssertTrue(auditDefault.stdout.contains("--verbose"))
+            let auditVerbose = try runCLI(["audit", "--no-manifest", "--profile", "standard", "--verbose"])
+            XCTAssertEqual(auditVerbose.exitCode, 0)
+            XCTAssertTrue(auditVerbose.stdout.contains("[OK]"))
+        }
+
+        // 4. Real-host `status --no-manifest --json`, `volumes --json`, and `rust status --no-manifest --json`.
+        // (Avoids invoking `disk-audit` in unit tests since recursive `du -sk` over large real dev caches can take >60s.)
+        let statusJSON = try runCLI(["status", "--no-manifest", "--json"])
+        XCTAssertEqual(statusJSON.exitCode, 0)
+        let statusObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(statusJSON.stdout.utf8)) as? [String: Any])
+        XCTAssertGreaterThan(statusObj["bootVolumeTotalGiB"] as? Int ?? 0, 0)
+
+        let volJSON = try runCLI(["volumes", "--json"])
+        XCTAssertEqual(volJSON.exitCode, 0)
+        _ = try JSONDecoder().decode([VolumeInfo].self, from: Data(volJSON.stdout.utf8))
+
+        let rustJSON = try runCLI(["rust", "status", "--no-manifest", "--json"])
+        XCTAssertEqual(rustJSON.exitCode, 0)
+        _ = try JSONDecoder().decode(RustExternalStatus.self, from: Data(rustJSON.stdout.utf8))
     }
 }

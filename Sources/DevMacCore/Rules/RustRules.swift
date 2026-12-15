@@ -935,10 +935,24 @@ public enum RustExternalManager {
         let stateWarning = extStatus.stateWarning
 
         var mounted: Bool? = nil
-        let externalPath: String? = [activeBuildDir, activeTargetDir, pausedBuildVal, pausedTargetVal]
-            .compactMap { $0 }
-            .first(where: { $0.hasPrefix("/Volumes/") })
-        if let dir = externalPath {
+        // R7-07: Reuse per-binding UUID-verified mount state from `ExternalOffloadManager.status` across multi-volume setups!
+        let cargoBindings = extStatus.bindings.filter {
+            ($0.name == "Cargo build-dir" || $0.name == "Cargo target-dir")
+                && ($0.activePath.hasPrefix("/Volumes/") || $0.pausedExternalPath?.hasPrefix("/Volumes/") == true)
+        }
+        if !cargoBindings.isEmpty {
+            let anyExternalActive = cargoBindings.contains { $0.state == .externalMounted || $0.state == .externalUnmounted }
+            if anyExternalActive {
+                mounted = cargoBindings
+                    .filter { $0.state == .externalMounted || $0.state == .externalUnmounted }
+                    .allSatisfy { $0.state == .externalMounted }
+            } else {
+                // Paused external Cargo bindings: verify the volume directly against extStatus summary if matching.
+                mounted = extStatus.volumeMounted
+            }
+        } else if let dir = [activeBuildDir, activeTargetDir, pausedBuildVal, pausedTargetVal]
+            .compactMap({ $0 })
+            .first(where: { $0.hasPrefix("/Volumes/") }) {
             let comps = dir.split(separator: "/")
             if comps.count >= 2 {
                 let volPath = "/Volumes/\(comps[1])"

@@ -14,7 +14,7 @@ func runMain() -> Int32 {
 
     switch parsedInvocation.subcommand {
     case .help:
-        print(CLIParser.usageText())
+        print(CLIParser.usageText(advanced: parsedInvocation.showAdvancedHelp || parsedInvocation.listAll))
         return 0
     case .version:
         print("devmac \(CLIParser.versionString)")
@@ -32,7 +32,7 @@ func runMain() -> Int32 {
     }
 
     // Refuse accidental `sudo devmac` so user dotfiles/preferences aren't written as root.
-    let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .ext, .rust, .gc, .ack]
+    let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .ext, .gc, .ack]
     if geteuid() == 0 && ProcessInfo.processInfo.environment["SUDO_USER"] != nil && !parsedInvocation.allowRoot && mutatingSubcommands.contains(parsedInvocation.subcommand) {
         fputs("Error: Do not run `devmac` with `sudo` — running as root writes root-owned files into your home directory and targets /var/root defaults.\n", stderr)
         fputs("Run `devmac` as your normal user; it will prompt for `sudo` automatically when needed (or pass `--allow-root` in headless root CI).\n", stderr)
@@ -296,40 +296,11 @@ func runMain() -> Int32 {
                 TerminalUI.printRustStatus(st)
             }
             return st.stateWarning == nil ? 0 : 1
-        case "pause":
-            do {
-                let res = try RustExternalManager.pauseExternalBuildDir(
-                    fs: fs,
-                    runner: runner,
-                    dryRun: parsedInvocation.dryRun,
-                    manifestPath: parsedInvocation.configPath,
-                    useSavedManifest: parsedInvocation.useSavedManifest
-                )
-                if parsedInvocation.jsonOutput {
-                    TerminalUI.printJSON(res)
-                } else {
-                    TerminalUI.printExternalTransition(res)
-                }
-                return res.succeeded ? 0 : 1
-            } catch {
-                fputs("Error: \(error.localizedDescription)\n", stderr)
-                return 1
-            }
-        case "resume":
-            do {
-                let res = try RustExternalManager.resumeExternalBuildDir(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
-                if parsedInvocation.jsonOutput {
-                    TerminalUI.printJSON(res)
-                } else {
-                    TerminalUI.printExternalTransition(res)
-                }
-                return res.succeeded ? 0 : 1
-            } catch {
-                fputs("Error: \(error.localizedDescription)\n", stderr)
-                return 1
-            }
+        case "pause", "resume":
+            fputs("Error: `devmac rust \(action)` has moved to `devmac ext \(action)` (unified external APFS offload lifecycle).\n", stderr)
+            return 2
         default:
-            fputs("Unknown rust action '\(action)'. Usage: `devmac rust <status|pause|resume>`\n", stderr)
+            fputs("Unknown rust action '\(action)'. Usage: `devmac rust [status]` (for pause/resume use `devmac ext <pause|resume>`).\n", stderr)
             return 2
         }
 
@@ -367,7 +338,12 @@ func runMain() -> Int32 {
         if inv.jsonOutput {
             TerminalUI.printJSON(summary)
         } else {
-            TerminalUI.printAudit(summary, manifestSource: resolved.manifestSource, showProfileHint: showHint)
+            TerminalUI.printAudit(
+                summary,
+                manifestSource: resolved.manifestSource,
+                showProfileHint: showHint,
+                verbose: inv.verbose || inv.listAll
+            )
         }
         if summary.errorCount > 0 { return 1 }
         if inv.strictExit && summary.needsActionCount > 0 { return 1 }

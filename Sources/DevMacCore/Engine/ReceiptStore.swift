@@ -101,24 +101,32 @@ public struct ReceiptStore: Sendable {
         return datedPath
     }
 
-    /// R6-03: Cancels a pending receipt whose first/only write failed before any disk mutation occurred,
-    /// removing the empty dated file and restoring `latest-receipt.json` to the previous active receipt.
-    public func cancelPendingReceipt(id: String) throws {
+    /// R6-03 + Opus P2-2: Cancels a pending receipt whose first/only write failed before any disk mutation occurred,
+    /// removing the empty dated file & empty backup directory and restoring exact prior `latest-receipt.json` bytes.
+    public func cancelPendingReceipt(id: String, priorLatestData: Data? = nil) throws {
         let dated = receiptPath(forID: id)
         if fs.fileExists(atPath: dated) {
             try fs.removeRegularFile(atPath: dated)
         }
+        let bakDir = backupDirectory(forReceiptID: id)
+        if fs.isDirectory(atPath: bakDir) {
+            _ = try? fs.removeEmptyDirectory(atPath: bakDir)
+        }
         if fs.fileExists(atPath: latestReceiptPath),
            let currentLatest = try? load(fromPath: latestReceiptPath),
            currentLatest.id == id {
-            let remaining = listReceipts().filter { !$0.receipt.isReverted && $0.receipt.id != id }
-            if let prev = remaining.first {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                let prevData = try encoder.encode(prev.receipt)
-                try fs.writeData(prevData, toPath: latestReceiptPath)
+            if let priorLatestData {
+                try fs.writeData(priorLatestData, toPath: latestReceiptPath)
             } else {
-                try fs.removeRegularFile(atPath: latestReceiptPath)
+                let remaining = listReceipts().filter { !$0.receipt.isReverted && $0.receipt.id != id }
+                if let prev = remaining.first {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let prevData = try encoder.encode(prev.receipt)
+                    try fs.writeData(prevData, toPath: latestReceiptPath)
+                } else {
+                    try fs.removeRegularFile(atPath: latestReceiptPath)
+                }
             }
         }
     }

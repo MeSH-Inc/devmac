@@ -54,6 +54,8 @@ public struct CLIInvocation: Sendable, Equatable {
     public var revealInFinder: Bool
     public var clearState: Bool
     public var openPanes: Bool
+    public var verbose: Bool
+    public var showAdvancedHelp: Bool
     public var jsonOutput: Bool
     public var onlyIDs: Set<String>
     public var skipIDs: Set<String>
@@ -119,6 +121,8 @@ public struct CLIInvocation: Sendable, Equatable {
         revealInFinder: Bool = false,
         clearState: Bool = false,
         openPanes: Bool = false,
+        verbose: Bool = false,
+        showAdvancedHelp: Bool = false,
         jsonOutput: Bool = false,
         onlyIDs: Set<String> = [],
         skipIDs: Set<String> = [],
@@ -158,6 +162,8 @@ public struct CLIInvocation: Sendable, Equatable {
         self.revealInFinder = revealInFinder
         self.clearState = clearState
         self.openPanes = openPanes
+        self.verbose = verbose
+        self.showAdvancedHelp = showAdvancedHelp
         self.jsonOutput = jsonOutput
         self.onlyIDs = onlyIDs
         self.skipIDs = skipIDs
@@ -284,7 +290,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.4.0"
+    public static let versionString = "0.5.0"
 
     private static let valueAcceptingLongFlags: Set<String> = [
         "--profile", "--role", "--preset", "--config", "--only", "--skip",
@@ -331,7 +337,8 @@ public enum CLIParser {
         }
 
         if rawArgs[0] == "-h" || rawArgs[0] == "--help" {
-            return CLIInvocation(subcommand: .help)
+            let adv = rawArgs.dropFirst().contains(where: { $0 == "--advanced" || $0 == "--all" })
+            return CLIInvocation(subcommand: .help, showAdvancedHelp: adv)
         }
         if rawArgs[0] == "-V" || rawArgs[0] == "--version" {
             return CLIInvocation(subcommand: .version)
@@ -453,6 +460,10 @@ public enum CLIParser {
                 inv.clearState = true
             case "--open-panes":
                 inv.openPanes = true
+            case "--verbose", "-v":
+                inv.verbose = true
+            case "--advanced":
+                inv.showAdvancedHelp = true
             case "--json":
                 inv.jsonOutput = true
             case "--only":
@@ -584,8 +595,8 @@ public enum CLIParser {
         return inv
     }
 
-    public static func usageText() -> String {
-        """
+    public static func usageText(advanced: Bool = false) -> String {
+        let core = """
         devmac \(versionString) — macOS developer, workstation & agentic setup CLI
 
         USAGE:
@@ -593,88 +604,74 @@ public enum CLIParser {
 
         SUBCOMMANDS:
           wizard                   Auto-detect-first 4-step interactive setup wizard (default on TTY)
-          status                   One-screen dashboard: saved posture, drift, ext-volume health & APFS headroom
-          audit                    Read-only drift & health check (merges ~/.config/devmac/profile.json unless --no-manifest)
+          status                   One-screen dashboard: saved posture, drift, ext-volume health & headroom
+          audit                    Read-only drift & health check (actionable-only; pass -v/--verbose for all)
           apply                    Preview & apply profile + optional layers (saves receipt & profile.json)
-          revert                   Revert the latest active receipt (or --all / --receipt <path>)
+          revert                   Revert latest active receipt (`--all` or `--receipt <path>`)
           receipts                 List saved apply receipts and their active/reverted state
-          list                     Show rules & 3-layer optional taxonomy + preset expansions (use --all)
+          list                     Show rules & 3-layer optional taxonomy + presets (`--all` for full matrix)
           volumes                  Inspect mounted external drives for APFS qualification
           ext <status|pause|resume>
-                                   Inspect or incrementally pause/resume persistent external APFS offload bindings
-          rust <status|pause|resume>
-                                   Inspect Rust routing/sccache stats or pause/resume via shared ext manager
-          disk-audit               Read-only breakdown of APFS snapshots, build caches, simulators, VMs & models
-          gc [--dry-run|--apply]   Disposable cache pruning (defaults to --dry-run; add --include-extended for brew/simulators)
+                                   Inspect or pause/resume persistent external APFS offload bindings
+          rust [status]            Inspect Rust Cargo routing and sccache telemetry
+          disk-audit               Read-only breakdown of APFS snapshots, build caches, simulators & VMs
+          gc [--dry-run|--apply]   Disposable cache pruning (defaults to --dry-run)
           ack [<rule-id>|--clear]  Acknowledge completed manual GUI checks so audit stays quiet
-          open-panes [pane]        Open System Settings panes (spotlight|devtools|local-network|fda|accessibility|automation|all)
-          unquarantine <path>...   Strip com.apple.quarantine recursively from specific trusted path(s)
+          open-panes [pane]        Open System Settings panes (spotlight|devtools|local-network|fda|all)
+          unquarantine <path>...   Strip com.apple.quarantine recursively from trusted path(s)
           awake -- <cmd>           Run a command under `caffeinate -dims` without changing pmset
           completions <zsh|bash|fish>
                                    Print shell completion script
 
-        CORE PROFILES, PRESETS & MANIFEST:
+        CORE OPTIONS:
           -p, --profile <standard|agentic>        Base profile (default: standard; zero security weakening)
               --preset <laptop|agent-workstation|ci-mini|ai-studio>
-                                                  Transparent composable preset (expands into role + modules)
-              --config <path>                     Load declarative host manifest JSON (merged with explicit flags)
-              --no-manifest                       Ignore saved ~/.config/devmac/profile.json (and do not overwrite it unless --save-manifest)
-              --save-manifest                     Explicitly write ~/.config/devmac/profile.json after live apply/wizard
-              --no-save-manifest                  Do not update ~/.config/devmac/profile.json after live apply/wizard
+                                                  Composable preset (expands cleanly into role + modules)
+              --config <path>                     Load host manifest JSON (`--no-manifest` ignores profile.json)
           -n, --dry-run                           Preview exact actions without modifying the system
-              --apply                             Execute live cache pruning (for `devmac gc`)
-              --include-extended                  For `devmac gc`: also run `brew cleanup --prune=14` & `xcrun simctl delete unavailable`
-          -y, --yes                               Skip confirmation prompt on apply (required for non-TTY & --json live apply)
+          -y, --yes                               Skip confirmation prompt on apply (required for non-TTY)
+          -v, --verbose                           For `audit`: show passing `[OK]` and `[N/A]` rules too
               --no-sudo                           Skip rules requiring sudo (apply user-level tweaks only)
-              --no-shell-rc                       Write ~/.config/devmac/env.* without modifying ~/.zshrc or ~/.bash_profile
-              --open-panes                        Automatically open System Settings deep-links for guided rules
-              --only <id1,id2>                    Run only specific rule IDs (validated strictly; never overwrites profile.json)
-              --skip <id1,id2>                    Exclude specific rule IDs (validated strictly)
-              --strict                            For `audit`: exit 1 if any automated fix is still pending
-              --all                               For `list`: show full 3-layer matrix; for `revert`: revert all receipts
-              --json                              Emit machine-readable JSON output
-              --receipt <path>                    Specific receipt JSON file for `revert`
-              --allow-root                        Override safety check against running `sudo devmac`
+              --no-shell-rc                       Write ~/.config/devmac/env.* without editing shell rc files
+              --only <id1,id2> / --skip <id1,id2> Include or exclude specific rule IDs
+              --strict / --all / --json           CI exit code (`audit`), full list/revert, or JSON output
 
-        LAYER 1 · HOST ROLE & COMPUTE:
-              --role <laptop|workstation|headless>
-                                                  Set host role (`--always-on` aliases `--role workstation`)
-              --high-power                        Enable AC High Power Mode (`pmset -c powermode 2` on supported Macs)
+        OPTIONAL LAYERS:
+          Layer 1 (Host Role):    --role <laptop|workstation|headless> (`--always-on`), --high-power
+          Layer 2 (Offload/SDKs): --ext-volume </Volumes/Name>, --rust, --xcode, --caches,
+                                  --containers, --local-ai (`--gpu-wired-gb <N>`), --jvm-mobile
+          Layer 3 (Craft/Tuning): --agent-budget, --net-dev, --git-pro, --desktop-qol,
+                                  --quiet-cli, --storage-gc
 
-        LAYER 2 · TOOLCHAINS & SHARED APFS OFFLOAD:
-              --ext-volume </Volumes/Name>        Shared external APFS SSD (.noindex layout; run `devmac ext pause` before unplugging)
-              --rust                              Cargo 1.91+ build-dir, sccache/kache/zccache, concurrency & SSD profile
-              --xcode                             DerivedData offload, RAM-aware Swift compile cap & simulator bloat audit
-              --caches                            Mount-aware Go/uv/pip/npm/bun/Playwright/Homebrew & CMake ccache offload
-              --containers                        Container VM disk TM exclusions, VirtioFS/RAM/DOCKER_HOST audit & BuildKit
-              --local-ai                          Apple Silicon GPU wired-memory cap (non-pageable; oversized models can starve WindowServer), Ollama/HF offload
-              --gpu-wired-gb <N>                  Override GPU wired memory cap in GiB (implies --local-ai; keeps >=6 GiB floor; high values risk WindowServer freeze)
-              --jvm-mobile                        Android AVD, Flutter pub & CocoaPods offload + hardware-sized Gradle RAM caps
+        Run `devmac help --advanced` for Rust fine-tuning, manifest overrides, and GC/pane flags.
+        """
+        guard advanced else { return core }
+        return core + """
 
-        LAYER 3 · CRAFT, ERGONOMICS & SYSTEM TUNING:
-              --agent-budget                      Cross-toolchain multi-agent thread caps, Worktrees.noindex & process audit
-              --net-dev                           Localhost somaxconn/ephemeral ports, ~/.config/devmac/ssh_mux.conf & .local mDNS audit
-              --git-pro                           Offline global Git defaults (histogram, zdiff3, rerere, fetch.prune) + maintenance & auth audits
-              --desktop-qol                       Finder, Vim key-repeat, fast typing/smart-quotes off, save-local & snappy UI
-              --quiet-cli                         Cross-ecosystem CLI telemetry & update-nag suppression (`DO_NOT_TRACK=1`, ...)
-              --storage-gc                        Weekly disposable-cache pruning LaunchAgent (uv/pnpm)
 
-        RUST FINE-TUNING OPTIONS (pair with --rust):
-              --rust-routing <mode>               auto | build-dir | wrapper | global-target | none (implies --rust)
-              --rust-cache <backend>              sccache | kache | zccache | none (implies --rust)
-              --rust-cache-gb <N>                 Override compiler cache size cap in GiB (implies --rust)
-              --rust-no-incremental               Set CARGO_INCREMENTAL=0 (implies --rust)
-              --no-rust-ssd-profile               Modifier: omit SSD-friendly split-debuginfo/line-tables-only dev profile
-              --single-dev                        Modifier: use single-developer job count instead of multi-agent caps
+        ADVANCED OPTIONS:
+          Manifest & Execution:
+              --save-manifest / --no-save-manifest   Control writing ~/.config/devmac/profile.json
+              --shell-rc                             Re-enable shell RC wiring over saved noShellRC=true
+              --open-panes                           Auto-open System Settings deep-links during apply
+              --copy / --reveal                      Copy or reveal detected Spotlight paths in `open-panes`
+              --clear                                Clear acknowledged manual checks in `ack`
+              --apply / --include-extended           Execute `gc` / include `brew cleanup` & unavailable sims
+              --receipt <path>                       Target a specific receipt JSON file in `revert`
+              --allow-root                           Override safety guard against running `sudo devmac`
 
-        EXAMPLES:
-          devmac list --all
-          devmac status
-          devmac apply --preset agent-workstation --ext-volume /Volumes/DevSSD --rust --xcode --dry-run
-          devmac apply --preset ci-mini --dry-run
-          devmac ext status && devmac ext pause && devmac ext resume
-          devmac disk-audit && devmac gc --dry-run
-          devmac receipts && devmac revert --dry-run
+          Rust Fine-Tuning (pair with --rust):
+              --rust-routing <mode>                  auto | build-dir | wrapper | global-target | none
+              --rust-cache <backend>                 sccache | kache | zccache | none
+              --rust-cache-gb <N>                    Override compiler cache size cap in GiB
+              --rust-no-incremental                  Set CARGO_INCREMENTAL=0
+              --no-rust-ssd-profile                  Omit SSD-friendly split-debuginfo/line-tables-only profile
+              --single-dev                           Use single-developer job count instead of multi-agent caps
+
+          Notes on sharp edges:
+              --ext-volume                           Shell caches auto-fallback; run `devmac ext pause` before unplugging persistent bindings
+              --local-ai / --gpu-wired-gb <N>        Wired GPU memory is non-pageable; oversized models near the cap can freeze WindowServer or panic macOS
+              --role headless / --git-pro            SSH hardening and `git maintenance` are read-only audits (no auto `/etc/ssh` edits or hourly remote fetches)
         """
     }
 }
@@ -710,8 +707,11 @@ public enum ShellCompletions {
               fi
 
               case "$words[2]" in
-                ext|rust)
+                ext)
                   _describe 'action' ext_cmds
+                  ;;
+                rust)
+                  _values 'action' status
                   ;;
                 ack)
                   _describe 'rule id' rules
@@ -735,6 +735,8 @@ public enum ShellCompletions {
                     '--apply[Execute live cache pruning (gc)]' \\
                     '--include-extended[Also run brew cleanup & unavailable simulator removal in gc]' \\
                     '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \\
+                    '(-v --verbose)'{-v,--verbose}'[Show passing rules in audit]' \\
+                    '--advanced[Show advanced help options]' \\
                     '--no-sudo[Skip sudo rules]' \\
                     '--allow-root[Override guard against running as root]' \\
                     '--no-shell-rc[Do not touch ~/.zshrc or ~/.bash_profile]' \\
@@ -808,8 +810,11 @@ public enum ShellCompletions {
                 --rust-routing)
                   COMPREPLY=( $(compgen -W "auto build-dir wrapper global-target none" -- "$cur") )
                   ;;
-                ext|rust)
+                ext)
                   COMPREPLY=( $(compgen -W "status pause resume" -- "$cur") )
+                  ;;
+                rust)
+                  COMPREPLY=( $(compgen -W "status" -- "$cur") )
                   ;;
                 open-panes)
                   COMPREPLY=( $(compgen -W "spotlight devtools local-network fda accessibility automation all" -- "$cur") )
@@ -818,7 +823,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --verbose --advanced --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --json" -- "$cur") )
                   ;;
               esac
             }
@@ -841,6 +846,8 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l apply")
             lines.append("complete -c devmac -l include-extended")
             lines.append("complete -c devmac -l yes -s y")
+            lines.append("complete -c devmac -l verbose -s v")
+            lines.append("complete -c devmac -l advanced")
             lines.append("complete -c devmac -l no-sudo")
             lines.append("complete -c devmac -l allow-root")
             lines.append("complete -c devmac -l no-shell-rc")
@@ -874,7 +881,8 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l rust-no-incremental")
             lines.append("complete -c devmac -l single-dev")
             lines.append("complete -c devmac -l json")
-            lines.append("complete -c devmac -n '__fish_seen_subcommand_from ext rust' -xa 'status pause resume'")
+            lines.append("complete -c devmac -n '__fish_seen_subcommand_from ext' -xa 'status pause resume'")
+            lines.append("complete -c devmac -n '__fish_seen_subcommand_from rust' -xa 'status'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from completions' -xa 'zsh bash fish'")
             return lines.joined(separator: "\n")

@@ -155,9 +155,41 @@ enum TerminalUI {
         if !snap.receiptErrors.isEmpty {
             print("  \(red("Corrupt:"))    \(red("\(snap.receiptErrors.count) unreadable receipt(s) — run `devmac receipts` to inspect"))")
         }
+
+        // Actionable next-step hints (omitted when the Mac is completely healthy & synced).
+        var nextSteps: [String] = []
+        if let vol = snap.externalOffload.configuredVolume {
+            if !snap.externalOffload.volumeMounted && !snap.externalOffload.isPaused {
+                nextSteps.append("External SSD '\(vol)' is unmounted: run `devmac ext pause` to switch persistent bindings to local fallback")
+            } else if snap.externalOffload.isPaused && snap.externalOffload.volumeMounted {
+                nextSteps.append("External SSD '\(vol)' is reconnected: run `devmac ext resume` to restore external bindings")
+            }
+        }
+        if snap.audit.needsActionCount > 0 {
+            nextSteps.append("Drift detected (\(snap.audit.needsActionCount) rule(s)): preview fixes with `devmac apply --dry-run`")
+        }
+        if snap.audit.guidedCount > 0 {
+            nextSteps.append("Manual GUI checks pending (\(snap.audit.guidedCount)): run `devmac open-panes`, then `devmac ack <rule-id>`")
+        }
+        if snap.lowHeadroomWarning {
+            nextSteps.append("Low boot APFS headroom (<15%): inspect with `devmac disk-audit` and preview cleanup with `devmac gc`")
+        }
+        if !snap.receiptErrors.isEmpty {
+            nextSteps.append("Inspect unreadable receipt(s) with `devmac receipts`")
+        }
+        if snap.manifestPath == nil {
+            nextSteps.append("No host manifest saved yet: run `devmac wizard` or `devmac apply`")
+        }
+        if !nextSteps.isEmpty {
+            print("")
+            print(bold("== Next Steps =="))
+            for step in nextSteps {
+                print("  • \(step)")
+            }
+        }
     }
 
-    static func printAudit(_ summary: AuditSummary, manifestSource: String? = nil, showProfileHint: Bool = false) {
+    static func printAudit(_ summary: AuditSummary, manifestSource: String? = nil, showProfileHint: Bool = false, verbose: Bool = false) {
         printBanner(hardware: summary.hardware)
         if let src = manifestSource {
             print(bold("Manifest:      ") + green(src))
@@ -170,25 +202,37 @@ enum TerminalUI {
         print(bold("Audit Profile: ") + cyan(summary.profile.rawValue) + roleSuffix + presetSuffix + modulesSuffix)
         print("")
 
-        var lastCategory: SettingCategory? = nil
-        for item in summary.items {
-            if item.metadata.category != lastCategory {
-                if lastCategory != nil { print("") }
-                print(bold("== \(item.metadata.category.rawValue) =="))
-                lastCategory = item.metadata.category
-            }
-            print("\(badge(for: item.status)) \(bold(item.metadata.id))  \(item.metadata.title) \(dim("[\(item.metadata.automation.badge)]"))")
-            print("         \(item.detail)")
-            if let rem = item.remediation, item.status != .configured && item.status != .notApplicable {
-                print("         \(dim("Fix: \(rem)"))")
-            }
-            if !item.suggestedItems.isEmpty && item.status != .configured {
-                let preview = item.suggestedItems.prefix(8)
-                for s in preview {
-                    print("           • \(s)")
+        let displayedItems: [AuditReportItem]
+        if verbose {
+            displayedItems = summary.items
+        } else {
+            displayedItems = summary.items.filter { $0.status != .configured && $0.status != .notApplicable }
+        }
+        let hiddenCount = summary.items.count - displayedItems.count
+
+        if displayedItems.isEmpty {
+            print(green("All \(summary.configuredCount) active rule(s) are configured cleanly."))
+        } else {
+            var lastCategory: SettingCategory? = nil
+            for item in displayedItems {
+                if item.metadata.category != lastCategory {
+                    if lastCategory != nil { print("") }
+                    print(bold("== \(item.metadata.category.rawValue) =="))
+                    lastCategory = item.metadata.category
                 }
-                if item.suggestedItems.count > preview.count {
-                    print("           \(dim("… and \(item.suggestedItems.count - preview.count) more"))")
+                print("\(badge(for: item.status)) \(bold(item.metadata.id))  \(item.metadata.title) \(dim("[\(item.metadata.automation.badge)]"))")
+                print("         \(item.detail)")
+                if let rem = item.remediation, item.status != .configured && item.status != .notApplicable {
+                    print("         \(dim("Fix: \(rem)"))")
+                }
+                if !item.suggestedItems.isEmpty && item.status != .configured {
+                    let preview = item.suggestedItems.prefix(8)
+                    for s in preview {
+                        print("           • \(s)")
+                    }
+                    if item.suggestedItems.count > preview.count {
+                        print("           \(dim("… and \(item.suggestedItems.count - preview.count) more"))")
+                    }
                 }
             }
         }
@@ -199,10 +243,18 @@ enum TerminalUI {
             + yellow("\(summary.needsActionCount) needs-fix") + " · "
             + magenta("\(summary.warningCount) warnings") + " · "
             + red("\(summary.errorCount) errors"))
+        if hiddenCount > 0 {
+            print(dim("  (\(hiddenCount) passing / n/a rule(s) hidden — pass `--verbose` to list all)"))
+        }
         if summary.guidedCount > 0 {
             print(bold("Manual GUI: ")
                 + cyan("\(summary.guidedCount) one-time check(s)")
                 + dim(" (verify via `devmac open-panes`, then silence with `devmac ack <rule-id>`)"))
+        }
+        if summary.needsActionCount > 0 {
+            print(bold("Next step: ") + "preview automated fixes with `devmac apply --dry-run`")
+        } else if summary.guidedCount > 0 {
+            print(bold("Next step: ") + "review manual GUI panes with `devmac open-panes`")
         }
         if showProfileHint {
             print(dim("Tip: run `devmac list --all` to inspect all 3 optional layers & presets, or `devmac wizard` to configure and save ~/.config/devmac/profile.json."))
@@ -294,10 +346,10 @@ enum TerminalUI {
             print("  \(red("Warning:"))             \(red(warn))")
         }
         if let paused = st.pausedExternalBuildDir {
-            print("  Paused build-dir:    \(yellow(paused)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
+            print("  Paused build-dir:    \(yellow(paused)) \(dim("(run `devmac ext resume` when reconnected)"))")
         }
         if let pausedTarget = st.pausedExternalTargetDir {
-            print("  Paused target-dir:   \(yellow(pausedTarget)) \(dim("(run `devmac ext resume` or `devmac rust resume` when reconnected)"))")
+            print("  Paused target-dir:   \(yellow(pausedTarget)) \(dim("(run `devmac ext resume` when reconnected)"))")
         }
         if let mounted = st.externalVolumeMounted {
             print("  External volume:     \(mounted ? green("mounted") : red("NOT mounted"))")
@@ -451,6 +503,9 @@ enum TerminalUI {
         for outcome in summary.outcomes {
             print("\(badge(for: outcome.status)) \(bold(outcome.ruleID))  \(outcome.title)")
             print("          \(outcome.detail)")
+            for cmd in outcome.commands {
+                print("          \(dim("$ \(cmd)"))")
+            }
         }
     }
 

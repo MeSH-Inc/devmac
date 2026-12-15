@@ -2,6 +2,21 @@
 
 All notable changes to `devmac` are documented here.
 
+## [0.5.0] - 2026-12-14
+
+### Changed
+- Demoted `headless.ssh-hardening` and `git.maintenance` to read-only audits (no automatic `/etc/ssh` edits or background remote Git fetches).
+- `devmac audit` now shows actionable items by default; pass `-v`/`--verbose` to list passing rules.
+- Added concrete next-step hints on `devmac status` and `devmac audit`, and `diff -u` commands on `devmac revert` file conflicts.
+- Streamlined `devmac --help` (`devmac help --advanced` shows advanced flags) and narrowed `devmac rust` to read-only status (`pause`/`resume` live exclusively under `devmac ext`).
+- Clarified external SSD travel behavior, non-pageable GPU wired-memory risk, and one-way `spctl` Developer Tools TCC registration in wizard prompts and dry-run output; wizard now defaults to `N` for external SSD on battery Macs and no longer auto-selects `ai-studio`.
+
+### Removed
+- Removed `--disable-boot-spotlight` (`spotlight.global-disable`) and `--force-cargo-merge` (conflicting Cargo configs always emit `~/.config/devmac/cargo-recommended.toml` without mutating user tables).
+
+### Fixed
+- Preserved inherited manifest volume UUIDs when external-volume rules are skipped, reused per-binding UUID verification in multi-volume `rust status`, handled stacked `--dry-run` checks for LaunchDaemons and privileged files, and restored exact prior `latest-receipt.json` bytes on pending-receipt cancellation.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

@@ -59,14 +59,14 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 |---|---|
 | `devmac wizard` | Auto-detect-first 4-step interactive setup wizard (default when run with no args on a TTY) |
 | `devmac status` | One-screen dashboard: saved posture, drift summary, external APFS offload health & boot APFS headroom |
-| `devmac audit` | Read-only drift & health check (`--profile`, `--role`, `--preset`, `--config`, `--strict`, `--json`) |
+| `devmac audit` | Read-only drift & health check (actionable-only by default; `-v`/`--verbose` for all, `--strict`, `--json`) |
 | `devmac apply` | Preview and apply rules (`--dry-run`, `--yes`, `--no-sudo`, `--no-shell-rc`, `--only`, `--skip`, saves `profile.json`) |
 | `devmac revert` | Undo the latest active receipt (or `--all` / `--receipt <path>`) |
 | `devmac receipts` | List saved apply receipts and their active/reverted state |
 | `devmac list` | Tabulate rules, 3 optional layers, explicit tradeoffs & preset expansions (`--all` shows the full 58-rule matrix) |
 | `devmac volumes` | Inspect mounted external drives for APFS qualification (rejects ExFAT/FAT32 and read-only drives) |
 | `devmac ext <status\|pause\|resume>` | Inspect or incrementally pause/resume persistent external APFS offload bindings (Cargo, Xcode, sccache, Go) with UUID verification when unplugging a MacBook |
-| `devmac rust <status\|pause\|resume>` | Inspect Rust routing and `sccache` telemetry, or pause/resume external SSD bindings (delegates to unified `ext` lifecycle) |
+| `devmac rust [status]` | Inspect Rust Cargo routing and `sccache` telemetry (for pause/resume use `devmac ext <pause\|resume>`) |
 | `devmac disk-audit` | Read-only breakdown of APFS local snapshots, boot free-space headroom, build caches, simulators, AVDs, container VMs & AI models |
 | `devmac gc [--dry-run\|--apply]` | Strictly disposable cache pruning (`uv`, `pnpm store`); defaults to `--dry-run` (add `--include-extended` for `brew cleanup` / unavailable Xcode simulators) |
 | `devmac ack [<rule-id>\|--clear]` | Acknowledge completed manual GUI checks (`security.dev-tools`, `spotlight.privacy-guide`) |

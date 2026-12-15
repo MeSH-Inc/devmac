@@ -950,4 +950,142 @@ final class Round6HardeningTests: XCTestCase {
         XCTAssertTrue(RuleHelpers.shellTextDefinesEnv(varName: "TAG", expectedValue: "a#b", in: "export TAG=a#b # trailing comment\n"))
         XCTAssertTrue(MaxFilesLimitRule.renderShellUlimitBody(for: .fish).contains("set -e _devmac_nofile"))
     }
+
+    // MARK: - 10. v0.5.0 Polish: Deferred Round-7 P2 Fixes (R7-04, R7-07, R7-08, Opus P2-2) & Conflict Diff Commands
+
+    func testV050PolishDeferredP2FixesAndConflictDiffCommands() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let store = ReceiptStore(fs: fs)
+
+        // Opus P2-2: cancelPendingReceipt restores exact prior latest-receipt.json (even when already reverted!) & cleans empty backup dir!
+        var priorRev = StateReceipt(
+            id: "20260101-reverted",
+            createdAtISO8601: "2026-01-01T00:00:00Z",
+            profile: .standard,
+            macOSVersion: "15.4",
+            backupDirectory: "",
+            records: []
+        )
+        priorRev.revertedAtISO8601 = "2026-01-02T00:00:00Z"
+        _ = try store.save(priorRev)
+        let priorBytes = try fs.readData(atPath: store.latestReceiptPath)
+
+        let phantomID = "20260103-phantom"
+        let phantomBakDir = store.backupDirectory(forReceiptID: phantomID)
+        try fs.createDirectory(atPath: phantomBakDir)
+        let phantom = StateReceipt(id: phantomID, createdAtISO8601: "2026-01-03T00:00:00Z", profile: .standard, macOSVersion: "15.4", backupDirectory: phantomBakDir, records: [])
+        _ = try store.save(phantom)
+        try store.cancelPendingReceipt(id: phantomID, priorLatestData: priorBytes)
+        XCTAssertEqual(try fs.readData(atPath: store.latestReceiptPath), priorBytes, "Exact prior latest-receipt.json bytes must be restored even when already reverted")
+        XCTAssertFalse(fs.isDirectory(atPath: phantomBakDir), "Empty backup directory for cancelled pending receipt must be removed")
+
+        // R7-04: Skipping all external-volume rules must NOT let a different mounted volume overwrite inherited expectedExternalVolumeUUID!
+        let volPath = "/Volumes/SwappedSSD"
+        try fs.createDirectory(atPath: volPath)
+        let swappedRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", volPath] {
+                return CommandResult(exitCode: 0, stdout: self.apfsPlist(mountPoint: volPath, name: "SwappedSSD", uuid: "UUID-DIFFERENT"), stderr: "")
+            }
+            if exe == "/usr/bin/defaults" {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let skipCtx = SettingContext(
+            fs: fs,
+            runner: swappedRunner,
+            hardware: studioHardware,
+            profile: .standard,
+            externalVolumePath: volPath,
+            expectedExternalVolumeUUID: "UUID-ORIGINAL",
+            allowSudo: false,
+            noShellRC: true,
+            enabledModules: [.extVolume, .quietCLI]
+        )
+        let nonQuietSkips = RuleRegistry.allRuleIDs().subtracting(["dev.quiet-cli-env"])
+        let skipApp = try DevMacEngine.apply(context: skipCtx, dryRun: false, skipIDs: nonQuietSkips, saveManifest: true)
+        XCTAssertNotNil(skipApp.manifestPath)
+        XCTAssertEqual(try HostManifestStore(fs: fs).load().externalVolumeUUID, "UUID-ORIGINAL", "Skipped external validation must preserve inherited manifest UUID even when another drive is mounted")
+
+        // R7-07: Multi-volume RustExternalManager.status uses per-binding UUID verification instead of raw directory existence!
+        let volA = "/Volumes/VolA"
+        let volB = "/Volumes/VolB"
+        try fs.createDirectory(atPath: volA)
+        try fs.createDirectory(atPath: volB)
+        try HostManifestStore(fs: fs).save(HostManifest(profile: .agentic, enabledModules: [.extVolume, .rust], externalVolumePath: volA, externalVolumeUUID: "UUID-A"))
+        try fs.writeString("[build]\nbuild-dir = \"\(volB)/devmac-build.noindex/cargo\"\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
+        let multiVolRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", volA] {
+                return CommandResult(exitCode: 0, stdout: self.apfsPlist(mountPoint: volA, name: "VolA", uuid: "UUID-A"), stderr: "")
+            }
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", volB] {
+                return CommandResult(exitCode: 0, stdout: self.apfsPlist(mountPoint: volB, name: "VolB", uuid: "UUID-B-WRONG"), stderr: "")
+            }
+            return CommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let multiRustSt = RustExternalManager.status(fs: fs, runner: multiVolRunner)
+        XCTAssertEqual(multiRustSt.externalVolumeMounted, true, "Unpinned VolB with valid mount reports mounted via extStatus binding")
+        // Now pin VolB's expected UUID in paused state mismatch -> must report false!
+        try writePausedState(ExternalPausedState(volumePath: volB, volumeUUIDs: [volB: "UUID-B-EXPECTED"], pausedAtISO8601: "2026-12-14T00:00:00Z"), fs: fs)
+        let mismatchedMultiRustSt = RustExternalManager.status(fs: fs, runner: multiVolRunner)
+        XCTAssertEqual(mismatchedMultiRustSt.externalVolumeMounted, false, "Multi-volume Cargo binding with UUID mismatch must report not mounted")
+
+        // R7-08: Stacked dry-run for LaunchDaemon & privileged file defers to newer receipt while verifying independent backup!
+        let daemonBak = "\(store.backupDirectory(forReceiptID: "r7-08"))/daemon.bak"
+        try fs.writeString("<plist>orig</plist>", toPath: daemonBak)
+        let daemonBakSHA = RuleHelpers.sha256Hex(of: Data("<plist>orig</plist>".utf8))
+        let stackedDaemonReceipt = StateReceipt(
+            id: "r7-08",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .standard,
+            macOSVersion: "15.4",
+            backupDirectory: store.backupDirectory(forReceiptID: "r7-08"),
+            records: [
+                RevertRecord(ruleID: "limits.maxfiles", kind: .launchDaemonRemove, summary: "Daemon", payload: [
+                    "path": "/Library/LaunchDaemons/dev.devmac.limit.maxfiles.plist",
+                    "label": "dev.devmac.limit.maxfiles",
+                    "existed": "true",
+                    "backupPath": daemonBak,
+                    "backupSHA256": daemonBakSHA,
+                    "postApplySHA256": "stale-older-sha",
+                ])
+            ]
+        )
+        let stackedDaemonDry = DevMacEngine.revert(
+            receipt: stackedDaemonReceipt,
+            fs: fs,
+            runner: MockCommandRunner(),
+            allowSudo: true,
+            dryRun: true,
+            stackedPriorTargets: ["file:/Library/LaunchDaemons/dev.devmac.limit.maxfiles.plist"]
+        )
+        XCTAssertEqual(stackedDaemonDry.conflictCount, 0, "Stacked LaunchDaemon dry-run must not report false conflict when newer receipt touched the same daemon")
+        XCTAssertEqual(stackedDaemonDry.outcomes.first?.revertDisposition, .wouldRevert)
+
+        // Conflict diff command UX: manual edit conflict on user file emits copy-pasteable `diff -u` command!
+        let userFile = fs.expandTilde("~/.config/devmac/custom-diff-test.txt")
+        let bakFile = "\(store.backupDirectory(forReceiptID: "r7-diff"))/custom.bak"
+        try fs.writeString("original\n", toPath: bakFile)
+        try fs.writeString("manually-edited\n", toPath: userFile)
+        let diffReceipt = StateReceipt(
+            id: "r7-diff",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .standard,
+            macOSVersion: "15.4",
+            backupDirectory: "",
+            records: [
+                RevertRecord(ruleID: "test.diff", kind: .restoreFile, summary: "Restore", payload: [
+                    "path": userFile,
+                    "existed": "true",
+                    "backupPath": bakFile,
+                    "backupSHA256": RuleHelpers.sha256Hex(of: Data("original\n".utf8)),
+                    "postApplySHA256": RuleHelpers.sha256Hex(of: Data("applied\n".utf8)),
+                ])
+            ]
+        )
+        let diffRev = DevMacEngine.revert(receipt: diffReceipt, fs: fs, runner: MockCommandRunner(), allowSudo: false, dryRun: false)
+        XCTAssertEqual(diffRev.conflictCount, 1)
+        XCTAssertTrue(diffRev.outcomes.first?.commands.first?.hasPrefix("diff -u ") == true, "File conflict must emit a copy-pasteable `diff -u` command")
+    }
 }

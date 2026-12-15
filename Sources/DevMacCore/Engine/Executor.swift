@@ -259,11 +259,13 @@ public enum DevMacEngine {
             let roleVal = baseContext.role
             let modulesVal = baseContext.enabledModules.sorted()
             let macOSVer = baseContext.hardware.macOSVersion
+            // Opus P2-2: Snapshot exact prior latest-receipt.json bytes before first save so cancellation restores it verbatim.
+            let priorLatestData = try? baseContext.fs.readData(atPath: store.latestReceiptPath)
             persistClosure = { currentRecords in
                 if currentRecords.isEmpty {
                     // R6-03 / Opus P2-2: Cancel any pending receipt when its only record was rolled back after a failed write!
                     if receiptPathBox.get() != nil {
-                        try store.cancelPendingReceipt(id: receiptID)
+                        try store.cancelPendingReceipt(id: receiptID, priorLatestData: priorLatestData)
                         receiptPathBox.clear()
                     }
                     return
@@ -315,6 +317,7 @@ public enum DevMacEngine {
         )
 
         var externalVolumeRejection: String? = nil
+        var validatedExternalVolumeUUID: String? = nil
         if let ext = context.externalVolumePath,
            rules.contains(where: { Self.externalVolumeDependentRuleIDs.contains($0.metadata.id) }) {
             switch VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
@@ -325,10 +328,14 @@ public enum DevMacEngine {
                     if let liveUUID = info.volumeUUID, !liveUUID.isEmpty {
                         if liveUUID != expectedUUID {
                             externalVolumeRejection = "Mounted volume at '\(ext)' has UUID \(liveUUID), which does not match saved manifest UUID \(expectedUUID); refusing silent rebinding (pass `--ext-volume \"\(ext)\"` explicitly to bind this new drive)."
+                        } else {
+                            validatedExternalVolumeUUID = liveUUID
                         }
                     } else {
                         externalVolumeRejection = "Could not read live UUID for '\(ext)' (expected saved manifest UUID \(expectedUUID)); pass `--ext-volume \"\(ext)\"` explicitly to rebind."
                     }
+                } else {
+                    validatedExternalVolumeUUID = info.volumeUUID
                 }
             }
         }
@@ -394,11 +401,18 @@ public enum DevMacEngine {
         var manifestPath: String? = nil
         let anyFailed = outcomes.contains(where: { $0.status == .failed })
         if !dryRun && saveManifest && onlyIDs.isEmpty && !anyFailed {
-            // R6-17: Preserve inherited expectedExternalVolumeUUID when the drive is disconnected during a skipped run!
-            let liveUUID: String? = context.externalVolumePath.flatMap {
-                VolumeInspector.inspectVolume(atPath: $0, runner: context.runner, fs: context.fs)?.volumeUUID
+            // R6-17 + R7-04: Never let an unvalidated drive at the saved mount point overwrite an inherited
+            // expectedExternalVolumeUUID when all external-dependent rules were skipped!
+            let extUUID: String?
+            if let validated = validatedExternalVolumeUUID {
+                extUUID = validated
+            } else if let inherited = context.expectedExternalVolumeUUID, !inherited.isEmpty {
+                extUUID = inherited
+            } else {
+                extUUID = context.externalVolumePath.flatMap {
+                    VolumeInspector.inspectVolume(atPath: $0, runner: context.runner, fs: context.fs)?.volumeUUID
+                }
             }
-            let extUUID = liveUUID ?? context.expectedExternalVolumeUUID
             let manifest = HostManifest(
                 profile: context.profile,
                 role: context.role,
@@ -726,6 +740,11 @@ public enum DevMacEngine {
         )
     }
 
+    private static func conflictDiffCommands(backupPath: String?, targetPath: String, fs: FileSystemProviding) -> [String] {
+        guard let bak = backupPath, !bak.isEmpty, fs.fileExists(atPath: bak) else { return [] }
+        return ["diff -u \(RuleHelpers.shellDoubleQuoted(bak)) \(RuleHelpers.shellDoubleQuoted(targetPath))"]
+    }
+
     private enum BackupLoadResult {
         case verified(Data)
         case failed(String)
@@ -1008,6 +1027,7 @@ public enum DevMacEngine {
                         title: record.summary,
                         status: .warning,
                         detail: "Conflict: \(path) had non-managed sections altered during apply (e.g., --force-cargo-merge) and was modified again after apply; refusing partial strip to avoid losing prior user tables (inspect backup at \(backupPath ?? "none")).",
+                        commands: conflictDiffCommands(backupPath: backupPath, targetPath: effectiveTargetPath, fs: fs),
                         revertDisposition: .conflict
                     )
                 }
@@ -1017,6 +1037,7 @@ public enum DevMacEngine {
                         title: record.summary,
                         status: .warning,
                         detail: "Conflict: \(path) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(backupPath ?? "none")).",
+                        commands: conflictDiffCommands(backupPath: backupPath, targetPath: effectiveTargetPath, fs: fs),
                         revertDisposition: .conflict
                     )
                 }
@@ -1069,6 +1090,7 @@ public enum DevMacEngine {
                                 title: record.summary,
                                 status: .warning,
                                 detail: "Conflict on \(effectiveTargetPath): devmac:\(sec) block itself was manually edited after apply — preserved your changes.",
+                                commands: conflictDiffCommands(backupPath: backupPath, targetPath: effectiveTargetPath, fs: fs),
                                 revertDisposition: .conflict
                             )
                         }
@@ -1876,6 +1898,22 @@ public enum DevMacEngine {
             let backupPath = record.payload["backupPath"]
             let expectedBackupSHA = record.payload["backupSHA256"]
 
+            // R7-08: Honor stacked dry-run target keys for privileged files while still verifying independent backups!
+            if dryRun && stackedPriorTargets.contains("file:\(targetPath)") {
+                if existed {
+                    if case .failed(let err) = loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: targetPath, fs: fs) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    }
+                }
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .wouldApply,
+                    detail: "Depends on newer receipt's rollback of \(targetPath); would validate against restored state during ordered live revert.",
+                    revertDisposition: .wouldRevert
+                )
+            }
+
             let fp = inspectTargetFingerprint(
                 path: targetPath,
                 expectedPostSHA: record.payload["postApplySHA256"],
@@ -1892,7 +1930,7 @@ public enum DevMacEngine {
             case .unreadable(let msg), .missingExpectedFingerprint(let msg):
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
             case .modifiedAfterApply:
-                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(targetPath) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(backupPath ?? "none")).", revertDisposition: .conflict)
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(targetPath) was modified after apply — preserved your changes instead of overwriting/deleting (inspect backup at \(backupPath ?? "none")).", commands: conflictDiffCommands(backupPath: backupPath, targetPath: targetPath, fs: fs), revertDisposition: .conflict)
             case .matchesBackupAlready:
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(targetPath) already matches pre-apply backup.", revertDisposition: .alreadyClean)
             case .targetAbsent where !existed:
@@ -1942,6 +1980,22 @@ public enum DevMacEngine {
             let backupPath = record.payload["backupPath"]
             let expectedBackupSHA = record.payload["backupSHA256"]
 
+            // R7-08: Honor stacked dry-run target keys for LaunchDaemons while still verifying independent backups!
+            if dryRun && stackedPriorTargets.contains("file:\(path)") {
+                if fileChanged && existed {
+                    if case .failed(let err) = loadVerifiedBackup(backupPath: backupPath, expectedBackupSHA256: expectedBackupSHA, targetPath: path, fs: fs) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
+                    }
+                }
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .wouldApply,
+                    detail: "Depends on newer receipt's rollback of LaunchDaemon \(path).",
+                    revertDisposition: .wouldRevert
+                )
+            }
+
             var fileAlreadyRestored = !fileChanged
             var verifiedBackupData: Data? = nil
 
@@ -1962,7 +2016,7 @@ public enum DevMacEngine {
                 case .unreadable(let msg), .missingExpectedFingerprint(let msg):
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
                 case .modifiedAfterApply:
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchDaemon \(path) was modified after apply — preserved your changes and left launchd service untouched.", revertDisposition: .conflict)
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchDaemon \(path) was modified after apply — preserved your changes and left launchd service untouched.", commands: conflictDiffCommands(backupPath: backupPath, targetPath: path, fs: fs), revertDisposition: .conflict)
                 case .matchesBackupAlready:
                     fileAlreadyRestored = true
                 case .targetAbsent where !existed:
@@ -2104,7 +2158,7 @@ public enum DevMacEngine {
                 case .unreadable(let msg), .missingExpectedFingerprint(let msg):
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: msg, revertDisposition: .conflict)
                 case .modifiedAfterApply:
-                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(effectivePlistPath) was modified after apply — preserved your changes and left launchd service untouched.", revertDisposition: .conflict)
+                    return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: LaunchAgent plist \(effectivePlistPath) was modified after apply — preserved your changes and left launchd service untouched.", commands: conflictDiffCommands(backupPath: backupPath, targetPath: effectivePlistPath, fs: fs), revertDisposition: .conflict)
                 case .matchesBackupAlready:
                     fileAlreadyRestored = true
                 case .targetAbsent where !existed:
