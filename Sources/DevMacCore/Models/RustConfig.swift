@@ -56,7 +56,6 @@ public struct RustOptions: Codable, Sendable, Equatable {
     public var ssdFriendlyDebugProfile: Bool
     public var ephemeralNonIncremental: Bool
     public var agenticConcurrency: Bool
-    public var forceCargoConfigMerge: Bool
 
     public init(
         enabled: Bool = false,
@@ -66,8 +65,7 @@ public struct RustOptions: Codable, Sendable, Equatable {
         cacheSizeGiB: Int? = nil,
         ssdFriendlyDebugProfile: Bool = true,
         ephemeralNonIncremental: Bool = false,
-        agenticConcurrency: Bool = true,
-        forceCargoConfigMerge: Bool = false
+        agenticConcurrency: Bool = true
     ) {
         self.enabled = enabled
         self.externalVolumePath = externalVolumePath
@@ -77,7 +75,6 @@ public struct RustOptions: Codable, Sendable, Equatable {
         self.ssdFriendlyDebugProfile = ssdFriendlyDebugProfile
         self.ephemeralNonIncremental = ephemeralNonIncremental
         self.agenticConcurrency = agenticConcurrency
-        self.forceCargoConfigMerge = forceCargoConfigMerge
     }
 }
 

@@ -38,9 +38,9 @@ enum InteractiveWizard {
         if dryRunOnly {
             introSuffix = "Running in --dry-run preview mode (no changes or manifest will be written)."
         } else if saveManifest {
-            introSuffix = "Every change is previewed in dry-run, recorded in a revert receipt, and saved to ~/.config/devmac/profile.json."
+            introSuffix = "Automated changes are previewed in dry-run, recorded in a revert receipt, and saved to ~/.config/devmac/profile.json (one-way macOS TCC toggles are managed in System Settings)."
         } else {
-            introSuffix = "Every change is previewed in dry-run and recorded in a revert receipt (--no-save-manifest / --no-manifest active)."
+            introSuffix = "Automated changes are previewed in dry-run and recorded in a revert receipt (--no-save-manifest / --no-manifest active)."
         }
         print("Auto-detect-first setup wizard. \(introSuffix)")
         print("")
@@ -80,7 +80,7 @@ enum InteractiveWizard {
         print("    3) \(TerminalUI.cyan("agent-workstation"))  — \(Preset.agentWorkstation.summary)")
         print("    4) \(TerminalUI.cyan("ci-mini"))            — \(Preset.ciMini.summary)")
         print("    5) \(TerminalUI.cyan("ai-studio"))          — \(Preset.aiStudio.summary)")
-        let defaultStart = hardware.hasBattery ? "2" : (hardware.memoryGiB >= 48 ? "5" : "3")
+        let defaultStart = hardware.hasBattery ? "2" : "3"
         let startChoice = prompt("Select starting point (1-5)", defaultValue: defaultStart)
         switch startChoice {
         case "2", "laptop":
@@ -127,12 +127,11 @@ enum InteractiveWizard {
                 }
             }
         }
-        print(TerminalUI.dim("  Note: `--disable-boot-spotlight` is CLI-only because it breaks Cmd+Space & System Settings search."))
         print("")
 
         // Step 2/4: Shared External APFS Offload & Auto-Detected Layer 2 Packs
         print(TerminalUI.bold("Step 2/4: Layer 2 — Shared External APFS SSD & Toolchain Packs"))
-        if !apfsVolumes.isEmpty && promptYesNo("Use a shared external APFS SSD for build/cache/model offload (auto-falls back when unplugged)?", defaultYes: true) {
+        if !apfsVolumes.isEmpty && promptYesNo("Use a shared external APFS SSD for build/cache/model offload (shell caches auto-fallback; persistent Cargo/Xcode/sccache/Go bindings require `devmac ext pause` before unplugging)?", defaultYes: !hardware.hasBattery) {
             for (idx, vol) in apfsVolumes.enumerated() {
                 print("  \(idx + 1)) \(vol.mountPoint) (\(vol.freeGiB) GiB free, recommended cache \(vol.recommendedCacheGiB) GiB)")
             }

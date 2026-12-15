@@ -259,7 +259,7 @@ final class Round3HardeningTests: XCTestCase {
         // Case 1: Pre-flight reports pubkeyauthentication=no -> MUST fail before installing drop-in!
         var installCount = 0
         var rmCount = 0
-        var sshdResponses: [String] = [
+        let sshdResponses: [String] = [
             "pubkeyauthentication no\npasswordauthentication yes\nkbdinteractiveauthentication yes\npermitrootlogin yes\n",
         ]
         var sshdCallIndex = 0
@@ -291,23 +291,26 @@ final class Round3HardeningTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, role: .headless)
-        let blocked = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(blocked.outcomes.first?.status, .failed)
-        XCTAssertEqual(installCount, 0, "Must never install drop-in when PubkeyAuthentication is disabled")
-        XCTAssertNil(blocked.receiptPath)
+        // HeadlessSSHHardeningRule is audit-only: never installs /etc/ssh drop-ins automatically!
+        let auditOnlyApply = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
+        XCTAssertEqual(auditOnlyApply.outcomes.first?.status, .warning)
+        XCTAssertEqual(installCount, 0, "Audit-only headless.ssh-hardening must never mutate /etc/ssh")
+        XCTAssertEqual(rmCount, 0)
+        XCTAssertNil(auditOnlyApply.receiptPath)
 
-        // Case 2: Pre-flight passes (pubkey=yes), install succeeds, post-install sshd -T shows passwordauthentication=yes (shadowed) -> MUST automatically roll back!
-        sshdResponses = [
-            "pubkeyauthentication yes\npasswordauthentication yes\nkbdinteractiveauthentication yes\npermitrootlogin yes\n",
-            "pubkeyauthentication yes\npasswordauthentication yes\nkbdinteractiveauthentication no\npermitrootlogin no\n",
-        ]
-        sshdCallIndex = 0
-        let shadowed = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(shadowed.outcomes.first?.status, .failed)
-        XCTAssertEqual(installCount, 1)
-        XCTAssertEqual(rmCount, 1, "Failed post-install verification must automatically roll back newly installed drop-in")
-        XCTAssertFalse(fs.fileExists(atPath: HeadlessSSHHardeningRule.dropInPath))
-        XCTAssertNil(shadowed.receiptPath)
+        // When drop-in exists manually on disk but sshd -T reports passwordauthentication=yes (shadowed), audit warns!
+        try fs.writeString(HeadlessSSHHardeningRule.dropInContent() + "\n", toPath: HeadlessSSHHardeningRule.dropInPath)
+        let shadowRunner = MockCommandRunner { exe, args in
+            if exe == "/bin/launchctl", args == ["print", "system/com.openssh.sshd"] {
+                return CommandResult(exitCode: 0, stdout: "state = running\n", stderr: "")
+            }
+            if exe == "/usr/sbin/sshd", args.first == "-T" {
+                return CommandResult(exitCode: 0, stdout: "pubkeyauthentication yes\npasswordauthentication yes\nkbdinteractiveauthentication no\npermitrootlogin no\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let shadowCtx = SettingContext(fs: fs, runner: shadowRunner, hardware: studioHardware, profile: .agentic, role: .headless)
+        XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: shadowCtx).status, .warning)
     }
 
     // MARK: - P1-1 & P1-2: Atomic Write Records & Two-Receipt Managed-Section Merge-Base
@@ -529,12 +532,13 @@ final class Round3HardeningTests: XCTestCase {
         [net]
         retry = 3
         """
-        let stripped = try ManagedBlock.removeConflictingTOMLTablesChecked(["build"], ignoringSection: "rust", from: multiline)
-        XCTAssertFalse(stripped.contains("target-cpu=native"), "Multiline array under conflicting root key must be completely removed")
-        XCTAssertTrue(stripped.contains("retry = 3"), "Unrelated [net] table must remain intact")
+        let multiScan = ManagedBlock.scanExternalTOML(in: multiline, ignoringSection: "rust")
+        XCTAssertTrue(multiScan.tables.contains("build"))
+        XCTAssertTrue(multiScan.tables.contains("net"))
+        XCTAssertFalse(multiScan.hasUnterminatedStructure)
 
         let unterminated = "build.rustflags = [\n  \"-C\"\n"
-        XCTAssertThrowsError(try ManagedBlock.removeConflictingTOMLTablesChecked(["build"], ignoringSection: "rust", from: unterminated))
+        XCTAssertTrue(ManagedBlock.scanExternalTOML(in: unterminated, ignoringSection: "rust").hasUnterminatedStructure)
 
         // P1-11: CARGO_HOME + extensionless `config` precedence
         let fs = try SandboxFileSystem()
@@ -722,12 +726,28 @@ final class Round3HardeningTests: XCTestCase {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
-        let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, enabledModules: [.gitPro])
-        let applied = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
-        XCTAssertEqual(applied.outcomes.first?.status, .applied)
-        let receipt = try ReceiptStore(fs: fs).load(fromPath: try XCTUnwrap(applied.receiptPath))
-        let maintRec = try XCTUnwrap(receipt.records.first(where: { $0.kind == .gitMaintenanceUnregister }))
-        XCTAssertEqual(maintRec.payload["priorMaintenanceAuto"], "true\n__SKIP__", "Linked worktree #2 sharing git-common-dir must store __SKIP__ instead of mutated 'false'")
+        // Verify legacy v0.4.0 `.gitMaintenanceUnregister` receipt rollback handles deleted worktree, worktree dedup & `-C` stop!
+        globalRepos = [canonicalA, canonicalB]
+        localAuto = "false"
+        localStrategy = "incremental"
+        let receipt = StateReceipt(
+            id: "legacy-r3-git-maint",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .agentic,
+            macOSVersion: "15.4",
+            backupDirectory: "",
+            records: [
+                RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Unregister", payload: [
+                    "repos": "\(canonicalA)\n\(canonicalB)",
+                    "priorMaintenanceAuto": "true\n__SKIP__",
+                    "priorMaintenanceStrategy": "__ABSENT__\n__SKIP__",
+                    "commonDirSnapshots": "\(sharedCommonDir)\ttrue\t__ABSENT__\tfalse\tincremental",
+                    "repoCommonDirs": "\(canonicalA)\t\(sharedCommonDir)\n\(canonicalB)\t\(sharedCommonDir)",
+                    "stopSchedule": "true",
+                    "scheduleRepo": canonicalA,
+                ])
+            ]
+        )
 
         // Delete repoB on disk before revert!
         try fs.removeItem(atPath: repoB)

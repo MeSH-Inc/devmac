@@ -136,22 +136,26 @@ final class V04OptionalLayersTests: XCTestCase {
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, role: .headless)
 
-        // 1. Malformed key with valid-looking prefix MUST be rejected by ssh-keygen!
+        // 1. Malformed key with valid-looking prefix MUST audit as warning and never write /etc/ssh!
         try fs.writeString("ssh-ed25519 NOT_A_REAL_BASE64_KEY user@host\n", toPath: fs.expandTilde("~/.ssh/authorized_keys"), posixPermissions: 0o600)
         XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: ctx).status, .warning)
         let blocked = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
         XCTAssertEqual(blocked.outcomes.first?.status, .warning)
         XCTAssertNil(installedDropIn)
 
-        // 2. Real valid Ed25519 key succeeds!
+        // 2. Even with a real valid Ed25519 key, headless.ssh-hardening is audit-only (never modifies /etc/ssh automatically)!
         try fs.writeString(validPubKey, toPath: fs.expandTilde("~/.ssh/authorized_keys"), posixPermissions: 0o600)
+        let auditValid = HeadlessSSHHardeningRule().audit(context: ctx)
+        XCTAssertEqual(auditValid.status, .warning)
+        XCTAssertTrue(auditValid.remediation?.contains("private key") == true)
+        XCTAssertTrue(auditValid.remediation?.contains("second shell") == true)
         let applied = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(applied.outcomes.first?.status, .applied)
-        XCTAssertTrue(installedDropIn?.contains("PasswordAuthentication no") == true)
-        XCTAssertTrue(installedDropIn?.contains("KbdInteractiveAuthentication no") == true)
+        XCTAssertEqual(applied.outcomes.first?.status, .warning)
+        XCTAssertNil(installedDropIn)
 
-        // 3. Shadowed effective sshd -T surfaces warning even when drop-in file exists
+        // 3. Shadowed effective sshd -T surfaces warning even when drop-in file exists; valid sshd -T audits configured!
         try fs.writeString(HeadlessSSHHardeningRule.dropInContent() + "\n", toPath: HeadlessSSHHardeningRule.dropInPath)
+        XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: ctx).status, .configured)
         sshdEffectiveOutput = "passwordauthentication yes\nkbdinteractiveauthentication no\npermitrootlogin no\n"
         XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: ctx).status, .warning)
     }
@@ -175,21 +179,19 @@ final class V04OptionalLayersTests: XCTestCase {
         XCTAssertFalse(roleFlip.enabledModules.contains(.headless))
         XCTAssertFalse(roleFlip.enabledModules.contains(.workstation))
 
-        // Manifest must strip `.disableBootSpotlight` and `forceCargoConfigMerge`, and allow `--role laptop` override
+        // Manifest persists clean posture and allows `--role laptop` override while preserving unrelated Rust choices
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
         let store = HostManifestStore(fs: fs)
         let rawManifest = HostManifest(
             profile: .agentic,
             role: .headless,
-            enabledModules: [.disableBootSpotlight, .gitPro, .rust],
+            enabledModules: [.gitPro, .rust],
             externalVolumePath: "/Volumes/DevSSD",
-            rustOptions: RustOptions(enabled: true, cacheBackend: .kache, cacheSizeGiB: 40, forceCargoConfigMerge: true)
+            rustOptions: RustOptions(enabled: true, cacheBackend: .kache, cacheSizeGiB: 40)
         )
         _ = try store.save(rawManifest)
         let loaded = try store.load()
-        XCTAssertFalse(loaded.enabledModules.contains(.disableBootSpotlight))
-        XCTAssertFalse(loaded.rustOptions.forceCargoConfigMerge)
 
         // Explicit `--role laptop` + single Rust flag preserves other manifest Rust choices while dropping headless!
         let merged = try CLIParser.parse(["apply", "--role", "laptop", "--rust-no-incremental", "--dry-run"]).applyingManifest(loaded)
@@ -198,7 +200,6 @@ final class V04OptionalLayersTests: XCTestCase {
         XCTAssertEqual(merged.rustOptions.cacheBackend, .kache)
         XCTAssertEqual(merged.rustOptions.cacheSizeGiB, 40)
         XCTAssertTrue(merged.rustOptions.ephemeralNonIncremental)
-        XCTAssertFalse(merged.rustOptions.forceCargoConfigMerge)
     }
 
     // MARK: - P1: Transactional LaunchDaemon Failure & Missing Backup Protection
@@ -366,17 +367,15 @@ final class V04OptionalLayersTests: XCTestCase {
             return CommandResult(exitCode: 1, stdout: "", stderr: "")
         }
 
-        let opts = RustOptions(enabled: true, cacheBackend: .none, forceCargoConfigMerge: true)
+        let opts = RustOptions(enabled: true, cacheBackend: .none)
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, rustOptions: opts)
         let res = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config"])
-        XCTAssertEqual(res.outcomes.first?.status, .applied)
+        XCTAssertEqual(res.outcomes.first?.status, .warning, "Conflicting Cargo tables must never be stripped automatically")
 
-        let updated = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
-        XCTAssertTrue(updated.contains("[net]"), "Unrelated [net] table must be preserved!")
-        XCTAssertTrue(updated.contains("git-fetch-with-cli = true"))
-        XCTAssertTrue(updated.contains("[alias]"), "Unrelated [alias] table must be preserved!")
-        XCTAssertTrue(updated.contains("t = \"nextest run\""))
-        XCTAssertTrue(ManagedBlock.contains(section: "rust", in: updated))
+        let untouched = try fs.readString(atPath: fs.expandTilde("~/.cargo/config.toml"))
+        XCTAssertEqual(untouched, existingCargo, "Existing Cargo config must remain completely untouched")
+        let snippet = try fs.readString(atPath: fs.expandTilde("~/.config/devmac/cargo-recommended.toml"))
+        XCTAssertTrue(ManagedBlock.contains(section: "rust", in: snippet))
     }
 
     // MARK: - P1/P2: Shared External Pause/Resume Partial Failure Retention
@@ -588,13 +587,36 @@ final class V04OptionalLayersTests: XCTestCase {
         let extendedGC = StorageGCManager.run(fs: fs, runner: runner, dryRun: true, includeExtended: true)
         XCTAssertTrue(extendedGC.tasks.contains(where: { $0.command.contains("brew cleanup") }))
 
-        // Apply caches + git maintenance, then revert: Go must use `go env -u` (not write default) & Git must unset repo-local `maintenance.auto`!
+        // Apply caches + git maintenance (audit-only!): Go sets GOCACHE/GOMODCACHE, while git.maintenance never calls `start`/`register`!
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, enabledModules: [.caches, .gitPro])
-        _ = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["caches.multi-stack-offload", "git.maintenance"])
+        let appRes = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["caches.multi-stack-offload", "git.maintenance"])
+        XCTAssertEqual(appRes.outcomes.first(where: { $0.ruleID == "git.maintenance" })?.status, .warning)
+        XCTAssertFalse(gitCalls.contains(where: { $0.contains("start") || $0.contains("register") }), "Audit-only git.maintenance must never run git maintenance start/register")
         let receipt = try ReceiptStore(fs: fs).loadLatest()
         let rev = DevMacEngine.revert(receipt: receipt, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertFalse(rev.outcomes.contains(where: { $0.status == .failed }))
         XCTAssertEqual(Set(unsetGoKeys), ["GOCACHE", "GOMODCACHE"])
+
+        // Legacy v0.4.0 `.gitMaintenanceUnregister` receipts still cleanly unset repo-local maintenance.auto & maintenance.strategy!
+        localMaintenanceConfig["maintenance.auto"] = "false"
+        localMaintenanceConfig["maintenance.strategy"] = "incremental"
+        let legacyGitReceipt = StateReceipt(
+            id: "legacy-git-maint",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .agentic,
+            macOSVersion: "15.4",
+            backupDirectory: "",
+            records: [
+                RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Unregister", payload: [
+                    "repos": sampleRepo,
+                    "commonDirSnapshots": "\(sampleRepo)/.git\t__ABSENT__\t__ABSENT__\tfalse\tincremental",
+                    "repoCommonDirs": "\(sampleRepo)\t\(sampleRepo)/.git",
+                    "stopSchedule": "false",
+                ])
+            ]
+        )
+        let gitRev = DevMacEngine.revert(receipt: legacyGitReceipt, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        XCTAssertTrue(gitRev.isComplete)
         XCTAssertTrue(gitCalls.contains(where: { $0.contains("--unset") && $0.contains("maintenance.auto") }))
         XCTAssertTrue(gitCalls.contains(where: { $0.contains("--unset") && $0.contains("maintenance.strategy") }))
     }

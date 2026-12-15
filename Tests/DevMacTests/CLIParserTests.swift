@@ -48,6 +48,8 @@ final class CLIParserTests: XCTestCase {
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--profile", "extreme"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--rust-cache", "unknown"]))
         XCTAssertThrowsError(try CLIParser.parse(["apply", "--ext-volume"]))
+        XCTAssertThrowsError(try CLIParser.parse(["apply", "--disable-boot-spotlight"]))
+        XCTAssertThrowsError(try CLIParser.parse(["apply", "--force-cargo-merge"]))
     }
 
     func testOrthogonalOptInModuleFlags() throws {
@@ -56,12 +58,11 @@ final class CLIParserTests: XCTestCase {
             "--profile", "agentic",
             "--always-on",
             "--desktop-qol",
-            "--disable-boot-spotlight",
             "--skip", "desktop.key-repeat",
             "--dry-run",
         ])
         XCTAssertEqual(inv.profile, .agentic)
-        XCTAssertEqual(inv.enabledModules, [.workstation, .desktopQoL, .disableBootSpotlight])
+        XCTAssertEqual(inv.enabledModules, [.workstation, .desktopQoL])
         XCTAssertEqual(inv.role, .workstation)
         XCTAssertEqual(inv.skipIDs, ["desktop.key-repeat"])
         XCTAssertTrue(inv.dryRun)
@@ -133,7 +134,6 @@ final class CLIParserTests: XCTestCase {
         XCTAssertTrue(ci.enabledModules.contains(.agentBudget))
         XCTAssertTrue(ci.enabledModules.contains(.netDev))
         XCTAssertTrue(ci.enabledModules.contains(.storageGC))
-        XCTAssertFalse(ci.enabledModules.contains(.disableBootSpotlight))
 
         // GPU wired override implies --local-ai
         let ai = try CLIParser.parse(["apply", "--gpu-wired-gb", "48", "--dry-run"])

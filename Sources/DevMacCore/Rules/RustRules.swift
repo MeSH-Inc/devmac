@@ -184,12 +184,12 @@ public struct RustCargoConfigRule: SettingRule {
             if currentSection == expectedSection && conflicts.isEmpty && wrapperOK {
                 return AuditReportItem(metadata: metadata, status: .configured, detail: "Managed devmac Rust block is active and up to date in \(context.cargoConfigFile).")
             }
-            if !conflicts.isEmpty && !context.rustOptions.forceCargoConfigMerge {
+            if !conflicts.isEmpty {
                 return AuditReportItem(
                     metadata: metadata,
                     status: .warning,
                     detail: "Existing \(context.cargoConfigFile) defines conflicting TOML tables (\(conflicts.joined(separator: ", "))) alongside devmac block.",
-                    remediation: "Reconcile manually or pass `--force-cargo-merge`."
+                    remediation: "Reconcile the conflicting tables manually using ~/.config/devmac/cargo-recommended.toml."
                 )
             }
             return AuditReportItem(
@@ -204,7 +204,7 @@ public struct RustCargoConfigRule: SettingRule {
                 metadata: metadata,
                 status: .warning,
                 detail: "Existing \(context.cargoConfigFile) defines custom TOML tables (\(conflicts.joined(separator: ", "))). Plan: routing=\(resolved.rawValue), jobs=\(plan.cargoJobs), cache=\(context.rustOptions.cacheBackend.rawValue).",
-                remediation: "Run `devmac apply --rust` to emit a non-destructive snippet at ~/.config/devmac/cargo-recommended.toml, or pass `--force-cargo-merge` to back up and replace cleanly."
+                remediation: "Run `devmac apply --rust` to emit a non-destructive snippet at ~/.config/devmac/cargo-recommended.toml and merge the desired keys manually."
             )
         }
         return AuditReportItem(
@@ -271,7 +271,7 @@ public struct RustCargoConfigRule: SettingRule {
 
         var cmds: [String] = []
 
-        if !conflicts.isEmpty && !context.rustOptions.forceCargoConfigMerge {
+        if !conflicts.isEmpty {
             let recommendedPath = "\(context.devmacConfigDir)/cargo-recommended.toml"
             let snippet = ManagedBlock.upsert(section: "rust", body: rendered.toml, in: "")
             cmds.append("Write recommended Cargo snippet to \(recommendedPath)")
@@ -280,7 +280,7 @@ public struct RustCargoConfigRule: SettingRule {
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .warning,
-                    detail: "Existing \(context.cargoConfigFile) already defines [\(conflicts.joined(separator: "], ["))]. Would write non-destructive snippet to \(recommendedPath) instead of creating duplicate TOML headers (pass --force-cargo-merge to back up and replace).",
+                    detail: "Existing \(context.cargoConfigFile) already defines [\(conflicts.joined(separator: "], ["))]. Would leave your Cargo config untouched and write a non-destructive snippet to \(recommendedPath) to merge manually.",
                     commands: cmds
                 )
             }
@@ -301,7 +301,7 @@ public struct RustCargoConfigRule: SettingRule {
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .warning,
-                    detail: "Preserved your existing \(context.cargoConfigFile) (conflicting tables: \(conflicts.joined(separator: ", "))). Wrote ready-to-merge config to \(recommendedPath). Pass --force-cargo-merge to back up & replace automatically.\(note)",
+                    detail: "Preserved your existing \(context.cargoConfigFile) (conflicting tables: \(conflicts.joined(separator: ", "))). Wrote ready-to-merge config to \(recommendedPath) — merge only the keys you want.\(note)",
                     commands: cmds
                 )
             } catch {
@@ -311,13 +311,7 @@ public struct RustCargoConfigRule: SettingRule {
 
         let updatedConfig: String
         do {
-            if !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge {
-                // Preserve all unrelated user TOML tables ([net], [alias], [target.*], etc.) while replacing only conflicting tables.
-                let preserved = try ManagedBlock.removeConflictingTOMLTablesChecked(Set(conflicts), ignoringSection: "rust", from: existing)
-                updatedConfig = try ManagedBlock.safeUpsert(section: "rust", body: rendered.toml, in: preserved)
-            } else {
-                updatedConfig = try ManagedBlock.safeUpsert(section: "rust", body: rendered.toml, in: existing)
-            }
+            updatedConfig = try ManagedBlock.safeUpsert(section: "rust", body: rendered.toml, in: existing)
         } catch {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "\(context.cargoConfigFile): \(error.localizedDescription)")
         }
@@ -365,7 +359,6 @@ public struct RustCargoConfigRule: SettingRule {
                     path: context.cargoConfigFile,
                     content: updatedConfig,
                     managedSection: "rust",
-                    nonManagedContentChanged: !conflicts.isEmpty && context.rustOptions.forceCargoConfigMerge,
                     summary: "Restore \(context.cargoConfigFile)",
                     context: context,
                     records: &records

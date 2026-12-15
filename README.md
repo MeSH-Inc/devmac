@@ -63,7 +63,7 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 | `devmac apply` | Preview and apply rules (`--dry-run`, `--yes`, `--no-sudo`, `--no-shell-rc`, `--only`, `--skip`, saves `profile.json`) |
 | `devmac revert` | Undo the latest active receipt (or `--all` / `--receipt <path>`) |
 | `devmac receipts` | List saved apply receipts and their active/reverted state |
-| `devmac list` | Tabulate rules, 3 optional layers, explicit tradeoffs & preset expansions (`--all` shows the full 59-rule matrix) |
+| `devmac list` | Tabulate rules, 3 optional layers, explicit tradeoffs & preset expansions (`--all` shows the full 58-rule matrix) |
 | `devmac volumes` | Inspect mounted external drives for APFS qualification (rejects ExFAT/FAT32 and read-only drives) |
 | `devmac ext <status\|pause\|resume>` | Inspect or incrementally pause/resume persistent external APFS offload bindings (Cargo, Xcode, sccache, Go) with UUID verification when unplugging a MacBook |
 | `devmac rust <status\|pause\|resume>` | Inspect Rust routing and `sccache` telemetry, or pause/resume external SSD bindings (delegates to unified `ext` lifecycle) |
@@ -92,9 +92,8 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 |---|---|---|---|
 | `--role laptop` *(default)* | — | Daily-driver MacBooks | Battery & AC sleep untouched; use per-command `devmac awake -- <cmd>`. |
 | `--role workstation` *(`--always-on`)* | `power.ac-awake` | Docked laptops, Mac Studio, overnight runners | AC `sleep=0 displaysleep=30 powernap=0 ttyskeepawake=1` (battery untouched). |
-| `--role headless` | `power.ac-awake`, `headless.*` | Dedicated Mac mini / CI / overnight agent nodes | Adds `autorestart=1`, `womp=1`, disables unattended OS auto-reboots, FileVault `fdesetup authrestart` audit, and key-guarded `/etc/ssh/sshd_config.d/100-devmac.conf` (refuses unless `~/.ssh/authorized_keys` is non-empty). |
+| `--role headless` | `power.ac-awake`, `headless.*` | Dedicated Mac mini / CI / overnight agent nodes | Adds `autorestart=1`, `womp=1`, disables unattended OS auto-reboots, plus read-only FileVault (`fdesetup authrestart`) and SSH key-only hardening audits (never mutates `/etc/ssh` automatically; confirm you hold the matching private key on your client and test key login in a second shell before disabling SSH passwords manually). |
 | `--high-power` | `power.high-power` | Max/Ultra MacBook Pro, Mac Studio, M4 Pro mini | Sets `pmset -c powermode 2` on supported Macs (louder fans, higher AC draw). |
-| `--disable-boot-spotlight` | `spotlight.global-disable` | Headless SSH-only CI build boxes *(CLI-only)* | Runs `sudo mdutil -i off /`, breaking Cmd+Space, Finder, Mail, and Settings search. Never in wizard or presets. |
 
 ### Layer 2 · Toolchains & Shared APFS Offload
 
@@ -105,7 +104,7 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 | `--xcode` | `xcode.*` | Relocates `DerivedData` to `.noindex`/ext APFS, RAM-aware `IDEBuildOperationMaxNumberOfConcurrentCompileTasks`, build duration timer, SwiftPM/CoreSimulator TM exclusions & stale simulator audit. |
 | `--caches` | `caches.*` | Mount-aware offload for `GOCACHE`/`GOMODCACHE`, `UV_CACHE_DIR` (`UV_LINK_MODE=clone`), `PIP_CACHE_DIR`, `npm`, `bun`, shared `PLAYWRIGHT_BROWSERS_PATH`, `HOMEBREW_CACHE`, and CMake `sccache`/`ccache` launchers (preserves `pnpm` same-volume hardlinks). |
 | `--containers` | `containers.*` | Excludes Docker Desktop / OrbStack / Podman / Colima VM disks from Time Machine snapshots, audits VirtioFS / VM RAM >50% / `DOCKER_HOST` conflicts, exports `DOCKER_BUILDKIT=1` & `COMPOSE_BAKE=1`. |
-| `--local-ai` *(+ `--gpu-wired-gb`)* | `local-ai.*` | Boot-persistent `iogpu.wired_limit_mb` LaunchDaemon on `>=24 GiB` Apple Silicon (default `min(75% RAM, RAM - 8 GiB)` with strict OS safety floor), mount-aware `OLLAMA_MODELS`/`HF_HUB_CACHE` offload (keeps HF auth local), `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, App Nap off on Ollama/LM Studio. |
+| `--local-ai` *(+ `--gpu-wired-gb`)* | `local-ai.*` | Boot-persistent `iogpu.wired_limit_mb` LaunchDaemon on `>=24 GiB` Apple Silicon (default `min(75% RAM, RAM - 8 GiB)` with strict OS floor; note: wired GPU memory cannot be paged — loading an oversized model near the cap can freeze WindowServer or panic macOS), mount-aware `OLLAMA_MODELS`/`HF_HUB_CACHE` offload (keeps HF auth local), `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, App Nap off on Ollama/LM Studio. |
 | `--jvm-mobile` | `jvm.*` | Mount-aware `PUB_CACHE`, `CP_HOME_DIR`, `ANDROID_AVD_HOME`, AVD/Gradle TM exclusions (keeps `~/.gradle` coherent), hardware-sized `~/.gradle/gradle.properties` heap & worker caps, and mobile SDK bloat audit. |
 
 ### Layer 3 · Craft, Ergonomics & System Tuning
@@ -114,7 +113,7 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 |---|---|---|
 | `--agent-budget` | `agent.*` | Hardware-sized `GOMAXPROCS`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `UV_CONCURRENT_BUILDS`, `Worktrees.noindex` root + TM exclusion, `maxproc` & zombie headless-browser audit. |
 | `--net-dev` | `net.*` | Boot-persistent localhost socket tuning (`kern.ipc.somaxconn=4096`, `net.inet.ip.portrange.first=32768`), `~/.config/devmac/ssh_mux.conf` multiplexing (`0600`, `IgnoreUnknown UseKeychain`, `ControlPath ~/.ssh/cm-%C`) appended after a trailing `Host *` boundary at the bottom of `~/.ssh/config`, and `/etc/hosts` `.local` mDNS 5s-stall audit. |
-| `--git-pro` | `git.*` | `diff.algorithm=histogram`, `merge.conflictStyle=zdiff3`, `rerere.enabled=true`, `fetch.prune=true`, `branch.sort=-committerdate`, background `git maintenance` for detected workspace repos (previewed & reversible), and `osxkeychain`/SSH-signing audit. |
+| `--git-pro` | `git.*` | Offline global Git defaults (`diff.algorithm=histogram`, `merge.conflictStyle=zdiff3`, `rerere.enabled=true`, `fetch.prune=true`, `branch.sort=-committerdate`), plus read-only `git maintenance` and `osxkeychain`/SSH-signing audits (does not enable hourly background remote prefetch automatically). |
 | `--desktop-qol` | `desktop.*` | Five independently skippable UX rules: `desktop.finder`, `desktop.key-repeat`, `desktop.typing` (fast repeat + smart-quotes/dashes off + Full Keyboard Access), `desktop.save-local` (save to disk not iCloud, expanded panels, current-folder Finder search, `~/Screenshots`), and `desktop.snappy-ui` (Dock delay `0`, `Ctrl+Cmd+Drag`). |
 | `--quiet-cli` | `dev.quiet-cli-env` | Exports `DO_NOT_TRACK=1`, Next/Turbo/Nuxt/Astro/Expo/Storybook/.NET/HashiCorp telemetry opt-outs, and disables pip/npm update-banner/fund noise. |
 | `--storage-gc` | `storage.gc-agent` | Weekly Sunday 03:30 user LaunchAgent pruning strictly disposable caches (`uv`, `pnpm store`) logging to `~/.config/devmac/logs/gc.log`. Never deletes installed brew formulas, simulators, or source files. |
@@ -130,7 +129,7 @@ devmac apply --preset laptop --dry-run
 # Docked multi-agent workstation + shared external APFS SSD + Rust & Xcode packs
 devmac apply --preset agent-workstation --ext-volume /Volumes/DevSSD --rust --xcode --dry-run
 
-# Dedicated Mac mini CI / overnight runner (add --disable-boot-spotlight explicitly if SSH-only)
+# Dedicated Mac mini CI / overnight runner
 devmac apply --preset ci-mini --dry-run
 
 # High-RAM Mac Studio for local LLMs + coding agents
@@ -153,6 +152,6 @@ Detects `$SHELL` (`zsh`, `bash`, or `fish`) and inspects live env plus `~/.confi
 
 - [AGENTS.md](AGENTS.md) — Agent protocol for guiding users through `devmac` and repo maintenance rules.
 - [SECURITY.md](SECURITY.md) — Threat model, private `0700` staging, fail-safe guards, and complete list of `sudo` operations.
-- [docs/SETTINGS-MATRIX.md](docs/SETTINGS-MATRIX.md) — Complete 59-rule matrix and deprecated macOS myths explicitly avoided.
+- [docs/SETTINGS-MATRIX.md](docs/SETTINGS-MATRIX.md) — Complete 58-rule matrix and deprecated macOS myths explicitly avoided.
 - [docs/RUST-CACHING-RESEARCH.md](docs/RUST-CACHING-RESEARCH.md) — 2026 comparison of Cargo `build.build-dir`, `sccache`, `kache`, `zccache`, Cargo cache GC, and Apple Silicon linkers.
 - [CHANGELOG.md](CHANGELOG.md) — Release history.

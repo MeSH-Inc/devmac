@@ -86,10 +86,10 @@ public struct GitMaintenanceRule: SettingRule {
     public let metadata = SettingMetadata(
         id: "git.maintenance",
         category: .gitPro,
-        title: "Register detected workspace repos with background `git maintenance`",
-        summary: "Pre-computes commit-graphs, prefetches remotes, and repacks objects via launchd for repos in standard workspace roots (previewed in --dry-run; restores repo-local maintenance.auto on revert).",
+        title: "Audit background `git maintenance` registration on workspace repos",
+        summary: "Read-only audit of detected workspace repositories and launchd maintenance schedules; opt in selectively per repo (`git -C <repo> maintenance start`) since background prefetch contacts remotes hourly.",
         module: .gitPro,
-        automation: .autoUser,
+        automation: .auditOnly,
         reversible: true
     )
 
@@ -145,13 +145,7 @@ public struct GitMaintenanceRule: SettingRule {
         "org.git-scm.git.weekly.plist",
     ]
 
-    /// True if ANY git maintenance launchd plist exists (used to detect partial artifacts created by a failed `start`).
-    private func hasAnyMaintenanceSchedulePlist(fs: FileSystemProviding) -> Bool {
-        let agentDir = fs.expandTilde("~/Library/LaunchAgents")
-        return fs.listDirectory(atPath: agentDir).contains(where: { $0.hasPrefix("org.git-scm.git.") && $0.hasSuffix(".plist") })
-    }
-
-    /// True only when all 3 macOS git-maintenance launchd plists (hourly, daily, weekly) exist!
+    /// True only when all 3 macOS git-maintenance launchd plists (hourly, daily, weekly) exist.
     private func hasCompleteMaintenanceSchedule(fs: FileSystemProviding) -> Bool {
         let agentDir = fs.expandTilde("~/Library/LaunchAgents")
         let files = Set(fs.listDirectory(atPath: agentDir))
@@ -175,352 +169,35 @@ public struct GitMaintenanceRule: SettingRule {
         if pending.isEmpty && !scheduleComplete {
             return AuditReportItem(
                 metadata: metadata,
-                status: .needsAction,
+                status: .warning,
                 detail: "All \(detected.count) workspace repo(s) are registered, but the `git maintenance` launchd schedule is missing or incomplete (expected hourly/daily/weekly plists).",
-                remediation: "Run `devmac apply --git-pro` to repair the background schedule."
+                remediation: "Run `git -C <repo> maintenance start` to reinstall the launchd schedule (note: includes hourly remote `prefetch`, which can trigger VPN/YubiKey/SSH prompts)."
             )
         }
-        let schedNote = scheduleComplete ? "" : " (launchd schedule also needs installation/repair)"
+        let schedNote = scheduleComplete ? "" : " (launchd schedule not active)"
         return AuditReportItem(
             metadata: metadata,
-            status: .needsAction,
-            detail: "\(pending.count) of \(detected.count) workspace repo(s) not yet registered for background `git maintenance`\(schedNote).",
-            remediation: "Run `devmac apply --git-pro`.",
+            status: .warning,
+            detail: "\(pending.count) of \(detected.count) workspace repo(s) are not registered for background `git maintenance`\(schedNote) — audit-only so devmac does not enable hourly background remote fetches automatically.",
+            remediation: "Opt in selectively with `git -C <repo> maintenance start` (warning: enables hourly remote `prefetch`, which contacts remotes and may trigger VPN/YubiKey/SSH agent prompts; disable prefetch via `git config --global maintenance.prefetch.enabled false` if undesired).",
             suggestedItems: pending
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        guard let gitBin = RuleHelpers.resolveUsableGit(runner: context.runner) else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "git / Xcode CLT not installed yet.")
-        }
-        let detected = Self.discoverWorkspaceGitRepos(fs: context.fs)
-        if detected.isEmpty {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "No git repositories detected in standard workspace roots.")
-        }
-        let registered = registeredRepos(gitBin: gitBin, runner: context.runner)
-        let pending = detected.filter { !registered.contains($0) }
-        let hadAnySchedule = hasAnyMaintenanceSchedulePlist(fs: context.fs)
-        let hadCompleteSchedule = hasCompleteMaintenanceSchedule(fs: context.fs)
-        if pending.isEmpty && hadCompleteSchedule {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "All \(detected.count) workspace repo(s) already registered with complete launchd schedule.")
-        }
-        var cmds: [String] = []
-        if pending.isEmpty && !hadCompleteSchedule, let first = detected.first {
-            cmds.append("git -C \"\(first)\" maintenance start")
-        } else {
-            for (idx, repo) in pending.prefix(5).enumerated() {
-                if !hadCompleteSchedule && idx == 0 {
-                    cmds.append("git -C \"\(repo)\" maintenance start")
-                } else {
-                    cmds.append("git -C \"\(repo)\" maintenance register")
-                }
-            }
-        }
-        if dryRun {
-            let desc = pending.isEmpty
-                ? "Would repair incomplete background `git maintenance` launchd schedule."
-                : "Would register \(pending.count) detected workspace repo(s) with background `git maintenance` (note: background prefetch fetches remotes)."
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .wouldApply,
-                detail: desc,
-                commands: cmds,
-                suggestedItems: pending
-            )
-        }
-
-        var added: [String] = []
-        var priorAutos: [String] = []
-        var priorStrategies: [String] = []
-        var commonDirSnapshots: [String: (priorAuto: String, priorStrat: String, appliedAuto: String, appliedStrat: String)] = [:]
-        var repoCommonDirs: [(repo: String, commonDir: String, identity: String)] = []
-        var failures: [String] = []
-        var startedNewSchedule = false
-        var scheduleRepo: String? = nil
-        var scheduleReady = hadCompleteSchedule
-        var seenCommonDirs = Set<String>()
-        var recordIndex: Int? = nil
-
-        let priorRegisteredList = registered.sorted()
-        let agentDir = context.fs.expandTilde("~/Library/LaunchAgents")
-        let uid = getuid()
-        // R6-10 + R7-03 + Opus P2-1: Snapshot & reliably back up prior schedule plists BEFORE mutating;
-        // fail closed if any backup read/write fails instead of proceeding without rollback data!
-        var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String, backupSHA: String)] = []
-        var priorScheduleSet = Set<String>()
-        if !hadCompleteSchedule {
-            for file in Self.requiredSchedulePlists {
-                let full = "\(agentDir)/\(file)"
-                if context.fs.fileExists(atPath: full) {
-                    priorScheduleSet.insert(file)
-                    let label = String(file.dropLast(".plist".count))
-                    let loaded = context.runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(label)"]).succeeded
-                    do {
-                        let data = try context.fs.readData(atPath: full)
-                        try RuleHelpers.ensureBackupDirectory(context: context)
-                        let dest = "\(context.backupDirectory)/\(file).bak"
-                        try context.fs.writeData(data, toPath: dest)
-                        let sha = RuleHelpers.sha256Hex(of: data)
-                        priorScheduleMeta.append((file, loaded, dest, sha))
-                    } catch {
-                        return ActionOutcome(
-                            ruleID: metadata.id,
-                            title: metadata.title,
-                            status: .failed,
-                            detail: "Could not back up existing schedule plist \(full) before repair: \(error.localizedDescription)"
-                        )
-                    }
-                }
-            }
-        }
-        var createdSchedulePlists: [String] = []
-        var externalVolumes: [String: String] = [:]
-
-        func recordExternalVolume(for path: String) {
-            let resolved = RuleHelpers.resolveDestinationPath(atPath: path, fs: context.fs)
-            if let vol = RuleHelpers.externalVolumeRoot(from: resolved), externalVolumes[vol] == nil {
-                let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: context.runner, fs: context.fs)?.volumeUUID ?? ""
-                externalVolumes[vol] = uuid
-            }
-        }
-
-        func refreshCreatedSchedulePlists() {
-            createdSchedulePlists = Self.requiredSchedulePlists.filter { file in
-                !priorScheduleSet.contains(file) && context.fs.fileExists(atPath: "\(agentDir)/\(file)")
-            }
-        }
-
-        func readRepoLocalMaintenance(_ repo: String) -> (auto: String, strat: String) {
-            let aRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.auto"])
-            let a = aRes.succeeded ? aRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            let sRes = context.runner.run(gitBin, ["-C", repo, "config", "--local", "--get", "maintenance.strategy"])
-            let s = sRes.succeeded ? sRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            return (a.isEmpty ? "__ABSENT__" : a, s.isEmpty ? "__ABSENT__" : s)
-        }
-
-        func resolveCommonDir(_ repo: String) -> (key: String, identity: String) {
-            let commonDirRes = context.runner.run(gitBin, ["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"])
-            let key: String
-            if commonDirRes.succeeded {
-                let raw = commonDirRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                key = raw.isEmpty ? repo : Self.canonicalRepoPath(raw)
-            } else {
-                key = repo
-            }
-            recordExternalVolume(for: repo)
-            recordExternalVolume(for: key)
-            let ident = context.fs.fileIdentity(atPath: key) ?? ""
-            return (key, ident)
-        }
-
-        func updateMaintenanceRecord() throws {
-            refreshCreatedSchedulePlists()
-            let snapLines = commonDirSnapshots.keys.sorted().map { k in
-                let s = commonDirSnapshots[k]!
-                return "\(k)\t\(s.priorAuto)\t\(s.priorStrat)\t\(s.appliedAuto)\t\(s.appliedStrat)"
-            }
-            let mapLines = repoCommonDirs.map { "\($0.repo)\t\($0.commonDir)\t\($0.identity)" }
-            let priorSchedLines = priorScheduleMeta.map { item -> String in
-                let postSHA = (try? context.fs.readData(atPath: "\(agentDir)/\(item.file)")).map { RuleHelpers.sha256Hex(of: $0) } ?? ""
-                return "\(item.file)\t\(item.loaded ? "true" : "false")\t\(item.backupPath)\t\(item.backupSHA)\t\(postSHA)"
-            }
-            let createdSchedLines = createdSchedulePlists.map { file -> String in
-                let postSHA = (try? context.fs.readData(atPath: "\(agentDir)/\(file)")).map { RuleHelpers.sha256Hex(of: $0) } ?? ""
-                return postSHA.isEmpty ? file : "\(file)\t\(postSHA)"
-            }
-            var payload: [String: String] = [
-                "repos": added.joined(separator: "\n"),
-                "priorRegisteredRepos": priorRegisteredList.joined(separator: "\n"),
-                "priorMaintenanceAuto": priorAutos.joined(separator: "\n"),
-                "priorMaintenanceStrategy": priorStrategies.joined(separator: "\n"),
-                "commonDirSnapshots": snapLines.joined(separator: "\n"),
-                "repoCommonDirs": mapLines.joined(separator: "\n"),
-                "stopSchedule": startedNewSchedule ? "true" : "false",
-            ]
-            if !priorSchedLines.isEmpty {
-                payload["priorSchedulePlists"] = priorSchedLines.joined(separator: "\n")
-            }
-            if !createdSchedLines.isEmpty {
-                payload["createdSchedulePlists"] = createdSchedLines.joined(separator: "\n")
-            }
-            if !externalVolumes.isEmpty {
-                payload["externalVolumes"] = externalVolumes.keys.sorted().map { "\($0)\t\(externalVolumes[$0] ?? "")" }.joined(separator: "\n")
-            }
-            if let scheduleRepo {
-                payload["scheduleRepo"] = scheduleRepo
-            }
-            let rec = RevertRecord(
-                ruleID: metadata.id,
-                kind: .gitMaintenanceUnregister,
-                summary: "Unregister \(added.count) repo(s) from git maintenance and restore schedule & maintenance.auto/strategy",
-                payload: payload
-            )
-            if let idx = recordIndex {
-                records[idx] = rec
-            } else {
-                recordIndex = records.count
-                records.append(rec)
-            }
-            try context.persistRecords(records)
-        }
-
-        do {
-            // If all repos are already registered but the launchd schedule is missing/incomplete, repair schedule directly
-            // AND record exact prior schedule + affected repairRepo local config for full reversibility (Opus P1-1 / R6-10)!
-            if pending.isEmpty && !hadCompleteSchedule, let repairRepo = detected.first {
-                let (cdKey, cdIdent) = resolveCommonDir(repairRepo)
-                let priorLocal = readRepoLocalMaintenance(repairRepo)
-                let startRes = context.runner.run(gitBin, ["-C", repairRepo, "maintenance", "start"])
-                let postAny = hasAnyMaintenanceSchedulePlist(fs: context.fs)
-                refreshCreatedSchedulePlists()
-                let postLocal = readRepoLocalMaintenance(repairRepo)
-                let localChanged = postLocal.auto != priorLocal.auto || postLocal.strat != priorLocal.strat
-                if startRes.succeeded {
-                    if !hadAnySchedule {
-                        startedNewSchedule = true
-                    }
-                    scheduleRepo = repairRepo
-                    if localChanged {
-                        commonDirSnapshots[cdKey] = (priorLocal.auto, priorLocal.strat, postLocal.auto, postLocal.strat)
-                        repoCommonDirs.append((repairRepo, cdKey, cdIdent))
-                    }
-                    if startedNewSchedule || !createdSchedulePlists.isEmpty || !priorScheduleMeta.isEmpty || !commonDirSnapshots.isEmpty {
-                        try updateMaintenanceRecord()
-                    }
-                    return ActionOutcome(
-                        ruleID: metadata.id,
-                        title: metadata.title,
-                        status: .applied,
-                        detail: "Repaired background `git maintenance` launchd schedule.",
-                        commands: cmds
-                    )
-                } else {
-                    if (!hadAnySchedule && postAny) || !createdSchedulePlists.isEmpty || localChanged {
-                        startedNewSchedule = !hadAnySchedule && postAny
-                        scheduleRepo = repairRepo
-                        if localChanged {
-                            commonDirSnapshots[cdKey] = (priorLocal.auto, priorLocal.strat, postLocal.auto, postLocal.strat)
-                            repoCommonDirs.append((repairRepo, cdKey, cdIdent))
-                        }
-                        try updateMaintenanceRecord()
-                    }
-                    return ActionOutcome(
-                        ruleID: metadata.id,
-                        title: metadata.title,
-                        status: .failed,
-                        detail: "Failed repairing `git maintenance` schedule: \(startRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
-                        commands: cmds
-                    )
-                }
-            }
-
-            for repo in pending {
-                let (commonDirKey, commonDirIdentity) = resolveCommonDir(repo)
-                let isFirstForCommonDir = !seenCommonDirs.contains(commonDirKey)
-
-                let priorAuto: String
-                let priorStrat: String
-                if isFirstForCommonDir {
-                    let priorLocal = readRepoLocalMaintenance(repo)
-                    priorAuto = priorLocal.auto
-                    priorStrat = priorLocal.strat
-                } else {
-                    priorAuto = "__SKIP__"
-                    priorStrat = "__SKIP__"
-                }
-
-                let useStart = !scheduleReady
-                let args = useStart
-                    ? ["-C", repo, "maintenance", "start"]
-                    : ["-C", repo, "maintenance", "register"]
-                let res = context.runner.run(gitBin, args)
-                if res.succeeded {
-                    let postLocal = readRepoLocalMaintenance(repo)
-                    seenCommonDirs.insert(commonDirKey)
-                    if isFirstForCommonDir {
-                        commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat, postLocal.auto, postLocal.strat)
-                    }
-                    repoCommonDirs.append((repo, commonDirKey, commonDirIdentity))
-                    added.append(repo)
-                    priorAutos.append(priorAuto)
-                    priorStrategies.append(priorStrat)
-                    if useStart {
-                        startedNewSchedule = !hadAnySchedule
-                        scheduleReady = true
-                        scheduleRepo = repo
-                    }
-                    try updateMaintenanceRecord()
-                } else {
-                    // Re-inspect whether `git maintenance start` partially installed the scheduler or registered the repo before failing!
-                    let postRegistered = registeredRepos(gitBin: gitBin, runner: context.runner).contains(repo)
-                    let postScheduleInstalled = useStart && !hadAnySchedule && hasAnyMaintenanceSchedulePlist(fs: context.fs)
-                    let postScheduleComplete = useStart && hasCompleteMaintenanceSchedule(fs: context.fs)
-                    refreshCreatedSchedulePlists()
-                    if postRegistered || postScheduleInstalled || postScheduleComplete || !createdSchedulePlists.isEmpty {
-                        if postRegistered {
-                            let postLocal = readRepoLocalMaintenance(repo)
-                            seenCommonDirs.insert(commonDirKey)
-                            if isFirstForCommonDir {
-                                commonDirSnapshots[commonDirKey] = (priorAuto, priorStrat, postLocal.auto, postLocal.strat)
-                            }
-                            repoCommonDirs.append((repo, commonDirKey, commonDirIdentity))
-                            added.append(repo)
-                            priorAutos.append(priorAuto)
-                            priorStrategies.append(priorStrat)
-                        }
-                        if postScheduleInstalled || postScheduleComplete || !createdSchedulePlists.isEmpty {
-                            startedNewSchedule = !hadAnySchedule
-                            scheduleReady = postScheduleComplete
-                            scheduleRepo = scheduleRepo ?? repo
-                        }
-                        try updateMaintenanceRecord()
-                    } else if isFirstForCommonDir {
-                        // Cleanly reconcile any partial local config mutation when neither schedule nor global registration stuck.
-                        let autoRestore: CommandResult = (priorAuto == "__ABSENT__")
-                            ? context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.auto"])
-                            : context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.auto", priorAuto])
-                        if !autoRestore.succeeded && autoRestore.exitCode != 5 {
-                            failures.append("\(repo): failed reconciling maintenance.auto after error")
-                        }
-                        let stratRestore: CommandResult = (priorStrat == "__ABSENT__")
-                            ? context.runner.run(gitBin, ["-C", repo, "config", "--local", "--unset", "maintenance.strategy"])
-                            : context.runner.run(gitBin, ["-C", repo, "config", "--local", "maintenance.strategy", priorStrat])
-                        if !stratRestore.succeeded && stratRestore.exitCode != 5 {
-                            failures.append("\(repo): failed reconciling maintenance.strategy after error")
-                        }
-                    }
-                    failures.append("\(repo): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
-                }
-            }
-        } catch {
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .failed,
-                detail: "Stopped git maintenance registration after receipt checkpoint error: \(error.localizedDescription)",
-                commands: cmds,
-                suggestedItems: added
-            )
-        }
-        if !failures.isEmpty {
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .failed,
-                detail: "Registered \(added.count) repo(s), failed on \(failures.count): \(failures.prefix(3).joined(separator: "; "))",
-                commands: cmds,
-                suggestedItems: added
-            )
+        let item = audit(context: context)
+        let status: ActionStatus
+        switch item.status {
+        case .notApplicable: status = .skipped
+        case .configured: status = .alreadyConfigured
+        default: status = .warning
         }
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
-            status: .applied,
-            detail: "Registered \(added.count) workspace repo(s) for background `git maintenance`.",
-            commands: cmds,
-            suggestedItems: added
+            status: status,
+            detail: item.detail,
+            suggestedItems: item.suggestedItems
         )
     }
 }

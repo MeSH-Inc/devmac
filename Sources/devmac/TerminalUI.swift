@@ -472,7 +472,7 @@ enum TerminalUI {
                 print(bold("=== \(layer.displayTitle.uppercased()) ==="))
                 for mod in layerModules {
                     let modRules = rules.filter { $0.metadata.module == mod }
-                    let flagBadge = mod.isCLIOnly ? red(mod.cliFlag) : yellow(mod.cliFlag)
+                    let flagBadge = yellow(mod.cliFlag)
                     print("  \(bold(flagBadge))  \(mod.tagline)")
                     print("    \(dim("Tradeoff: \(mod.tradeoff)"))")
                     for rule in modRules {
@@ -508,8 +508,8 @@ enum TerminalUI {
             }
             let paddedScope = m.scopeLabel.padding(toLength: 24, withPad: " ", startingAt: 0)
             let styledScope: String
-            if let module = m.module {
-                styledScope = module == .disableBootSpotlight ? red(paddedScope) : yellow(paddedScope)
+            if m.module != nil {
+                styledScope = yellow(paddedScope)
             } else {
                 styledScope = cyan(paddedScope)
             }

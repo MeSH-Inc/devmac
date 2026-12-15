@@ -430,10 +430,10 @@ public struct HeadlessSSHHardeningRule: SettingRule {
     public let metadata = SettingMetadata(
         id: "headless.ssh-hardening",
         category: .hostRole,
-        title: "Harden Remote Login SSH via update-safe drop-in (key-only auth)",
-        summary: "Installs /etc/ssh/sshd_config.d/100-devmac.conf disabling SSH password/root login ONLY when Remote Login is active and ~/.ssh/authorized_keys passes `ssh-keygen -lf` validation.",
+        title: "Audit Remote Login SSH key-only hardening posture",
+        summary: "Read-only SSH audit: checks Remote Login, validates ~/.ssh/authorized_keys with `ssh-keygen -lf`, inspects effective sshd settings, and prints manual hardening commands without mutating /etc/ssh (eliminates remote lockout risk).",
         module: .headless,
-        automation: .autoSudo,
+        automation: .auditOnly,
         reversible: true
     )
 
@@ -441,7 +441,7 @@ public struct HeadlessSSHHardeningRule: SettingRule {
 
     public static func dropInContent() -> String {
         """
-        # Managed by devmac — update-safe SSH hardening drop-in
+        # Update-safe SSH key-only hardening drop-in
         PasswordAuthentication no
         KbdInteractiveAuthentication no
         PermitRootLogin no
@@ -467,65 +467,6 @@ public struct HeadlessSSHHardeningRule: SettingRule {
     /// Validates `~/.ssh/authorized_keys` via real `/usr/bin/ssh-keygen -lf` (rejects malformed or corrupted keys).
     public static func hasValidAuthorizedKeys(fs: FileSystemProviding, runner: CommandRunner) -> Bool {
         isAuthorizedKeysFileValid(atPath: fs.expandTilde("~/.ssh/authorized_keys"), fs: fs, runner: runner)
-    }
-
-    /// Resolves effective OpenSSH `AuthorizedKeysFile` paths from `sshd -T` and checks `StrictModes` permissions
-    /// (`~`, `~/.ssh`, and matched authorized_keys file must not be group/world-writable when StrictModes is on).
-    private static func verifyUsableAuthorizedKeys(
-        sshdMap: [String: String],
-        rawMap: [String: String],
-        fs: FileSystemProviding,
-        runner: CommandRunner
-    ) -> String? {
-        let rawSpec = rawMap["authorizedkeysfile"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens: [String]
-        if let rawSpec, !rawSpec.isEmpty {
-            if rawSpec.lowercased() == "none" {
-                return "Effective `sshd -T` has AuthorizedKeysFile=none; public-key authentication cannot load any authorized_keys file."
-            }
-            tokens = rawSpec.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        } else {
-            tokens = [".ssh/authorized_keys"]
-        }
-
-        let resolvedPaths: [String] = tokens.map { tok in
-            let expanded = tok
-                .replacingOccurrences(of: "%%", with: "%")
-                .replacingOccurrences(of: "%h", with: fs.homeDirectory)
-                .replacingOccurrences(of: "%u", with: fs.currentUser)
-            if expanded.hasPrefix("/") { return expanded }
-            return "\(fs.homeDirectory)/\(expanded)"
-        }
-
-        guard let validKeyFile = resolvedPaths.first(where: { isAuthorizedKeysFileValid(atPath: $0, fs: fs, runner: runner) }) else {
-            return "No effective AuthorizedKeysFile (\(resolvedPaths.joined(separator: ", "))) passed `ssh-keygen -lf` validation; refusing to disable password auth."
-        }
-
-        let strictModes = sshdMap["strictmodes"] != "no"
-        if strictModes {
-            var pathsToCheck = [validKeyFile]
-            if validKeyFile.hasPrefix(fs.homeDirectory + "/") {
-                var cur = URL(fileURLWithPath: validKeyFile).deletingLastPathComponent().path
-                while cur == fs.homeDirectory || cur.hasPrefix(fs.homeDirectory + "/") {
-                    pathsToCheck.append(cur)
-                    if cur == fs.homeDirectory { break }
-                    let next = URL(fileURLWithPath: cur).deletingLastPathComponent().path
-                    if next == cur { break }
-                    cur = next
-                }
-            } else {
-                let parent = URL(fileURLWithPath: validKeyFile).deletingLastPathComponent().path
-                if !parent.isEmpty && parent != "/" {
-                    pathsToCheck.append(parent)
-                }
-            }
-            for p in pathsToCheck {
-                if let perm = fs.posixPermissions(atPath: p), (perm & 0o022) != 0 {
-                    return "OpenSSH StrictModes would reject \(validKeyFile) because '\(p)' is group/world-writable (mode \(String(format: "%04o", perm))); fix permissions (`chmod go-w \"\(p)\"`) before disabling password auth."
-                }
-            }
-        }
-        return nil
     }
 
     public static func isRemoteLoginActive(runner: CommandRunner) -> Bool {
@@ -560,12 +501,6 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             && directives["permitrootlogin"] == "no"
     }
 
-    private enum SSHDQueryResult {
-        case values(lower: [String: String], raw: [String: String])
-        case unavailable(String)
-    }
-
-    /// Sanitizes an IP address extracted from `SSH_CONNECTION` / `SSH_CLIENT`.
     private static func activeSSHClientIP(fs: FileSystemProviding) -> String? {
         for key in ["SSH_CONNECTION", "SSH_CLIENT"] {
             if let raw = fs.environmentVariable(key)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -580,8 +515,6 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         return nil
     }
 
-    /// Detects active (non-comment) `Match` blocks in `/etc/ssh/sshd_config` or `/etc/ssh/sshd_config.d/*`
-    /// that can make authentication policy depend on the remote client's address/host.
     private static func hasActiveSSHDMatchBlocks(fs: FileSystemProviding) -> Bool {
         var files = ["/etc/ssh/sshd_config"]
         let dropInDir = "/etc/ssh/sshd_config.d"
@@ -603,59 +536,32 @@ public struct HeadlessSSHHardeningRule: SettingRule {
         return false
     }
 
-    /// Evaluates remote-appropriate `sshd -T -C` contexts (never relying solely on `localhost/127.0.0.1`!).
-    private static func sshdEvaluationContexts(context: SettingContext) -> [(label: String, spec: String)] {
+    private static func verifyEffectiveSSHDHardening(context: SettingContext) -> SSHVerification {
         let user = context.fs.currentUser
-        var list: [(String, String)] = []
-        if let clientIP = activeSSHClientIP(fs: context.fs) {
-            list.append(("active SSH client \(clientIP)", "user=\(user),host=\(clientIP),addr=\(clientIP)"))
+        var specs: [(label: String, spec: String)] = []
+        if let ip = activeSSHClientIP(fs: context.fs) {
+            specs.append(("active SSH client \(ip)", "user=\(user),host=\(ip),addr=\(ip)"))
         }
-        list.append(("remote host (198.51.100.1)", "user=\(user),host=remote.invalid,addr=198.51.100.1"))
-        return list
-    }
+        specs.append(("remote host (198.51.100.1)", "user=\(user),host=remote.invalid,addr=198.51.100.1"))
 
-    /// Parses effective `sshd -T -C ...` key/value pairs for a specific connection spec.
-    private static func queryEffectiveSSHDConfig(spec: String, context: SettingContext, useSudo: Bool) -> SSHDQueryResult {
-        let args = ["-T", "-C", spec]
-        let res = useSudo
-            ? context.runner.runSudo("/usr/sbin/sshd", args)
-            : context.runner.run("/usr/sbin/sshd", args)
-        guard res.succeeded, !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            let reason = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .unavailable(reason.isEmpty ? "sshd -T requires root privileges to read host keys" : reason)
-        }
-        var lowerMap: [String: String] = [:]
-        var rawMap: [String: String] = [:]
-        for raw in res.stdout.components(separatedBy: .newlines) {
-            let parts = raw.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
-            if parts.count == 2 {
-                let key = String(parts[0]).lowercased()
-                let val = String(parts[1]).trimmingCharacters(in: .whitespaces)
-                rawMap[key] = val
-                lowerMap[key] = val.lowercased()
+        for target in specs {
+            let res = context.runner.run("/usr/sbin/sshd", ["-T", "-C", target.spec])
+            guard res.succeeded, !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                let reason = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .unavailable(reason.isEmpty ? "sshd -T requires root privileges to read host keys" : reason)
             }
-        }
-        return .values(lower: lowerMap, raw: rawMap)
-    }
-
-    /// Inspects effective `sshd -T -C ...` config across remote contexts to verify no earlier directive overrides our drop-in
-    /// AND that public-key authentication remains positively enabled (`pubkeyauthentication yes`).
-    private static func verifyEffectiveSSHDHardening(context: SettingContext, useSudo: Bool) -> SSHVerification {
-        for target in sshdEvaluationContexts(context: context) {
-            switch queryEffectiveSSHDConfig(spec: target.spec, context: context, useSudo: useSudo) {
-            case .unavailable(let reason):
-                return .unavailable(reason)
-            case .values(let map, _):
-                let pubkeyOn = map["pubkeyauthentication"] == "yes"
-                let pwOff = map["passwordauthentication"] == "no"
-                let kbdOff = map["kbdinteractiveauthentication"] == "no"
-                let rootOff = map["permitrootlogin"] == "no"
-                if !pubkeyOn {
-                    return .mismatched("Effective `sshd -T` for \(target.label) reports pubkeyauthentication=\(map["pubkeyauthentication"] ?? "?") (must be `yes` before disabling password authentication to prevent remote lockout).")
+            var map: [String: String] = [:]
+            for raw in res.stdout.components(separatedBy: .newlines) {
+                let parts = raw.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+                if parts.count == 2 {
+                    map[String(parts[0]).lowercased()] = String(parts[1]).trimmingCharacters(in: .whitespaces).lowercased()
                 }
-                if !(pwOff && kbdOff && rootOff) {
-                    return .mismatched("Effective `sshd -T` for \(target.label) still reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?") (an earlier file in /etc/ssh/sshd_config.d/ or /etc/ssh/sshd_config may take precedence).")
-                }
+            }
+            if map["pubkeyauthentication"] != "yes" {
+                return .mismatched("Effective `sshd -T` for \(target.label) reports pubkeyauthentication=\(map["pubkeyauthentication"] ?? "?") (must be `yes` before disabling password authentication).")
+            }
+            if map["passwordauthentication"] != "no" || map["kbdinteractiveauthentication"] != "no" || map["permitrootlogin"] != "no" {
+                return .mismatched("Effective `sshd -T` for \(target.label) reports passwordauthentication=\(map["passwordauthentication"] ?? "?"), kbdinteractiveauthentication=\(map["kbdinteractiveauthentication"] ?? "?"), permitrootlogin=\(map["permitrootlogin"] ?? "?").")
             }
         }
         return .confirmed
@@ -666,16 +572,16 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             return AuditReportItem(
                 metadata: metadata,
                 status: .notApplicable,
-                detail: "Remote Login (sshd) is not active; SSH hardening drop-in not needed."
+                detail: "Remote Login (sshd) is not active; SSH hardening not needed."
             )
         }
         if Self.dropInFileMatches(fs: context.fs) {
-            switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: false) {
+            switch Self.verifyEffectiveSSHDHardening(context: context) {
             case .confirmed:
                 return AuditReportItem(
                     metadata: metadata,
                     status: .configured,
-                    detail: "Update-safe SSH key-only hardening drop-in is active at \(Self.dropInPath) and verified via `sshd -T`."
+                    detail: "SSH key-only hardening drop-in is active at \(Self.dropInPath) and verified via `sshd -T`."
                 )
             case .mismatched(let msg):
                 return AuditReportItem(
@@ -697,224 +603,34 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             return AuditReportItem(
                 metadata: metadata,
                 status: .warning,
-                detail: "Remote Login is active, but ~/.ssh/authorized_keys is missing or failed `ssh-keygen -lf` validation — refusing to disable password auth to prevent remote lockout.",
-                remediation: "Install a valid public key in ~/.ssh/authorized_keys (verify with `ssh-keygen -lf ~/.ssh/authorized_keys` and test key login in a separate terminal), then re-run `devmac apply --role headless`."
+                detail: "Remote Login is active, and ~/.ssh/authorized_keys is missing or failed `ssh-keygen -lf` validation.",
+                remediation: "Install your public key in ~/.ssh/authorized_keys, confirm you hold the matching private key on your client, and verify key-based login in a second terminal before manually disabling SSH password authentication."
             )
         }
-        if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
-            return AuditReportItem(
-                metadata: metadata,
-                status: .warning,
-                detail: "Remote Login is active, but conditional `Match` directives exist in /etc/ssh/sshd_config* and no remote SSH session (`SSH_CONNECTION`) is active — refusing to guess remote admin policy.",
-                remediation: "Run `devmac apply --role headless` from your verified key-authenticated SSH session or install \(Self.dropInPath) manually."
-            )
-        }
+        let matchNote = Self.hasActiveSSHDMatchBlocks(fs: context.fs)
+            ? " Active `Match` directives were detected in /etc/ssh/sshd_config*; check effective policy with `sudo sshd -T -C user=\(context.fs.currentUser),host=<client-ip>,addr=<client-ip>`."
+            : ""
         return AuditReportItem(
             metadata: metadata,
-            status: .needsAction,
-            detail: "Remote Login is active and ~/.ssh/authorized_keys passed `ssh-keygen -lf`, but \(Self.dropInPath) is not installed (note: applies system-wide to all SSH accounts).",
-            remediation: "Install \(Self.dropInPath) via `devmac apply --role headless` after verifying key login for all admin accounts."
+            status: .warning,
+            detail: "Remote Login is active and ~/.ssh/authorized_keys passed `ssh-keygen -lf`, but \(Self.dropInPath) is not installed (audit-only — devmac never modifies /etc/ssh automatically to avoid remote lockout).\(matchNote)",
+            remediation: "First verify you possess the matching private key on your client and test key-only SSH login in a second shell before disconnecting. Then install \(Self.dropInPath) manually with `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, and `PermitRootLogin no`, and confirm with `sudo sshd -T`."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        guard Self.isRemoteLoginActive(runner: context.runner) else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Remote Login (sshd) is not active; SSH hardening drop-in not needed.")
+        let item = audit(context: context)
+        let status: ActionStatus
+        switch item.status {
+        case .notApplicable: status = .skipped
+        case .configured: status = .alreadyConfigured
+        default: status = .warning
         }
-        if Self.dropInFileMatches(fs: context.fs) {
-            if !dryRun && context.allowSudo {
-                switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: true) {
-                case .confirmed:
-                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "SSH key-only hardening drop-in at \(Self.dropInPath) verified via `sudo sshd -T`.")
-                case .mismatched(let msg):
-                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: "\(Self.dropInPath) exists, but is shadowed by earlier SSH config: \(msg)")
-                case .unavailable(let reason):
-                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: "\(Self.dropInPath) exists, but effective `sudo sshd -T` verification failed: \(reason)")
-                }
-            }
-            let item = audit(context: context)
-            if item.status == .configured {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: item.detail)
-            }
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: item.detail)
-        }
-        guard Self.hasValidAuthorizedKeys(fs: context.fs, runner: context.runner) else {
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .warning,
-                detail: "Remote Login is active, but ~/.ssh/authorized_keys is missing or failed `ssh-keygen -lf` validation — refusing to disable password auth to prevent remote lockout."
-            )
-        }
-
-        let cmd = "sudo install -m 0644 \(Self.dropInPath) (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no)"
-        // R7-05: Respect `--no-sudo` before privileged SSH refusal so user-only applies skip cleanly!
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
-        }
-
-        // Opus P2-4: Evaluate the Match-block / no-SSH-session refusal BEFORE `if dryRun` so dry-run never promises an install that live apply will refuse!
-        if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .failed,
-                detail: "Detected conditional `Match` directives in /etc/ssh/sshd_config* without an active remote SSH session (`SSH_CONNECTION`); refusing to disable password authentication without verifying the remote admin connection context (run from your key-authenticated SSH session or install \(Self.dropInPath) manually)."
-            )
-        }
-
-        if dryRun {
-            return ActionOutcome(
-                ruleID: metadata.id,
-                title: metadata.title,
-                status: .wouldApply,
-                detail: "Would install system-wide key-only SSH hardening drop-in at \(Self.dropInPath) (verified via `ssh-keygen -lf ~/.ssh/authorized_keys`; test key login in a second shell before disconnecting).",
-                commands: [cmd]
-            )
-        }
-
-        do {
-            // Pre-flight check BEFORE writing drop-in across every remote evaluation context:
-            // confirm PubkeyAuthentication=yes, effective AuthorizedKeysFile, and StrictModes perms!
-            for target in Self.sshdEvaluationContexts(context: context) {
-                switch Self.queryEffectiveSSHDConfig(spec: target.spec, context: context, useSudo: true) {
-                case .unavailable(let reason):
-                    return ActionOutcome(
-                        ruleID: metadata.id,
-                        title: metadata.title,
-                        status: .failed,
-                        detail: "Pre-flight `sudo sshd -T` verification for \(target.label) failed (\(reason)); refusing to disable password authentication without confirming PubkeyAuthentication is enabled."
-                    )
-                case .values(let preMap, let preRaw):
-                    guard preMap["pubkeyauthentication"] == "yes" else {
-                        return ActionOutcome(
-                            ruleID: metadata.id,
-                            title: metadata.title,
-                            status: .failed,
-                            detail: "Pre-flight `sudo sshd -T` for \(target.label) reports pubkeyauthentication=\(preMap["pubkeyauthentication"] ?? "?"); refusing to install \(Self.dropInPath) because disabling passwords without PubkeyAuthentication=yes would lock out SSH logins."
-                        )
-                    }
-                    if let keyErr = Self.verifyUsableAuthorizedKeys(sshdMap: preMap, rawMap: preRaw, fs: context.fs, runner: context.runner) {
-                        return ActionOutcome(
-                            ruleID: metadata.id,
-                            title: metadata.title,
-                            status: .failed,
-                            detail: "\(target.label): \(keyErr)"
-                        )
-                    }
-                }
-            }
-
-            let existed = context.fs.fileExists(atPath: Self.dropInPath)
-            let finalDropIn = Self.dropInContent() + "\n"
-            var backupPath: String? = nil
-            var backupData: Data? = nil
-            var revertPayload: [String: String] = [
-                "path": Self.dropInPath,
-                "existed": existed ? "true" : "false",
-                "mode": "0644",
-            ]
-            if existed {
-                try RuleHelpers.ensureBackupDirectory(context: context)
-                let bPath = "\(context.backupDirectory)/etc__ssh__sshd_config.d__100-devmac.conf.bak"
-                let data = try context.fs.readData(atPath: Self.dropInPath)
-                try context.fs.writeData(data, toPath: bPath)
-                backupPath = bPath
-                backupData = data
-                revertPayload["backupPath"] = bPath
-                revertPayload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
-            }
-            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sshd-dropin", content: finalDropIn, context: context)
-            defer { try? context.fs.removeItem(atPath: tempPath) }
-
-            let res = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.dropInPath])
-            guard res.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
-            }
-            revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(finalDropIn.utf8))
-
-            func rollbackInstalledDropIn() -> String? {
-                if existed, let data = backupData {
-                    do {
-                        let staged = try RuleHelpers.writePrivateTempData(prefix: "sshd-rollback", data: data, fs: context.fs)
-                        defer { try? context.fs.removeRegularFile(atPath: staged) }
-                        let restore = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", staged, Self.dropInPath])
-                        return restore.succeeded ? nil : (restore.stderr.isEmpty ? restore.stdout : restore.stderr)
-                    } catch {
-                        return error.localizedDescription
-                    }
-                } else {
-                    let rm = context.runner.runSudo("/bin/rm", ["-f", Self.dropInPath])
-                    return rm.succeeded ? nil : (rm.stderr.isEmpty ? rm.stdout : rm.stderr)
-                }
-            }
-
-            switch Self.verifyEffectiveSSHDHardening(context: context, useSudo: true) {
-            case .confirmed:
-                records.append(RevertRecord(
-                    ruleID: metadata.id,
-                    kind: .sudoFileRestore,
-                    summary: "Restore or remove \(Self.dropInPath)",
-                    payload: revertPayload
-                ))
-                try context.persistRecords(records)
-                return ActionOutcome(
-                    ruleID: metadata.id,
-                    title: metadata.title,
-                    status: .applied,
-                    detail: "Installed update-safe SSH key-only hardening drop-in at \(Self.dropInPath) and verified via `sudo sshd -T` (test key login in a second shell before disconnecting).",
-                    commands: [cmd]
-                )
-            case .mismatched(let msg):
-                if let rbErr = rollbackInstalledDropIn() {
-                    records.append(RevertRecord(
-                        ruleID: metadata.id,
-                        kind: .sudoFileRestore,
-                        summary: "Restore or remove \(Self.dropInPath)",
-                        payload: revertPayload
-                    ))
-                    try? context.persistRecords(records)
-                    return ActionOutcome(
-                        ruleID: metadata.id,
-                        title: metadata.title,
-                        status: .failed,
-                        detail: "Post-install `sudo sshd -T` verification failed (\(msg)), and automatic rollback also failed (\(rbErr)). Backup at \(backupPath ?? "none").",
-                        commands: [cmd]
-                    )
-                }
-                return ActionOutcome(
-                    ruleID: metadata.id,
-                    title: metadata.title,
-                    status: .failed,
-                    detail: "Post-install `sudo sshd -T` verification failed (\(msg)); automatically rolled back \(Self.dropInPath) to preserve existing SSH configuration.",
-                    commands: [cmd]
-                )
-            case .unavailable(let reason):
-                if let rbErr = rollbackInstalledDropIn() {
-                    records.append(RevertRecord(
-                        ruleID: metadata.id,
-                        kind: .sudoFileRestore,
-                        summary: "Restore or remove \(Self.dropInPath)",
-                        payload: revertPayload
-                    ))
-                    return ActionOutcome(
-                        ruleID: metadata.id,
-                        title: metadata.title,
-                        status: .failed,
-                        detail: "Post-install `sudo sshd -T` verification was unavailable (\(reason)), and automatic rollback also failed (\(rbErr)).",
-                        commands: [cmd]
-                    )
-                }
-                return ActionOutcome(
-                    ruleID: metadata.id,
-                    title: metadata.title,
-                    status: .failed,
-                    detail: "Post-install `sudo sshd -T` verification was unavailable (\(reason)); automatically rolled back \(Self.dropInPath) to avoid leaving an unverified SSH configuration.",
-                    commands: [cmd]
-                )
-            }
-        } catch {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
-        }
+        return ActionOutcome(
+            ruleID: metadata.id,
+            title: metadata.title,
+            status: status,
+            detail: item.detail
+        )
     }
 }

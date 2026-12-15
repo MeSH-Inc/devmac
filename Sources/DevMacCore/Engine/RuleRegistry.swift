@@ -9,7 +9,6 @@ public enum RuleRegistry {
             // Spotlight
             SpotlightNoIndexRootRule(),
             SpotlightPrivacyGuideRule(),
-            SpotlightGlobalDisableRule(),
             // Developer Security & Permissions
             DeveloperToolsTCCRule(),
             DevToolsSecurityRule(),

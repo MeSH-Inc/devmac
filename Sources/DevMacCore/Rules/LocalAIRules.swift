@@ -8,7 +8,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
         id: "local-ai.gpu-wired-limit",
         category: .localAI,
         title: "Raise Apple Silicon GPU wired memory ceiling (iogpu.wired_limit_mb)",
-        summary: "Allows local LLMs/MLX/Ollama on >=24 GiB Apple Silicon Macs to use min(75% RAM, RAM - 8 GiB) while keeping a strict OS safety floor (override with `--gpu-wired-gb`, capped at RAM - 6 GiB).",
+        summary: "Allows local LLMs/MLX/Ollama on >=24 GiB Apple Silicon Macs to use min(75% RAM, RAM - 8 GiB) (override with `--gpu-wired-gb`, capped at RAM - 6 GiB). Wired GPU memory cannot be paged or compressed; pushing an oversized model near the cap can freeze WindowServer or panic macOS.",
         module: .localAI,
         automation: .autoSudo,
         reversible: true
@@ -99,7 +99,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would set iogpu.wired_limit_mb=\(targetMiB) MiB (\(targetMiB / 1024) GiB) with boot-persistent LaunchDaemon (OS retains \(context.hardware.memoryGiB - targetMiB / 1024) GiB headroom).",
+                detail: "Would set iogpu.wired_limit_mb=\(targetMiB) MiB (\(targetMiB / 1024) GiB) with boot-persistent LaunchDaemon (OS retains \(context.hardware.memoryGiB - targetMiB / 1024) GiB headroom; note: wired GPU memory cannot be paged — oversized models near the cap can freeze WindowServer or panic macOS).",
                 commands: cmds
             )
         }

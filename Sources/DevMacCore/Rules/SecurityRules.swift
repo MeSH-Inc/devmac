@@ -37,7 +37,9 @@ public struct DeveloperToolsTCCRule: SettingRule {
         var commands = context.allowSudo
             ? ["sudo spctl developer-mode enable-terminal", "open \"\(Self.settingsURL)\""]
             : ["open \"\(Self.settingsURL)\""]
-        var detail = "Toggle all detected terminals, IDEs, and multiplexers ON in System Settings > Privacy & Security > Developer Tools."
+        var detail = dryRun && context.allowSudo
+            ? "Would register Terminal via `sudo spctl developer-mode enable-terminal` (one-way TCC registration not undone by `devmac revert` — toggle off in System Settings > Privacy & Security > Developer Tools if undesired) and open Developer Tools for your detected terminals/IDEs/multiplexers."
+            : "Toggle all detected terminals, IDEs, and multiplexers ON in System Settings > Privacy & Security > Developer Tools."
 
         if !dryRun && context.allowSudo {
             let res = context.runner.runSudo("/usr/sbin/spctl", ["developer-mode", "enable-terminal"])

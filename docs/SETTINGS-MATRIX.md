@@ -32,7 +32,7 @@
 | `storage.tm-exclusions` | Exclude dev caches & build roots from Time Machine | `tmutil addexclusion` | Auto (User) | `standard` |
 | `storage.icloud-audit` | Detect git repos inside iCloud-synced Desktop/Documents | Inspect `~/Library/Mobile Documents` | Audit | `standard` |
 | `storage.dsstore-off` | Disable `.DS_Store` on USB & network volumes | `com.apple.desktopservices` `DSDontWrite*Stores` | Auto (User) | `standard` |
-| `limits.maxfiles` | Raise `maxfiles` limit (`65536 / 524288` + `ulimit -n`) | `/Library/LaunchDaemons/dev.devmac.limit.maxfiles.plist` + shell | Auto (sudo) | `standard` |
+| `limits.maxfiles` | Raise `maxfiles` limit (`65536 / 524288` + non-lowering `ulimit -Sn 65536`) | `/Library/LaunchDaemons/dev.devmac.limit.maxfiles.plist` + shell | Auto (sudo) | `standard` |
 | `limits.crash-reporter` | Suppress Crash Reporter modal dialogs | `com.apple.CrashReporter DialogType=none` | Auto (User) | `standard` |
 | `limits.app-nap-off` | Disable App Nap on detected terminals & IDEs | `<bundle-id> NSAppSleepDisabled=true` | Auto (User) | `agentic` |
 | `dev.git-macos-perf` | Git macOS perf & Unicode (`fsmonitor`, `untrackedCache`, `precomposeUnicode`, `manyFiles`) | `git config --global` | Auto (User) | `standard` |
@@ -40,7 +40,7 @@
 
 ---
 
-## Layer 1 · Host Role & Compute (7 Rules)
+## Layer 1 · Host Role & Compute (6 Rules)
 
 | Rule ID | Setting / Action | Mechanism | Automation | Module |
 |---|---|---|---|---|
@@ -49,8 +49,7 @@
 | `headless.power-resilience` | Auto-restart after power loss & Wake-on-LAN (AC power) | `sudo pmset -c autorestart 1 womp 1` | Auto (sudo) | `--role headless` |
 | `headless.update-guard` | Prevent unattended 3 AM macOS auto-reboots | `sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false` | Auto (sudo) | `--role headless` |
 | `headless.filevault-audit` | FileVault headless-reboot readiness (`fdesetup authrestart`) | `fdesetup status` | Audit | `--role headless` |
-| `headless.ssh-hardening` | Update-safe key-only SSH drop-in (guarded by `authorized_keys`) | `/etc/ssh/sshd_config.d/100-devmac.conf` | Auto (sudo) | `--role headless` |
-| `spotlight.global-disable` | Disable Spotlight on `/` *(CLI-only; breaks Cmd+Space & Settings search)* | `sudo mdutil -i off /` | Auto (sudo) | `--disable-boot-spotlight` |
+| `headless.ssh-hardening` | Audit Remote Login SSH key-only hardening posture (never mutates `/etc/ssh`) | `ssh-keygen -lf`, `sshd -T` | Audit | `--role headless` |
 
 ---
 
@@ -70,7 +69,7 @@
 | `containers.vm-tm-exclusions` | Exclude Docker, OrbStack, Podman, Colima VM disk images from Time Machine | `tmutil addexclusion` | Auto (User) | `--containers` |
 | `containers.runtime-audit` | Audit VirtioFS, static VM RAM >50%, and `DOCKER_HOST` conflicts | Inspect Docker settings JSON & env | Audit | `--containers` |
 | `containers.buildkit-env` | Enable `DOCKER_BUILDKIT=1` & `COMPOSE_BAKE=1` | Managed shell env | Auto (User) | `--containers` |
-| `local-ai.gpu-wired-limit` | Raise Apple Silicon `iogpu.wired_limit_mb` (`min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs) | `/Library/LaunchDaemons/dev.devmac.sysctl.iogpu.plist` + `sysctl` | Auto (sudo) | `--local-ai` |
+| `local-ai.gpu-wired-limit` | Raise Apple Silicon `iogpu.wired_limit_mb` (`min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs; wired memory is non-pageable) | `/Library/LaunchDaemons/dev.devmac.sysctl.iogpu.plist` + `sysctl` | Auto (sudo) | `--local-ai` |
 | `local-ai.model-offload` | Mount-aware `OLLAMA_MODELS` & `HF_HUB_CACHE` offload + TM exclusion (keeps HF auth token local) | Managed mount-aware shell env + `tmutil` | Auto (User) | `--local-ai` |
 | `local-ai.ollama-tuning` | `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0` & App Nap off on Ollama / LM Studio | Managed shell env + `defaults write` | Auto (User) | `--local-ai` |
 | `jvm.cache-offload` | Mount-aware `PUB_CACHE`, `CP_HOME_DIR`, `ANDROID_AVD_HOME` + AVD/Gradle TM exclusions (keeps `~/.gradle` coherent) | Managed mount-aware shell env + `tmutil` | Auto (User) | `--jvm-mobile` |
@@ -90,7 +89,7 @@
 | `net.ssh-mux` | `~/.config/devmac/ssh_mux.conf` (`ControlMaster auto`, `ControlPath ~/.ssh/cm-%C`, `ControlPersist 10m`, `IgnoreUnknown UseKeychain`, `UseKeychain yes`, `0600`) after trailing `Host *` boundary in `~/.ssh/config` | Managed SSH drop-in + bottom `Host *` + `Include` | Auto (User) | `--net-dev` |
 | `net.mdns-audit` | Audit `/etc/hosts` for `.local` mDNS 5-second stall traps & IPv4/IPv6 `localhost` | Read `/etc/hosts` | Audit | `--net-dev` |
 | `git.workflow-pro` | `diff.algorithm=histogram`, `merge.conflictStyle=zdiff3`, `rerere`, `fetch.prune`, `branch.sort=-committerdate` | `git config --global` | Auto (User) | `--git-pro` |
-| `git.maintenance` | Register detected workspace repos with background `git maintenance` | `git maintenance start` / `register` | Auto (User) | `--git-pro` |
+| `git.maintenance` | Audit background `git maintenance` registration on workspace repos (opt in selectively; prefetch fetches remotes hourly) | Read-only audit (`maintenance.repo` & launchd plists) | Audit | `--git-pro` |
 | `git.auth-audit` | Audit `credential.helper=osxkeychain`, SSH commit signing, `delta` & `gh` | Read-only audit | Audit | `--git-pro` |
 | `desktop.finder` | Show filename extensions, dotfiles, and Finder path bar | `defaults write` | Auto (User) | `--desktop-qol` |
 | `desktop.key-repeat` | Enable editor key-repeat (`ApplePressAndHoldEnabled=false`; disables long-press accents) | `defaults write` | Auto (User) | `--desktop-qol` |
@@ -108,7 +107,7 @@
 - **Disabling swap / `dynamic_pager` or running `sudo purge` on a timer:** Blocked by SIP or destroys hot disk cache, making subsequent compiles slower.
 - **`nvram boot-args="serverperfmode=1"` or disabling SIP-protected system LaunchAgents (`photoanalysisd`, `bird`, `cloudd`):** Requires Recovery OS / breaks across OS updates.
 - **`HOMEBREW_CASK_OPTS="--no-quarantine"` & `LSQuarantine=false`:** Removed in Homebrew 5.0+ / ignored on modern macOS. Use `devmac unquarantine <path>` for specific trusted binaries.
-- **`.metadata_never_index` inside subfolders & mutating `VolumeConfiguration.plist`:** Ignored on modern APFS or risks corrupting `.Spotlight-V100`.
+- **`.metadata_never_index` inside subfolders, disabling boot Spotlight (`mdutil -i off /`), & mutating `VolumeConfiguration.plist`:** Ignored on modern APFS, breaks Cmd+Space/Finder/Settings search, or risks corrupting `.Spotlight-V100` (`devmac` uses `*.noindex` roots and guided Spotlight Privacy exclusions instead).
 - **`sudo spctl --global-disable` / `--master-disable`, disabling SIP, or mutating `TCC.db`:** Unsafe / blocked in macOS 15+.
 - **Global `NODE_OPTIONS=--max-old-space-size=...`:** Applies to every short-lived Node subprocess and can worsen OOM pressure under parallel workers.
 - **Putting build caches, `DerivedData`, or `target/` on ExFAT/FAT32/NTFS external drives:** Breaks symlinks, permissions, hardlinks, and APFS copy-on-write clones.

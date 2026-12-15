@@ -174,23 +174,41 @@ final class Round4HardeningTests: XCTestCase {
         """
         try fs.writeString(origCargo, toPath: cargoPath)
 
-        var rustOpts = RustOptions()
-        rustOpts.forceCargoConfigMerge = true
+        // Simulate a legacy v0.4.0 receipt where non-managed Cargo tables were altered during apply (`nonManagedContentChanged=true`)!
+        let store = ReceiptStore(fs: fs)
+        let bakDir = store.backupDirectory(forReceiptID: "r4-nonmanaged")
         let ctx = SettingContext(
             fs: fs,
             runner: runner,
             hardware: studioHardware,
             profile: .agentic,
-            rustOptions: rustOpts,
-            enabledModules: [.rust]
+            enabledModules: [.rust],
+            backupDirectory: bakDir
         )
-        let applied = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config"])
-        XCTAssertEqual(applied.outcomes.first?.status, .applied)
+        var records: [RevertRecord] = []
+        let mergedBody = """
+        [alias]
+        t = "nextest run"
 
-        let receiptPath = try XCTUnwrap(applied.receiptPath)
-        let receipt = try ReceiptStore(fs: fs).load(fromPath: receiptPath)
+        # >>> devmac:rust >>>
+        [build]
+        jobs = 8
+        # <<< devmac:rust <<<
+        """
+        try RuleHelpers.writeManagedFile(
+            ruleID: "rust.cargo-config",
+            path: cargoPath,
+            content: mergedBody,
+            managedSection: "rust",
+            nonManagedContentChanged: true,
+            summary: "Restore cargo",
+            context: ctx,
+            records: &records
+        )
+        let receipt = StateReceipt(id: "r4-nonmanaged", createdAtISO8601: "2026-12-14T00:00:00Z", profile: .agentic, macOSVersion: "15.4", backupDirectory: bakDir, records: records)
+        let receiptPath = try store.save(receipt)
         let cargoRec = try XCTUnwrap(receipt.records.first(where: { $0.kind == .restoreFile && $0.payload["path"] == cargoPath }))
-        XCTAssertEqual(cargoRec.payload["nonManagedContentChanged"], "true", "Force merge altering non-managed tables must record nonManagedContentChanged=true")
+        XCTAssertEqual(cargoRec.payload["nonManagedContentChanged"], "true", "Altering non-managed tables must record nonManagedContentChanged=true")
 
         // User edits an unrelated section after apply
         let editedAfter = try fs.readString(atPath: cargoPath) + "\n[registries.crates-io]\nprotocol = \"sparse\"\n"
@@ -236,14 +254,9 @@ final class Round4HardeningTests: XCTestCase {
         """
         let scan2 = ManagedBlock.scanExternalTOML(in: skippedWithMultiline, ignoringSection: "rust-cargo")
         XCTAssertTrue(scan2.tables.contains("env"))
+        XCTAssertTrue(scan2.tables.contains("alias"))
+        XCTAssertTrue(scan2.tables.contains("alias.extra"))
         XCTAssertFalse(scan2.tables.contains("net"), "Fake [net] inside multiline string under [env] must NOT be parsed as a real table")
-
-        let stripped = try ManagedBlock.removeConflictingTOMLTablesChecked(["env"], ignoringSection: "rust-cargo", from: skippedWithMultiline)
-        XCTAssertFalse(stripped.contains("EXTRA = \"still-in-env\""), "Content after multiline string inside skipped [env] must still be removed")
-        XCTAssertFalse(stripped.contains("git-fetch-with-cli"), "Multiline body inside skipped [env] must be removed")
-        XCTAssertTrue(stripped.contains("[alias]"))
-        XCTAssertTrue(stripped.contains("[alias.extra]"))
-        XCTAssertTrue(stripped.contains("k = \"v\""))
 
         // 4c. Root-level dotted key `profile.dev.debug = 1` outside managed block also blocks `[profile.dev]`
         let dotted = """
@@ -540,6 +553,9 @@ final class Round4HardeningTests: XCTestCase {
                 if args.count >= 4, args[0] == "-C" {
                     let repo = args[1]
                     let rest = Array(args.dropFirst(2))
+                    if rest == ["rev-parse", "--path-format=absolute", "--show-toplevel"] {
+                        return CommandResult(exitCode: 0, stdout: repo + "\n", stderr: "")
+                    }
                     if rest == ["rev-parse", "--path-format=absolute", "--git-common-dir"] {
                         return CommandResult(exitCode: 0, stdout: commonDir + "\n", stderr: "")
                     }
@@ -591,16 +607,32 @@ final class Round4HardeningTests: XCTestCase {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
-        let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, enabledModules: [.gitPro])
-        let app = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
-        // Start failed -> rule fails, YET receipt records both registered repos AND createdSchedule=true so revert cleans up the partial plist!
-        XCTAssertEqual(app.outcomes.first?.status, .failed)
+        // Legacy v0.4.0 `.gitMaintenanceUnregister` receipt: deleting the first linked worktree (wt1) still restores common-dir via wt2 & removes partial plist!
+        let canonicalWt1 = URL(fileURLWithPath: wt1).resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalWt2 = URL(fileURLWithPath: wt2).resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalCommon = URL(fileURLWithPath: commonDir).resolvingSymlinksInPath().standardizedFileURL.path
+        registeredRepos = [canonicalWt1, canonicalWt2]
+        commonConfig["maintenance.auto"] = "false"
+        commonConfig["maintenance.strategy"] = "incremental"
+        try fs.writeString("<plist>git</plist>", toPath: fs.expandTilde("~/Library/LaunchAgents/org.git-scm.git.hourly.plist"))
+        createdLaunchdSchedule = true
+        let receipt = StateReceipt(
+            id: "legacy-r4-git",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .agentic,
+            macOSVersion: "15.4",
+            backupDirectory: "",
+            records: [
+                RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Unregister", payload: [
+                    "repos": "\(canonicalWt1)\n\(canonicalWt2)",
+                    "commonDirSnapshots": "\(canonicalCommon)\ttrue\t__ABSENT__\tfalse\tincremental",
+                    "repoCommonDirs": "\(canonicalWt1)\t\(canonicalCommon)\n\(canonicalWt2)\t\(canonicalCommon)",
+                    "stopSchedule": "true",
+                ])
+            ]
+        )
+        let rPath = try ReceiptStore(fs: fs).save(receipt)
         XCTAssertTrue(createdLaunchdSchedule)
-        let rPath = try XCTUnwrap(app.receiptPath)
-        let receipt = try ReceiptStore(fs: fs).load(fromPath: rPath)
-        let maintRec = try XCTUnwrap(receipt.records.first(where: { $0.kind == .gitMaintenanceUnregister }))
-        XCTAssertEqual(maintRec.payload["stopSchedule"], "true", "Partial launchd plist created by failed maintenance start must be recorded for rollback")
-        XCTAssertNotNil(maintRec.payload["commonDirSnapshots"])
 
         // Delete the FIRST linked worktree (wt1) before revert!
         try fs.removeItem(atPath: wt1)
@@ -809,35 +841,24 @@ final class Round4HardeningTests: XCTestCase {
         XCTAssertTrue(installedPlist.contains("kern.ipc.somaxconn=8192"))
         XCTAssertTrue(installedPlist.contains("net.inet.ip.portrange.first=16384"))
 
-        // 12e. HeadlessSSHHardeningRule rejects AuthorizedKeysFile=none, rejects group-writable ~/.ssh under StrictModes, and ignores commented directives!
+        // 12e. HeadlessSSHHardeningRule ignores commented drop-in directives and stays strictly audit-only!
         try fs.writeString("# PasswordAuthentication no\n# KbdInteractiveAuthentication no\n# PermitRootLogin no\n", toPath: HeadlessSSHHardeningRule.dropInPath)
         let sshDir = fs.expandTilde("~/.ssh")
-        try fs.createDirectory(atPath: sshDir, posixPermissions: 0o775) // group-writable!
+        try fs.createDirectory(atPath: sshDir, posixPermissions: 0o700)
         let authKeys = "\(sshDir)/authorized_keys"
         try fs.writeString("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n", toPath: authKeys, posixPermissions: 0o600)
 
-        var sshdConfigOutput = "pubkeyauthentication yes\npasswordauthentication yes\nkbdinteractiveauthentication yes\npermitrootlogin yes\nauthorizedkeysfile none\nstrictmodes yes\n"
         let sshRunner = MockCommandRunner { exe, args in
             if exe == "/bin/launchctl", args == ["print", "system/com.openssh.sshd"] { return CommandResult(exitCode: 0, stdout: "state = running\n", stderr: "") }
             if exe == "/usr/bin/ssh-keygen" { return CommandResult(exitCode: 0, stdout: "256 SHA256:abc user@host (ED25519)\n", stderr: "") }
-            if exe == "/usr/sbin/sshd" || (exe == "/usr/bin/sudo" && args.contains("/usr/sbin/sshd")) {
-                return CommandResult(exitCode: 0, stdout: sshdConfigOutput, stderr: "")
-            }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
         let sshCtx = SettingContext(fs: fs, runner: sshRunner, hardware: studioHardware, profile: .agentic, role: .headless)
         // Commented-out drop-in must NOT audit as configured!
-        XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: sshCtx).status, .needsAction)
-        // Apply with AuthorizedKeysFile=none must block with .failed!
-        let noneRes = try DevMacEngine.apply(context: sshCtx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(noneRes.outcomes.first?.status, .failed)
-        XCTAssertTrue(noneRes.outcomes.first?.detail.contains("AuthorizedKeysFile=none") == true)
-
-        // Apply with normal AuthorizedKeysFile but group-writable ~/.ssh (0775) under StrictModes=yes must block with .failed!
-        sshdConfigOutput = "pubkeyauthentication yes\npasswordauthentication yes\nkbdinteractiveauthentication yes\npermitrootlogin yes\nauthorizedkeysfile .ssh/authorized_keys\nstrictmodes yes\n"
-        let strictRes = try DevMacEngine.apply(context: sshCtx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(strictRes.outcomes.first?.status, .failed)
-        XCTAssertTrue(strictRes.outcomes.first?.detail.contains("StrictModes") == true)
+        XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: sshCtx).status, .warning)
+        let sshApply = try DevMacEngine.apply(context: sshCtx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
+        XCTAssertEqual(sshApply.outcomes.first?.status, .warning)
+        XCTAssertNil(sshApply.receiptPath)
 
         // 12f. RustCacheEnvAndDaemonRule still checks LaunchAgent loaded state even when Mozilla.sccache/config has large cache_size (Astra P2-8)
         let sccacheCfg = fs.expandTilde("~/Library/Application Support/Mozilla.sccache/config")

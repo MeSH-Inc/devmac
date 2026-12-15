@@ -34,17 +34,16 @@ Default to `standard` or `agentic` — both base profiles make zero Gatekeeper/s
 - **Layer 1 · Host Role & Compute:**
   - `--role laptop` *(default)*: daily-driver MacBooks (recommend per-command `devmac awake -- <cmd>`).
   - `--role workstation` *(`--always-on`)*: docked workstations, Mac Studio nodes, or overnight agent runners (`pmset -c sleep 0 displaysleep 30 powernap 0 ttyskeepawake 1`; battery untouched).
-  - `--role headless`: dedicated Mac mini / CI / overnight agent boxes (adds `autorestart 1`, `womp 1`, OS auto-reboot guard, FileVault `fdesetup authrestart` audit, and key-guarded SSH drop-in — refuses to disable SSH password auth unless `~/.ssh/authorized_keys` has a valid public key).
+  - `--role headless`: dedicated Mac mini / CI / overnight agent boxes (adds `autorestart 1`, `womp 1`, OS auto-reboot guard, FileVault `fdesetup authrestart` audit, and read-only SSH hardening audit — never mutates `/etc/ssh` automatically to prevent remote lockout).
   - `--high-power`: supported Apple Silicon Max/Ultra/M4 Pro Macs running sustained loads (`pmset -c powermode 2`; louder fans).
-  - `--disable-boot-spotlight`: **only** headless/SSH-only CI or build boxes (explicitly warn it breaks Cmd+Space app launch, Finder, Mail, and System Settings search).
 - **Layer 2 · Toolchains & Shared APFS Offload:**
   - `--ext-volume /Volumes/<APFS>`: shared external APFS SSD for `--rust`, `--xcode`, `--caches`, `--local-ai`, `--jvm-mobile`, and `--agent-budget` worktrees. Env-based caches auto-fallback to `~/DevBuild.noindex` in new shells (or after reloading the shell env script) when unplugged; persistent bindings switch via `devmac ext pause` / `devmac ext resume`.
   - `--containers`: container VM disk Time Machine exclusions + VirtioFS/RAM/`DOCKER_HOST` audit + BuildKit env.
-  - `--local-ai`: Apple Silicon `iogpu.wired_limit_mb` (defaults to `min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs; skipped on `<=16 GiB` unless `--gpu-wired-gb` is explicit), model offload, and Ollama flash-attention/q8_0 KV cache.
+  - `--local-ai`: Apple Silicon `iogpu.wired_limit_mb` (defaults to `min(75% RAM, RAM - 8 GiB)` on `>=24 GiB` Macs; skipped on `<=16 GiB` unless `--gpu-wired-gb` is explicit — explicitly warn users that wired GPU memory cannot be paged and oversized models near the cap can freeze WindowServer or panic macOS), model offload, and Ollama flash-attention/q8_0 KV cache.
 - **Layer 3 · Craft, Ergonomics & System Tuning:**
   - `--agent-budget`: hardware-sized cross-toolchain thread caps + `Worktrees.noindex` + `maxproc`/browser audit.
   - `--net-dev`: `kern.ipc.somaxconn=4096` + wider ephemeral ports + `~/.config/devmac/ssh_mux.conf` multiplexing (`IgnoreUnknown UseKeychain`, included after a trailing `Host *` boundary at the bottom of `~/.ssh/config` so per-host rules win) + `.local` mDNS audit.
-  - `--git-pro`: `histogram` diff, `zdiff3` conflicts, `rerere`, and background `git maintenance` for detected workspace repos.
+  - `--git-pro`: offline global defaults (`histogram` diff, `zdiff3` conflicts, `rerere`, `fetch.prune`) + read-only `git maintenance` & auth audits (never schedules hourly background remote fetches automatically).
   - `--desktop-qol`: Finder, Vim key-repeat, fast typing/smart-quotes off, save-to-disk default, and snappy UI. Always mention press-and-hold diacritics (`--skip desktop.key-repeat`) and smart-quotes (`--skip desktop.typing`).
   - `--quiet-cli` and `--storage-gc`: CLI telemetry/banner opt-out and weekly safe cache-only pruning (`devmac gc` always defaults to `--dry-run`).
 
@@ -53,7 +52,7 @@ Note: `devmac` intentionally does **not** set `HOMEBREW_CASK_OPTS="--no-quaranti
 ### 2. Check existing dotfiles, SSH, and Cargo config before applying
 
 - **Declarative dotfiles (Nix, Chezmoi, GNU Stow, modular `conf.d`):** pass `--no-shell-rc` so `devmac` does not edit `~/.zshrc` or `~/.bash_profile`.
-- **Existing `~/.cargo/config.toml`:** if `rust.cargo-config` reports `[WARN]` for colliding TOML tables (`[build]`, `[env]`, etc.), do **not** pass `--force-cargo-merge` without explicit approval. Let `devmac` write `~/.config/devmac/cargo-recommended.toml`, then show the diff and merge only what the user wants.
+- **Existing `~/.cargo/config.toml`:** if `rust.cargo-config` reports `[WARN]` for colliding TOML tables (`[build]`, `[env]`, etc.), `devmac` leaves your Cargo config untouched and writes `~/.config/devmac/cargo-recommended.toml`; show the diff and merge only what the user wants.
 - **External drives:** accept only volumes reported as writable APFS with at least 10 GiB free. Never route Cargo targets, DerivedData, caches, or Git repos onto ExFAT, FAT32, NTFS, or read-only Time Machine destinations.
 - **Travel ergonomics:** mention `devmac ext status`, `devmac ext pause`, and `devmac ext resume` for MacBook users who unplug their external APFS SSD while travelling (and remind them to run `devmac ext resume` before `devmac revert` so paused edits don't show up as manual-edit conflicts).
 

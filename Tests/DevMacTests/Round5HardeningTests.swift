@@ -62,24 +62,29 @@ final class Round5HardeningTests: XCTestCase {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
+        // Audit with an existing drop-in evaluates remote context (never loopback 127.0.0.1) AND includes active SSH_CONNECTION client IP!
+        try fs.writeString(HeadlessSSHHardeningRule.dropInContent() + "\n", toPath: HeadlessSSHHardeningRule.dropInPath)
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, role: .headless)
-        let res = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(res.outcomes.first?.status, .failed)
+        let audited = HeadlessSSHHardeningRule().audit(context: ctx)
+        XCTAssertEqual(audited.status, .warning)
         XCTAssertFalse(seenSpecs.isEmpty)
         XCTAssertTrue(seenSpecs.allSatisfy { !$0.contains("127.0.0.1") }, "Must evaluate remote context, never loopback 127.0.0.1")
 
-        // Active Match block in /etc/ssh/sshd_config without SSH_CONNECTION MUST block installation!
-        try fs.writeString("Match Address 10.0.0.0/8\n  PubkeyAuthentication yes\n", toPath: "/etc/ssh/sshd_config")
+        // When SSH_CONNECTION is set, evaluator probes the real remote client IP too!
         seenSpecs.removeAll()
-        let matchBlocked = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(matchBlocked.outcomes.first?.status, .failed)
-        XCTAssertTrue(matchBlocked.outcomes.first?.detail.contains("Match") == true)
-        XCTAssertTrue(seenSpecs.isEmpty, "Should refuse immediately before sshd -T when Match exists without SSH_CONNECTION")
-
-        // When SSH_CONNECTION is set, evaluator probes BOTH the real remote client IP AND generic remote IP!
         fs.envVars["SSH_CONNECTION"] = "203.0.113.42 54321 10.0.0.2 22"
-        _ = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
+        _ = HeadlessSSHHardeningRule().audit(context: ctx)
         XCTAssertTrue(seenSpecs.contains(where: { $0.contains("addr=203.0.113.42") }))
+
+        // Without drop-in, active Match blocks surface in audit warning and apply never mutates /etc/ssh!
+        try fs.removeItem(atPath: HeadlessSSHHardeningRule.dropInPath)
+        try fs.writeString("Match Address 10.0.0.0/8\n  PubkeyAuthentication yes\n", toPath: "/etc/ssh/sshd_config")
+        let matchAudit = HeadlessSSHHardeningRule().audit(context: ctx)
+        XCTAssertEqual(matchAudit.status, .warning)
+        XCTAssertTrue(matchAudit.detail.contains("Match"))
+        let res = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
+        XCTAssertEqual(res.outcomes.first?.status, .warning)
+        XCTAssertNil(res.receiptPath)
     }
 
     // MARK: - 2. R5-02 & R5-03: Legacy v2 Missing managedSectionHashes & Round-3 Forced Cargo Merge
@@ -503,11 +508,16 @@ final class Round5HardeningTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, enabledModules: [.gitPro])
-        // R5-14: Partial schedule MUST audit `.needsAction` even when all repos are registered!
-        XCTAssertEqual(GitMaintenanceRule().audit(context: ctx).status, .needsAction)
-        let repair = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
-        XCTAssertEqual(repair.outcomes.first?.status, .applied)
-        XCTAssertTrue(startCalled)
+        // Partial schedule MUST audit `.warning` (audit-only!) and apply must NEVER invoke `git maintenance start`!
+        let partialAudit = GitMaintenanceRule().audit(context: ctx)
+        XCTAssertEqual(partialAudit.status, .warning)
+        XCTAssertTrue(partialAudit.remediation?.contains("prefetch") == true)
+        let auditOnlyApply = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
+        XCTAssertEqual(auditOnlyApply.outcomes.first?.status, .warning)
+        XCTAssertFalse(startCalled, "Audit-only git.maintenance must never invoke git maintenance start")
+        // Once all 3 schedule plists exist, audit reports `.configured`!
+        try fs.writeString("<plist/>", toPath: "\(agentsDir)/org.git-scm.git.daily.plist")
+        try fs.writeString("<plist/>", toPath: "\(agentsDir)/org.git-scm.git.weekly.plist")
         XCTAssertEqual(GitMaintenanceRule().audit(context: ctx).status, .configured)
 
         // R5-15: Reused path now belongs to a DIFFERENT common-dir -> revert reports conflict and makes ZERO local config writes!

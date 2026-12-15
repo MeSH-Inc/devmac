@@ -62,12 +62,6 @@ final class ManagedBlockTests: XCTestCase {
         XCTAssertTrue(tables.contains("env"))
         XCTAssertTrue(tables.contains("cache"))
         XCTAssertTrue(tables.contains("profile.dev"))
-
-        let stripped = ManagedBlock.removeConflictingTOMLTables(["build", "cache"], ignoringSection: "rust", from: content)
-        XCTAssertFalse(stripped.contains("build.jobs"))
-        XCTAssertFalse(stripped.contains("auto-clean-frequency"))
-        XCTAssertTrue(stripped.contains("env.FOO"))
-        XCTAssertTrue(stripped.contains("[profile.dev]"))
     }
 
     func testCargoBuildStringExtractAndReplaceAreSectionAwareAndEscapeSafe() {

@@ -77,38 +77,24 @@ final class Round6HardeningTests: XCTestCase {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
-        // Non-forced apply MUST refuse modifying ~/.cargo/config.toml and emit recommended snippet!
+        // Existing `[env.RUST_TEST_THREADS]` MUST conflict with generated `[env]` inline table, preserve user config, and emit snippet!
         let ctx = SettingContext(
             fs: fs,
             runner: runner,
             hardware: studioHardware,
             profile: .agentic,
-            rustOptions: RustOptions(enabled: true, cacheBackend: .none, forceCargoConfigMerge: false),
+            rustOptions: RustOptions(enabled: true, cacheBackend: .none),
             enabledModules: [.rust]
         )
         let warnRes = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["rust.cargo-config"])
         XCTAssertEqual(warnRes.outcomes.first?.status, .warning, "Existing [env.RUST_TEST_THREADS] must conflict with generated [env] inline table")
-        XCTAssertEqual(try fs.readString(atPath: cargoPath), priorToml, "Non-forced apply must leave user Cargo config untouched")
-        XCTAssertTrue(fs.fileExists(atPath: fs.expandTilde("~/.config/devmac/cargo-recommended.toml")))
-
-        // Forced merge MUST remove `[env.RUST_TEST_THREADS]`, preserve `[alias]`, and produce valid TOML (no duplicate table)!
-        let forceCtx = SettingContext(
-            fs: fs,
-            runner: runner,
-            hardware: studioHardware,
-            profile: .agentic,
-            rustOptions: RustOptions(enabled: true, cacheBackend: .none, forceCargoConfigMerge: true),
-            enabledModules: [.rust]
-        )
-        let forceRes = try DevMacEngine.apply(context: forceCtx, dryRun: false, onlyIDs: ["rust.cargo-config"])
-        XCTAssertEqual(forceRes.outcomes.first?.status, .applied)
-        let merged = try fs.readString(atPath: cargoPath)
-        XCTAssertTrue(merged.contains("[alias]"), "Unrelated user [alias] table must survive force merge")
-        XCTAssertFalse(merged.contains("[env.RUST_TEST_THREADS]"), "Conflicting subtable must be removed on force merge")
-        let scanAfter = ManagedBlock.scanExternalTOML(in: merged, ignoringSection: "rust")
-        let blockBody = try XCTUnwrap(ManagedBlock.extract(section: "rust", from: merged))
-        let genScan = ManagedBlock.scanExternalTOML(in: blockBody, ignoringSection: "__none__")
-        XCTAssertTrue(scanAfter.conflicts(withGenerated: genScan).isEmpty)
+        XCTAssertEqual(try fs.readString(atPath: cargoPath), priorToml, "Apply must leave conflicting user Cargo config untouched")
+        let snippetPath = fs.expandTilde("~/.config/devmac/cargo-recommended.toml")
+        XCTAssertTrue(fs.fileExists(atPath: snippetPath))
+        let snippetBody = try XCTUnwrap(ManagedBlock.extract(section: "rust", from: try fs.readString(atPath: snippetPath)))
+        let genScan = ManagedBlock.scanExternalTOML(in: snippetBody, ignoringSection: "__none__")
+        let userScan = ManagedBlock.scanExternalTOML(in: priorToml, ignoringSection: "__none__")
+        XCTAssertTrue(userScan.conflicts(withGenerated: genScan).contains("env.RUST_TEST_THREADS"))
     }
 
     // MARK: - 2. R6-02, R6-03, R6-04: Pre-Write Intended SHA Recovery, Failed First-Write Phantom Cancellation, Sole Legacy Receipt Archive
@@ -493,44 +479,90 @@ final class Round6HardeningTests: XCTestCase {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
 
-        // Case A (Opus P1-1): Pre-registered repo after `git maintenance stop` (0 plists). Repair -> revert MUST stop schedule even though repo stays registered!
-        let ctx = SettingContext(fs: fs, runner: runner, hardware: studioHardware, profile: .agentic, enabledModules: [.gitPro])
-        let appA = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
-        XCTAssertEqual(appA.outcomes.first?.status, .applied)
-        let recA = try ReceiptStore(fs: fs).load(fromPath: try XCTUnwrap(appA.receiptPath))
+        // Verify legacy v0.4.0 `.gitMaintenanceUnregister` receipts still revert cleanly across Cases A, B, and C!
+        let commonDir = "\(canonicalRepo)/.git"
+        let origIdent = try XCTUnwrap(fs.fileIdentity(atPath: commonDir))
+
+        // Case A (Opus P1-1): Pre-registered repo after `git maintenance stop` (0 plists). Revert MUST stop schedule even though repo stays registered!
+        localAuto = "false"
+        localStrat = "incremental"
+        for p in schedulePlists {
+            try fs.writeString("<plist>new-\(p)</plist>", toPath: "\(agentsDir)/\(p)")
+            liveLoadedPlists.insert("gui/\(getuid())/\(String(p.dropLast(".plist".count)))")
+        }
+        let recA = StateReceipt(
+            id: "legacy-git-case-a",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .agentic,
+            macOSVersion: "15.4",
+            backupDirectory: "",
+            records: [
+                RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Repair revert", payload: [
+                    "repos": "",
+                    "priorRegisteredRepos": canonicalRepo,
+                    "commonDirSnapshots": "\(commonDir)\ttrue\t__ABSENT__\tfalse\tincremental",
+                    "repoCommonDirs": "\(canonicalRepo)\t\(commonDir)\t\(origIdent)",
+                    "stopSchedule": "true",
+                    "scheduleRepo": canonicalRepo,
+                ])
+            ]
+        )
         let revA = DevMacEngine.revert(receipt: recA, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertTrue(revA.isComplete)
         XCTAssertTrue(stopCalled, "Repair revert after prior `git maintenance stop` must stop the newly created schedule even though preexisting repo remains registered")
         XCTAssertEqual(localAuto, "true")
         XCTAssertNil(localStrat)
 
-        // Case B (R6-10): Partial prior schedule (hourly existed, daily/weekly missing). Repair -> revert restores hourly backup and removes daily/weekly!
-        try fs.writeString("<plist>prior-hourly</plist>", toPath: "\(agentsDir)/org.git-scm.git.hourly.plist")
-        liveLoadedPlists.insert("gui/\(getuid())/org.git-scm.git.hourly")
-        stopCalled = false
-        let appB = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
-        let recB = try ReceiptStore(fs: fs).load(fromPath: try XCTUnwrap(appB.receiptPath))
-        // R6-12: If user modifies local maintenance.auto after apply, revert reports conflict and preserves user edit!
+        // Case B (R6-10 + R6-12): Partial prior schedule (hourly existed, daily/weekly missing). Revert protects edited local config & restores hourly backup!
+        let bakDir = ReceiptStore(fs: fs).backupDirectory(forReceiptID: "legacy-git-case-b")
+        try fs.createDirectory(atPath: bakDir)
+        let hourlyBak = "\(bakDir)/org.git-scm.git.hourly.plist.bak"
+        let priorHourlyBody = "<plist>prior-hourly</plist>"
+        try fs.writeString(priorHourlyBody, toPath: hourlyBak)
+        let newHourlyBody = "<plist>new-hourly</plist>"
+        let newDailyBody = "<plist>new-daily</plist>"
+        let newWeeklyBody = "<plist>new-weekly</plist>"
+        try fs.writeString(newHourlyBody, toPath: "\(agentsDir)/org.git-scm.git.hourly.plist")
+        try fs.writeString(newDailyBody, toPath: "\(agentsDir)/org.git-scm.git.daily.plist")
+        try fs.writeString(newWeeklyBody, toPath: "\(agentsDir)/org.git-scm.git.weekly.plist")
+        for p in schedulePlists {
+            liveLoadedPlists.insert("gui/\(getuid())/\(String(p.dropLast(".plist".count)))")
+        }
+        let recB = StateReceipt(
+            id: "legacy-git-case-b",
+            createdAtISO8601: "2026-12-14T00:00:00Z",
+            profile: .agentic,
+            macOSVersion: "15.4",
+            backupDirectory: bakDir,
+            records: [
+                RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Partial schedule revert", payload: [
+                    "repos": "",
+                    "priorRegisteredRepos": canonicalRepo,
+                    "commonDirSnapshots": "\(commonDir)\ttrue\t__ABSENT__\tfalse\tincremental",
+                    "repoCommonDirs": "\(canonicalRepo)\t\(commonDir)\t\(origIdent)",
+                    "priorSchedulePlists": "org.git-scm.git.hourly.plist\ttrue\t\(hourlyBak)\t\(RuleHelpers.sha256Hex(of: Data(priorHourlyBody.utf8)))\t\(RuleHelpers.sha256Hex(of: Data(newHourlyBody.utf8)))",
+                    "createdSchedulePlists": "org.git-scm.git.daily.plist\t\(RuleHelpers.sha256Hex(of: Data(newDailyBody.utf8)))\norg.git-scm.git.weekly.plist\t\(RuleHelpers.sha256Hex(of: Data(newWeeklyBody.utf8)))",
+                    "stopSchedule": "false",
+                    "scheduleRepo": canonicalRepo,
+                ])
+            ]
+        )
         localAuto = "custom-user-val"
         let revBConflict = DevMacEngine.revert(receipt: recB, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertEqual(revBConflict.conflictCount, 1, "User edit to local maintenance.auto must conflict")
         XCTAssertEqual(localAuto, "custom-user-val")
-        // Restore expected applied value and finish partial-schedule revert!
         localAuto = "false"
         let revB = DevMacEngine.revert(receipt: recB, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertTrue(revB.isComplete)
-        XCTAssertEqual(try fs.readString(atPath: "\(agentsDir)/org.git-scm.git.hourly.plist"), "<plist>prior-hourly</plist>")
+        XCTAssertEqual(try fs.readString(atPath: "\(agentsDir)/org.git-scm.git.hourly.plist"), priorHourlyBody)
         XCTAssertFalse(fs.fileExists(atPath: "\(agentsDir)/org.git-scm.git.daily.plist"))
         XCTAssertFalse(fs.fileExists(atPath: "\(agentsDir)/org.git-scm.git.weekly.plist"))
 
         // Case C (R6-11): Deleting and recreating `.git` at the EXACT same path changes dev:ino -> revert detects replacement repo!
-        try fs.removeItem(atPath: "\(agentsDir)/org.git-scm.git.hourly.plist")
-        let appC = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["git.maintenance"])
-        let recC = try ReceiptStore(fs: fs).load(fromPath: try XCTUnwrap(appC.receiptPath))
         try fs.removeItem(atPath: "\(repo)/.git")
         try fs.createDirectory(atPath: fs.expandTilde("~/Developer/decoy-inode-burner"))
         try fs.createDirectory(atPath: "\(repo)/.git")
-        let revC = DevMacEngine.revert(receipt: recC, fs: fs, runner: runner, allowSudo: false, dryRun: false)
+        let revC = DevMacEngine.revert(receipt: recA, fs: fs, runner: runner, allowSudo: false, dryRun: false)
         XCTAssertEqual(revC.conflictCount, 1, "Re-cloned repo at identical path with new .git dev:ino must be rejected as conflict")
     }
 
@@ -731,7 +763,7 @@ final class Round6HardeningTests: XCTestCase {
         XCTAssertEqual(quietApply.outcomes.first?.status, .applied)
         XCTAssertEqual(QuietCLIEnvRule().audit(context: ctx).status, .configured)
 
-        // Opus P2-4: SSH `Match` block without SSH_CONNECTION must warn in audit AND fail even during `--dry-run`!
+        // Audit-only SSH hardening warns on `Match` blocks and never mutates /etc/ssh (in dry-run or live apply)!
         let pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@devmac\n"
         try fs.writeString(pubKey, toPath: fs.expandTilde("~/.ssh/authorized_keys"))
         try fs.writeString("Match User deploy\n  PasswordAuthentication yes\n", toPath: "/etc/ssh/sshd_config")
@@ -743,9 +775,11 @@ final class Round6HardeningTests: XCTestCase {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
         let sshCtx = SettingContext(fs: fs, runner: sshRunner, hardware: studioHardware, profile: .agentic, role: .headless, enabledModules: [.headless])
-        XCTAssertEqual(HeadlessSSHHardeningRule().audit(context: sshCtx).status, .warning, "Match block without SSH_CONNECTION must warn in audit")
+        let sshAudit = HeadlessSSHHardeningRule().audit(context: sshCtx)
+        XCTAssertEqual(sshAudit.status, .warning, "Match block without drop-in must warn in audit")
+        XCTAssertTrue(sshAudit.detail.contains("Match"))
         let sshDry = try DevMacEngine.apply(context: sshCtx, dryRun: true, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(sshDry.outcomes.first?.status, .failed, "Match block without SSH_CONNECTION must fail even on --dry-run")
+        XCTAssertEqual(sshDry.outcomes.first?.status, .warning)
 
         // R6-27 / Opus N-1: MaxFilesLimitRule dry-run previews preserved `unlimited` hard limit instead of `524288`!
         let maxFilesRunner = MockCommandRunner { exe, args in
@@ -856,7 +890,7 @@ final class Round6HardeningTests: XCTestCase {
         XCTAssertEqual(r703Rev.failedCount, 1, "Missing prior schedule backup must fail instead of silently succeeding")
         XCTAssertEqual(try fs.readString(atPath: dailyPath), "<plist>user-edited-daily</plist>", "Post-apply edited schedule plist must never be deleted")
 
-        // R7-05: `--no-sudo` skips `headless.ssh-hardening` cleanly even when `sshd_config` has `Match` blocks without `SSH_CONNECTION`!
+        // Audit-only `headless.ssh-hardening` returns warning without requiring sudo or touching /etc/ssh!
         let pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@devmac\n"
         try fs.writeString(pubKey, toPath: fs.expandTilde("~/.ssh/authorized_keys"))
         try fs.writeString("Match User deploy\n  PasswordAuthentication yes\n", toPath: "/etc/ssh/sshd_config")
@@ -869,7 +903,21 @@ final class Round6HardeningTests: XCTestCase {
         }
         let noSudoSSHCtx = SettingContext(fs: fs, runner: sshRunner, hardware: studioHardware, profile: .agentic, role: .headless, allowSudo: false, enabledModules: [.headless])
         let noSudoRes = try DevMacEngine.apply(context: noSudoSSHCtx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
-        XCTAssertEqual(noSudoRes.outcomes.first?.status, .skipped, "`--no-sudo` must skip headless SSH rule cleanly despite Match blocks")
+        XCTAssertEqual(noSudoRes.outcomes.first?.status, .warning, "Audit-only headless SSH rule never fails or mutates /etc/ssh")
+
+        // Verify sharp-edge disclaimers on `local-ai.gpu-wired-limit` and `security.dev-tools` dry-runs!
+        let disclaimerRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/sysctl", args == ["-n", "iogpu.wired_limit_mb"] {
+                return CommandResult(exitCode: 0, stdout: "0\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let discCtx = SettingContext(fs: fs, runner: disclaimerRunner, hardware: studioHardware, profile: .standard, enabledModules: [.localAI])
+        let gpuDry = try DevMacEngine.apply(context: discCtx, dryRun: true, onlyIDs: ["local-ai.gpu-wired-limit"])
+        XCTAssertTrue(gpuDry.outcomes.first?.detail.contains("WindowServer") == true)
+        XCTAssertTrue(LocalAIGPUWiredLimitRule().metadata.summary.contains("cannot be paged"))
+        let tccDry = try DevMacEngine.apply(context: discCtx, dryRun: true, onlyIDs: ["security.dev-tools"])
+        XCTAssertTrue(tccDry.outcomes.first?.detail.contains("one-way TCC registration") == true)
 
         // R7-06: `defaultsRestore` rejects live plist type mismatch against applied type (string "1" != bool true)!
         let typeRunner = MockCommandRunner { exe, args in

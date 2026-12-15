@@ -248,7 +248,6 @@ final class EngineApplyRevertTests: XCTestCase {
     func testOrthogonalModulesAreOptInAndSpotlightGlobalRequiresExplicitFlag() throws {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
-        let runner = MockCommandRunner()
 
         // Base `agentic` profile must NOT include any opt-in module rules or removed quarantine rules.
         let baseSelected = RuleRegistry.selectRules(profile: .agentic)
@@ -271,16 +270,8 @@ final class EngineApplyRevertTests: XCTestCase {
         XCTAssertTrue(moduleIDs.contains("power.ac-awake"))
         XCTAssertTrue(moduleIDs.contains("desktop.finder"))
         XCTAssertFalse(moduleIDs.contains("desktop.key-repeat"))
-        XCTAssertFalse(moduleIDs.contains("spotlight.global-disable"))
-
-        // Boot Spotlight disable requires explicit `.disableBootSpotlight` module both for selection and apply.
-        let explicitSelected = RuleRegistry.selectRules(profile: .agentic, enabledModules: [.disableBootSpotlight])
-        XCTAssertTrue(explicitSelected.contains(where: { $0.metadata.id == "spotlight.global-disable" }))
-
-        let unguardedCtx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .agentic)
-        var records: [RevertRecord] = []
-        let skipped = SpotlightGlobalDisableRule().apply(context: unguardedCtx, dryRun: false, records: &records)
-        XCTAssertEqual(skipped.status, .skipped)
+        // Cut sharp-edge rule `spotlight.global-disable` must not exist anywhere in RuleRegistry.
+        XCTAssertFalse(RuleRegistry.allRuleIDs().contains("spotlight.global-disable"))
     }
 
     func testDesktopQoLSplitApplyAndRevertRoundTrip() throws {

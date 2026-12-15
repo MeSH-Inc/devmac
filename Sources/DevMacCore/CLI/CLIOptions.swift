@@ -172,8 +172,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.positionalArgs = positionalArgs
     }
 
-    /// Merges a loaded `HostManifest` into this invocation while honoring explicit CLI overrides
-    /// and never inheriting one-time dangerous authorizations (`.disableBootSpotlight`, `forceCargoConfigMerge`).
+    /// Merges a loaded `HostManifest` into this invocation while honoring explicit CLI overrides.
     public func applyingManifest(_ manifest: HostManifest) -> CLIInvocation {
         var copy = self
         if !copy.profileExplicitlySet && !copy.presetExplicitlySet {
@@ -189,7 +188,6 @@ public struct CLIInvocation: Sendable, Equatable {
         }
         let manifestNonRole = Set(manifest.enabledModules)
             .subtracting(HostRole.allRoleModules)
-            .subtracting([.disableBootSpotlight])
         copy.explicitModules.formUnion(manifestNonRole)
 
         if copy.externalVolumePath == nil {
@@ -201,7 +199,6 @@ public struct CLIInvocation: Sendable, Equatable {
         }
 
         var mergedRust = manifest.rustOptions
-        mergedRust.forceCargoConfigMerge = false
         if copy.rustOptions.enabled { mergedRust.enabled = true }
         if copy.rustExplicitFields.contains("routingMode") { mergedRust.routingMode = copy.rustOptions.routingMode }
         if copy.rustExplicitFields.contains("cacheBackend") { mergedRust.cacheBackend = copy.rustOptions.cacheBackend }
@@ -209,7 +206,6 @@ public struct CLIInvocation: Sendable, Equatable {
         if copy.rustExplicitFields.contains("ssdFriendlyDebugProfile") { mergedRust.ssdFriendlyDebugProfile = copy.rustOptions.ssdFriendlyDebugProfile }
         if copy.rustExplicitFields.contains("ephemeralNonIncremental") { mergedRust.ephemeralNonIncremental = copy.rustOptions.ephemeralNonIncremental }
         if copy.rustExplicitFields.contains("agenticConcurrency") { mergedRust.agenticConcurrency = copy.rustOptions.agenticConcurrency }
-        if copy.rustExplicitFields.contains("forceCargoConfigMerge") { mergedRust.forceCargoConfigMerge = copy.rustOptions.forceCargoConfigMerge }
         mergedRust.externalVolumePath = copy.externalVolumePath
         copy.rustOptions = mergedRust
 
@@ -480,8 +476,6 @@ public enum CLIParser {
                 inv.roleExplicitlySet = true
             case "--high-power":
                 inv.explicitModules.insert(.highPower)
-            case "--disable-boot-spotlight":
-                inv.explicitModules.insert(.disableBootSpotlight)
 
             // Layer 2 · Toolchains & Shared APFS Offload
             case "--ext-volume":
@@ -563,9 +557,6 @@ public enum CLIParser {
             case "--single-dev":
                 inv.rustOptions.agenticConcurrency = false
                 inv.rustExplicitFields.insert("agenticConcurrency")
-            case "--force-cargo-merge":
-                inv.rustOptions.forceCargoConfigMerge = true
-                inv.rustExplicitFields.insert("forceCargoConfigMerge")
 
             case "--receipt":
                 inv.receiptPath = try nextValue(for: arg)
@@ -649,22 +640,21 @@ public enum CLIParser {
               --role <laptop|workstation|headless>
                                                   Set host role (`--always-on` aliases `--role workstation`)
               --high-power                        Enable AC High Power Mode (`pmset -c powermode 2` on supported Macs)
-              --disable-boot-spotlight            CLI-only headless CI opt-in: `mdutil -i off /` (breaks Cmd+Space; never saved in profile.json)
 
         LAYER 2 · TOOLCHAINS & SHARED APFS OFFLOAD:
-              --ext-volume </Volumes/Name>        Shared external APFS SSD (.noindex roots, Spotlight off, TM excluded)
+              --ext-volume </Volumes/Name>        Shared external APFS SSD (.noindex layout; run `devmac ext pause` before unplugging)
               --rust                              Cargo 1.91+ build-dir, sccache/kache/zccache, concurrency & SSD profile
               --xcode                             DerivedData offload, RAM-aware Swift compile cap & simulator bloat audit
               --caches                            Mount-aware Go/uv/pip/npm/bun/Playwright/Homebrew & CMake ccache offload
               --containers                        Container VM disk TM exclusions, VirtioFS/RAM/DOCKER_HOST audit & BuildKit
-              --local-ai                          Apple Silicon GPU wired-memory cap, Ollama/HF cache offload & flash-attention
-              --gpu-wired-gb <N>                  Override GPU wired memory cap in GiB (implies --local-ai; keeps >=6 GiB OS floor)
+              --local-ai                          Apple Silicon GPU wired-memory cap (non-pageable; oversized models can starve WindowServer), Ollama/HF offload
+              --gpu-wired-gb <N>                  Override GPU wired memory cap in GiB (implies --local-ai; keeps >=6 GiB floor; high values risk WindowServer freeze)
               --jvm-mobile                        Android AVD, Flutter pub & CocoaPods offload + hardware-sized Gradle RAM caps
 
         LAYER 3 · CRAFT, ERGONOMICS & SYSTEM TUNING:
               --agent-budget                      Cross-toolchain multi-agent thread caps, Worktrees.noindex & process audit
               --net-dev                           Localhost somaxconn/ephemeral ports, ~/.config/devmac/ssh_mux.conf & .local mDNS audit
-              --git-pro                           Background `git maintenance`, histogram diffs, zdiff3 conflicts & rerere
+              --git-pro                           Offline global Git defaults (histogram, zdiff3, rerere, fetch.prune) + maintenance & auth audits
               --desktop-qol                       Finder, Vim key-repeat, fast typing/smart-quotes off, save-local & snappy UI
               --quiet-cli                         Cross-ecosystem CLI telemetry & update-nag suppression (`DO_NOT_TRACK=1`, ...)
               --storage-gc                        Weekly disposable-cache pruning LaunchAgent (uv/pnpm)
@@ -676,7 +666,6 @@ public enum CLIParser {
               --rust-no-incremental               Set CARGO_INCREMENTAL=0 (implies --rust)
               --no-rust-ssd-profile               Modifier: omit SSD-friendly split-debuginfo/line-tables-only dev profile
               --single-dev                        Modifier: use single-developer job count instead of multi-agent caps
-              --force-cargo-merge                 Modifier: back up and replace conflicting ~/.cargo/config.toml tables (never saved in profile.json)
 
         EXAMPLES:
           devmac list --all
@@ -761,7 +750,6 @@ public enum ShellCompletions {
                     '--receipt[Specific receipt JSON file for revert]:file:_files' \\
                     '--always-on[Alias for --role workstation]' \\
                     '--high-power[Enable AC High Power Mode]' \\
-                    '--disable-boot-spotlight[Headless CI: disable Spotlight on /]' \\
                     '--ext-volume[Shared external APFS SSD mount]:directory:_directories' \\
                     '--rust[Enable agentic Rust pack]' \\
                     '--xcode[Enable Xcode & Swift pack]' \\
@@ -782,7 +770,6 @@ public enum ShellCompletions {
                     '--no-rust-ssd-profile[Omit SSD-friendly dev debug profile]' \\
                     '--rust-no-incremental[Set CARGO_INCREMENTAL=0]' \\
                     '--single-dev[Use single-dev Rust job count]' \\
-                    '--force-cargo-merge[Replace conflicting ~/.cargo/config.toml tables]' \\
                     '--json[JSON output]'
                   ;;
               esac
@@ -831,7 +818,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --disable-boot-spotlight --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --force-cargo-merge --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --json" -- "$cur") )
                   ;;
               esac
             }
@@ -866,7 +853,6 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l receipt -r")
             lines.append("complete -c devmac -l always-on")
             lines.append("complete -c devmac -l high-power")
-            lines.append("complete -c devmac -l disable-boot-spotlight")
             lines.append("complete -c devmac -l ext-volume -r")
             lines.append("complete -c devmac -l rust")
             lines.append("complete -c devmac -l xcode")
@@ -887,7 +873,6 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l no-rust-ssd-profile")
             lines.append("complete -c devmac -l rust-no-incremental")
             lines.append("complete -c devmac -l single-dev")
-            lines.append("complete -c devmac -l force-cargo-merge")
             lines.append("complete -c devmac -l json")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from ext rust' -xa 'status pause resume'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")

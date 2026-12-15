@@ -68,7 +68,7 @@ public enum HostRole: String, CaseIterable, Codable, Sendable {
         case .workstation:
             return "Docked MacBook / Mac Studio — keeps AC power awake (sleep=0, displaysleep=30, powernap=0; battery untouched)"
         case .headless:
-            return "Dedicated Mac mini / CI / overnight agent node — workstation power + autorestart/WoL, OS auto-reboot guard, FileVault authrestart audit & key-guarded SSH hardening"
+            return "Dedicated Mac mini / CI / overnight agent node — workstation power + autorestart/WoL, OS auto-reboot guard, FileVault authrestart audit & SSH hardening audit"
         }
     }
 
@@ -95,7 +95,6 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
     case workstation = "workstation"
     case headless = "headless"
     case highPower = "high-power"
-    case disableBootSpotlight = "disable-boot-spotlight"
 
     // Layer 2 · Toolchains & Shared APFS Offload
     case extVolume = "ext-volume"
@@ -116,7 +115,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
 
     public var layer: OptionalLayer {
         switch self {
-        case .workstation, .headless, .highPower, .disableBootSpotlight:
+        case .workstation, .headless, .highPower:
             return .hostRole
         case .extVolume, .rust, .xcode, .caches, .containers, .localAI, .jvmMobile:
             return .toolchainOffload
@@ -134,20 +133,14 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         }
     }
 
-    public var isCLIOnly: Bool {
-        self == .disableBootSpotlight
-    }
-
     public var tagline: String {
         switch self {
         case .workstation:
             return "Keep AC-powered Mac awake (sleep=0, displaysleep=30, powernap=0, ttyskeepawake=1; battery untouched)"
         case .headless:
-            return "Dedicated node resilience: autorestart after power loss, WoL, OS auto-reboot guard, FileVault authrestart audit & key-guarded SSH drop-in"
+            return "Dedicated node resilience: autorestart after power loss, WoL, OS auto-reboot guard, FileVault authrestart audit & read-only SSH hardening audit"
         case .highPower:
             return "Enable macOS High Power Mode on AC (pmset -c powermode 2) on supported Apple Silicon Max/Ultra/M4 Pro Macs"
-        case .disableBootSpotlight:
-            return "Headless/CI build-box only: disable Spotlight on / (breaks Cmd+Space, Finder, Mail, and Settings search)"
         case .extVolume:
             return "Prepare a shared external APFS SSD (.noindex layout, Spotlight off, Time Machine excluded) for all offload packs"
         case .rust:
@@ -167,7 +160,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .netDev:
             return "Localhost socket tuning (somaxconn=4096, wider ephemeral ports), ~/.config/devmac/ssh_mux.conf multiplexing + Keychain & .local mDNS audit"
         case .gitPro:
-            return "Background `git maintenance`, histogram diffs, zdiff3 conflict markers, rerere, fetch.prune & osxkeychain/SSH-signing audit"
+            return "Offline global Git workflow defaults (histogram diffs, zdiff3 conflict markers, rerere, fetch.prune) + maintenance & auth audits"
         case .desktopQoL:
             return "Developer Finder, Vim key-repeat, fast typing/anti-smart-quotes, save-to-disk default & snappy Dock/window UX"
         case .quietCLI:
@@ -182,15 +175,13 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .workstation:
             return "Mac stays awake on AC power (battery sleep untouched)."
         case .headless:
-            return "Disables unattended macOS auto-reboots; SSH password auth disabled only after ssh-keygen validation & effective sshd verification."
+            return "Disables unattended macOS auto-reboots; SSH hardening is audit-only to prevent remote lockout."
         case .highPower:
             return "Louder fan profile and higher AC power draw under sustained load."
-        case .disableBootSpotlight:
-            return "Breaks Cmd+Space app launch, Finder search, Mail search, and System Settings search. Never persisted in profile.json."
         case .extVolume:
-            return "Requires writable external APFS drive (>=10 GiB); use `devmac ext pause` when unplugging persistent build dirs."
+            return "Requires writable external APFS drive (>=10 GiB); shell env caches auto-fallback, but persistent bindings (Cargo, Xcode, sccache, Go) require `devmac ext pause` before unplugging."
         case .rust:
-            return "Manages a block in ~/.cargo/config.toml and installs a stable-TMPDIR sccache LaunchAgent."
+            return "Manages a block in ~/.cargo/config.toml (writes a merge snippet on conflicts) and installs a stable-TMPDIR sccache LaunchAgent."
         case .xcode:
             return "Moves DerivedData outside ~/Library/Developer/Xcode/DerivedData; caps concurrent swift-frontend tasks."
         case .caches:
@@ -198,7 +189,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .containers:
             return "Excludes container VM disks from Time Machine backups (ephemeral containers won't be snapshotted)."
         case .localAI:
-            return "Raises wired GPU memory ceiling (keeps >=6-8 GiB OS headroom), offloads HF_HUB_CACHE (keeps auth local), and uses q8_0 KV cache."
+            return "Raises wired GPU memory ceiling (wired memory cannot be paged; loading an oversized model near the cap can freeze WindowServer or panic macOS), offloads HF_HUB_CACHE (keeps auth local), and uses q8_0 KV cache."
         case .jvmMobile:
             return "Manages a block in ~/.gradle/gradle.properties (keeps Gradle home coherent) and excludes Android AVD images from Time Machine."
         case .agentBudget:
@@ -206,7 +197,7 @@ public enum OptInModule: String, CaseIterable, Codable, Sendable, Hashable, Comp
         case .netDev:
             return "Installs sysctl LaunchDaemon for localhost sockets; SSH ControlMaster sockets can occasionally need reset after VPN switches."
         case .gitPro:
-            return "Changes global Git diff/conflict style and registers detected workspace repos with background `git maintenance` (includes background prefetch)."
+            return "Changes global Git diff/conflict style (`histogram`, `zdiff3`, `rerere`, `fetch.prune`); background `git maintenance` is audit-only so no background network fetches are enabled automatically."
         case .desktopQoL:
             return "Shows dotfiles, disables press-and-hold accents and smart quotes (skip any sub-rule with `--skip`)."
         case .quietCLI:
@@ -253,7 +244,6 @@ public enum Preset: String, CaseIterable, Codable, Sendable {
         case .agentWorkstation:
             return [.agentBudget, .gitPro, .netDev, .caches, .storageGC]
         case .ciMini:
-            // Intentionally excludes `.disableBootSpotlight` so breaking Cmd+Space/Settings search is always explicit.
             return [.highPower, .agentBudget, .netDev, .caches, .quietCLI, .storageGC]
         case .aiStudio:
             return [.highPower, .localAI, .agentBudget, .gitPro, .netDev, .caches, .storageGC]

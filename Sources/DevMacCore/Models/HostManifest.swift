@@ -1,8 +1,6 @@
 import Foundation
 
 /// Declarative host posture persisted at `~/.config/devmac/profile.json` (or loaded via `--config <path>`).
-/// Separates durable desired posture from one-time dangerous authorizations (`.disableBootSpotlight` and
-/// `forceCargoConfigMerge` are never persisted or replayed from a manifest).
 public struct HostManifest: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
 
@@ -52,14 +50,11 @@ public struct HostManifest: Codable, Sendable, Equatable {
         self.role = role
         self.preset = preset
 
-        // Never persist one-time destructive authorization flags in durable manifests.
         var sanitizedRust = rustOptions
-        sanitizedRust.forceCargoConfigMerge = false
         sanitizedRust.externalVolumePath = externalVolumePath
 
         var moduleSet = Set(enabledModules)
             .subtracting(HostRole.allRoleModules)
-            .subtracting([.disableBootSpotlight])
             .union(role.impliedModules)
         if externalVolumePath != nil {
             moduleSet.insert(.extVolume)
@@ -101,8 +96,7 @@ public struct HostManifest: Codable, Sendable, Equatable {
                 debugDescription: "gpuWiredLimitGiB \(gpuGiB) out of supported range 8...512."
             )
         }
-        var rustOpts = try c.decodeIfPresent(RustOptions.self, forKey: .rustOptions) ?? RustOptions()
-        rustOpts.forceCargoConfigMerge = false
+        let rustOpts = try c.decodeIfPresent(RustOptions.self, forKey: .rustOptions) ?? RustOptions()
         if let cacheGiB = rustOpts.cacheSizeGiB, (cacheGiB < 1 || cacheGiB > 2048) {
             throw DecodingError.dataCorruptedError(
                 forKey: .rustOptions,
