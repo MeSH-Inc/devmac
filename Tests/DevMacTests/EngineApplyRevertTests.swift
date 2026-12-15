@@ -593,6 +593,7 @@ final class EngineApplyRevertTests: XCTestCase {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
         try fs.writeString("# template\n", toPath: TouchIDSudoRule.sudoTemplatePath)
+        // User-owned Homebrew pam_reattach.so must be skipped to prevent local root privilege escalation.
         try fs.writeString("binary", toPath: "/opt/homebrew/lib/pam/pam_reattach.so")
 
         var stagedSource: String? = nil
@@ -612,11 +613,40 @@ final class EngineApplyRevertTests: XCTestCase {
         }
 
         let ctx = SettingContext(fs: fs, runner: runner, hardware: sampleHardware, profile: .standard)
-        let res = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.touchid-sudo"])
-        XCTAssertEqual(res.outcomes.first?.status, .applied)
+        let resUnsafe = try DevMacEngine.apply(context: ctx, dryRun: false, onlyIDs: ["security.touchid-sudo"])
+        XCTAssertEqual(resUnsafe.outcomes.first?.status, .applied)
         XCTAssertTrue(stagedSource?.contains("/.config/devmac/tmp/") == true, "Must stage in user-private 0700 dir, never /tmp")
-        XCTAssertTrue(capturedContent?.contains("pam_reattach.so") == true)
+        XCTAssertFalse(capturedContent?.contains("pam_reattach.so") == true, "Must NOT wire user-owned Homebrew pam_reattach.so into root PAM")
         XCTAssertTrue(capturedContent?.contains("pam_tid.so") == true)
+        XCTAssertTrue(resUnsafe.outcomes.first?.detail.contains("root-escalation risk") == true)
+
+        // When pam_reattach.so is installed in a root-owned non-writable path (/Library/PAM/pam_reattach.so), it IS wired cleanly.
+        let fs2 = try SandboxFileSystem()
+        defer { fs2.cleanup() }
+        try fs2.writeString("# template\n", toPath: TouchIDSudoRule.sudoTemplatePath)
+        try fs2.writeString("binary", toPath: TouchIDSudoRule.safePamReattachPath, posixPermissions: 0o444)
+        fs2.rootOwnedPaths.insert(TouchIDSudoRule.safePamReattachPath)
+
+        var stagedSource2: String? = nil
+        var capturedContent2: String? = nil
+        let runner2 = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/which", args == ["tmux"] {
+                return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/tmux\n", stderr: "")
+            }
+            if exe == "/usr/bin/sudo", args.contains("/usr/bin/install") {
+                if args.count >= 9 {
+                    stagedSource2 = args[8]
+                    capturedContent2 = try? fs2.readString(atPath: args[8])
+                }
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let ctx2 = SettingContext(fs: fs2, runner: runner2, hardware: sampleHardware, profile: .standard)
+        let resSafe = try DevMacEngine.apply(context: ctx2, dryRun: false, onlyIDs: ["security.touchid-sudo"])
+        XCTAssertEqual(resSafe.outcomes.first?.status, .applied)
+        XCTAssertTrue(stagedSource2?.contains("/.config/devmac/tmp/") == true)
+        XCTAssertTrue(capturedContent2?.contains(TouchIDSudoRule.safePamReattachPath) == true)
+        XCTAssertTrue(capturedContent2?.contains("pam_tid.so") == true)
     }
 
     func testAckStoreAndRustPauseResumeRoundTrip() throws {

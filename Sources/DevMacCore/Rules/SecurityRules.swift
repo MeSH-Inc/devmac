@@ -211,15 +211,33 @@ public struct DevToolsSecurityRule: SettingRule {
     }
 }
 
+public enum PAMModuleSafety: Sendable, Equatable {
+    case safe(resolvedPath: String)
+    case missing(path: String)
+    case unsafePermissions(path: String, failingPath: String, reason: String)
+}
+
+public enum PamReattachDiscovery: Sendable, Equatable {
+    case safe(path: String)
+    case unsafe(path: String, failingPath: String, reason: String)
+    case none
+}
+
 public struct TouchIDSudoRule: SettingRule {
     public static let sudoLocalPath = "/etc/pam.d/sudo_local"
     public static let sudoTemplatePath = "/etc/pam.d/sudo_local.template"
+    public static let safePamReattachPath = "/Library/PAM/pam_reattach.so"
+    public static let pamReattachCandidates = [
+        "/Library/PAM/pam_reattach.so",
+        "/usr/local/lib/pam/pam_reattach.so",
+        "/opt/homebrew/lib/pam/pam_reattach.so",
+    ]
 
     public let metadata = SettingMetadata(
         id: "security.touchid-sudo",
         category: .security,
         title: "Enable update-safe Touch ID for sudo (/etc/pam.d/sudo_local)",
-        summary: "Configures macOS's native /etc/pam.d/sudo_local with pam_tid.so (survives OS upgrades).",
+        summary: "Configures macOS's native /etc/pam.d/sudo_local with pam_tid.so (survives OS upgrades; only wires pam_reattach.so when root-owned and non-writable).",
         profile: .standard,
         automation: .autoSudo,
         reversible: true
@@ -227,13 +245,123 @@ public struct TouchIDSudoRule: SettingRule {
 
     public init() {}
 
-    private func findPamReattach(fs: FileSystemProviding) -> String? {
-        for candidate in ["/opt/homebrew/lib/pam/pam_reattach.so", "/usr/local/lib/pam/pam_reattach.so"] {
-            if fs.fileExists(atPath: candidate) {
-                return candidate
+    /// Verifies that an absolute PAM module path, every ancestor directory along both the raw path
+    /// and its symlink-resolved destination, and the target regular file itself are owned by root (uid 0)
+    /// and not group/world-writable. Prevents local privilege escalation via user-owned Homebrew PAM modules.
+    public static func inspectPAMModulePath(_ rawPath: String, fs: FileSystemProviding) -> PAMModuleSafety {
+        let normalizedRaw = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+
+        func checkAncestorsAndLeaf(of path: String, isFinalResolved: Bool) -> PAMModuleSafety? {
+            let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            var current = ""
+            for (idx, comp) in comps.enumerated() {
+                current = current.isEmpty ? "/\(comp)" : "\(current)/\(comp)"
+                let isLeaf = (idx == comps.count - 1)
+                guard let st = fs.lstatInfo(atPath: current) else {
+                    return .missing(path: rawPath)
+                }
+                if !st.isRootOwned {
+                    return .unsafePermissions(
+                        path: rawPath,
+                        failingPath: current,
+                        reason: "owned by uid \(st.uid) (must be root / uid 0)"
+                    )
+                }
+                // Directories and regular files must not be group/world-writable; symlinks rely on parent dir + uid.
+                if (st.isDirectory || (isLeaf && isFinalResolved && st.isRegularFile)) && st.isGroupOrWorldWritable {
+                    return .unsafePermissions(
+                        path: rawPath,
+                        failingPath: current,
+                        reason: "mode \(String(format: "%04o", st.mode & 0o777)) is group/world-writable (must clear g+w and o+w)"
+                    )
+                }
+                if isLeaf && isFinalResolved && !st.isRegularFile {
+                    return .unsafePermissions(
+                        path: rawPath,
+                        failingPath: current,
+                        reason: "target is not a regular file"
+                    )
+                }
+            }
+            return nil
+        }
+
+        if let failure = checkAncestorsAndLeaf(of: normalizedRaw, isFinalResolved: false) {
+            return failure
+        }
+
+        let resolved = RuleHelpers.resolveDestinationPath(atPath: normalizedRaw, fs: fs)
+        if let failure = checkAncestorsAndLeaf(of: resolved, isFinalResolved: true) {
+            return failure
+        }
+
+        guard let finalStat = fs.statInfo(atPath: resolved) else {
+            return .missing(path: rawPath)
+        }
+        if !finalStat.isRegularFile {
+            return .unsafePermissions(path: rawPath, failingPath: resolved, reason: "target is not a regular file")
+        }
+        if !finalStat.isRootOwned {
+            return .unsafePermissions(path: rawPath, failingPath: resolved, reason: "owned by uid \(finalStat.uid) (must be root / uid 0)")
+        }
+        if finalStat.isGroupOrWorldWritable {
+            return .unsafePermissions(path: rawPath, failingPath: resolved, reason: "mode \(String(format: "%04o", finalStat.mode & 0o777)) is group/world-writable")
+        }
+        return .safe(resolvedPath: resolved)
+    }
+
+    /// Extracts explicit absolute PAM module paths (e.g. `/opt/homebrew/lib/pam/pam_reattach.so`)
+    /// from active non-comment lines in a PAM config file.
+    public static func extractReferencedAbsolutePAMPaths(from content: String) -> [String] {
+        var paths: [String] = []
+        for rawLine in content.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard tokens.count >= 3 else { continue }
+            // Skip facility (tokens[0]) and control (either a single keyword or `[...]` block).
+            var idx = 1
+            if tokens[idx].hasPrefix("[") {
+                while idx < tokens.count && !tokens[idx].hasSuffix("]") {
+                    idx += 1
+                }
+                idx += 1
+            } else {
+                idx += 1
+            }
+            if idx < tokens.count {
+                let moduleToken = tokens[idx]
+                if moduleToken.hasPrefix("/") {
+                    paths.append(moduleToken)
+                }
             }
         }
-        return nil
+        return paths
+    }
+
+    public static func discoverPamReattach(fs: FileSystemProviding) -> PamReattachDiscovery {
+        var firstUnsafe: (path: String, failingPath: String, reason: String)? = nil
+        for candidate in pamReattachCandidates {
+            guard fs.fileExists(atPath: candidate) || fs.isSymlink(atPath: candidate) else { continue }
+            switch inspectPAMModulePath(candidate, fs: fs) {
+            case .safe:
+                return .safe(path: candidate)
+            case .missing:
+                continue
+            case .unsafePermissions(let path, let failing, let reason):
+                if firstUnsafe == nil {
+                    firstUnsafe = (path, failing, reason)
+                }
+            }
+        }
+        if let u = firstUnsafe {
+            return .unsafe(path: u.path, failingPath: u.failingPath, reason: u.reason)
+        }
+        return .none
+    }
+
+    private static func safeInstallHint(sourcePath: String) -> String {
+        "sudo install -d -m 0755 -o root -g wheel /Library/PAM && sudo install -m 0444 -o root -g wheel \"\(sourcePath)\" \(safePamReattachPath)"
     }
 
     public func audit(context: SettingContext) -> AuditReportItem {
@@ -243,25 +371,69 @@ public struct TouchIDSudoRule: SettingRule {
                let t = $0.trimmingCharacters(in: .whitespaces)
                return !t.hasPrefix("#") && t.contains("pam_tid.so")
            }) {
+            // Audit every explicit absolute PAM module path referenced by sudo_local (e.g. pam_reattach.so).
+            var pamHazards: [String] = []
+            for modPath in Self.extractReferencedAbsolutePAMPaths(from: content) {
+                switch Self.inspectPAMModulePath(modPath, fs: context.fs) {
+                case .safe:
+                    break
+                case .missing:
+                    pamHazards.append("Missing PAM module '\(modPath)' (broken reference; remove line from \(Self.sudoLocalPath) or reinstall)")
+                case .unsafePermissions(_, let failing, let reason):
+                    pamHazards.append("Unsafe PAM module '\(modPath)' — '\(failing)' is \(reason); any user-space process or agent can overwrite it to escalate to root on the next sudo")
+                }
+            }
+            if !pamHazards.isEmpty {
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "Touch ID is active in \(Self.sudoLocalPath), but \(pamHazards.count) referenced PAM module hazard(s) were detected.",
+                    remediation: "Remove user-writable or missing module paths from \(Self.sudoLocalPath); if using pam-reattach for tmux, install a root-owned copy at \(Self.safePamReattachPath) (`\(Self.safeInstallHint(sourcePath: "/opt/homebrew/lib/pam/pam_reattach.so"))`) and point sudo_local there.",
+                    suggestedItems: pamHazards
+                )
+            }
+
             let hasReattachLine = content.components(separatedBy: .newlines).contains(where: {
                 let t = $0.trimmingCharacters(in: .whitespaces)
                 return !t.hasPrefix("#") && t.contains("pam_reattach.so")
             })
             if hasTmux && !hasReattachLine {
-                return AuditReportItem(
-                    metadata: metadata,
-                    status: .configured,
-                    detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux detected — install `brew install pam-reattach` if you also want Touch ID inside tmux."
-                )
+                switch Self.discoverPamReattach(fs: context.fs) {
+                case .unsafe(let path, _, _):
+                    return AuditReportItem(
+                        metadata: metadata,
+                        status: .configured,
+                        detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Note: tmux + Homebrew `pam_reattach.so` detected at \(path), which is user-owned and intentionally not auto-wired into root PAM; install a root-owned copy at \(Self.safePamReattachPath) if you want Touch ID inside tmux."
+                    )
+                case .safe(let path):
+                    return AuditReportItem(
+                        metadata: metadata,
+                        status: .configured,
+                        detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux + root-owned \(path) detected (add `auth optional \(path)` above `pam_tid.so` for Touch ID inside tmux)."
+                    )
+                case .none:
+                    return AuditReportItem(
+                        metadata: metadata,
+                        status: .configured,
+                        detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux detected — for Touch ID inside tmux, install `pam-reattach` and copy it to root-owned \(Self.safePamReattachPath)."
+                    )
+                }
             }
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local.")
         }
         guard context.fs.fileExists(atPath: Self.sudoTemplatePath) else {
             return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "/etc/pam.d/sudo_local.template not found (requires macOS Sonoma 14+).")
         }
-        let tmuxTip = hasTmux && findPamReattach(fs: context.fs) == nil
-            ? " (tmux detected: install `brew install pam-reattach` for Touch ID inside tmux)"
-            : ""
+        let reattachDiscovery = Self.discoverPamReattach(fs: context.fs)
+        let tmuxTip: String
+        switch reattachDiscovery {
+        case .safe(let path):
+            tmuxTip = " (will include verified root-owned \(path) for tmux)"
+        case .unsafe(let path, _, let reason):
+            tmuxTip = " (skipping user-writable \(path) [\(reason)] to prevent privilege escalation; install a root-owned copy at \(Self.safePamReattachPath) for tmux Touch ID)"
+        case .none:
+            tmuxTip = hasTmux ? " (tmux detected: install `pam-reattach` into root-owned \(Self.safePamReattachPath) for Touch ID inside tmux)" : ""
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -275,16 +447,38 @@ public struct TouchIDSudoRule: SettingRule {
         if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
         }
+        if auditItem.status == .warning {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .warning,
+                detail: auditItem.detail,
+                suggestedItems: auditItem.suggestedItems
+            )
+        }
         if auditItem.status == .notApplicable {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
         }
-        let pamReattach = findPamReattach(fs: context.fs)
+        let reattachDiscovery = Self.discoverPamReattach(fs: context.fs)
+        let safePamReattach: String?
+        let unsafeReattachNote: String
+        switch reattachDiscovery {
+        case .safe(let path):
+            safePamReattach = path
+            unsafeReattachNote = ""
+        case .unsafe(let path, let failing, let reason):
+            safePamReattach = nil
+            unsafeReattachNote = " Note: skipped referencing \(path) in root PAM because '\(failing)' is \(reason) (local root-escalation risk). To enable tmux Touch ID safely, verify the binary and run `\(Self.safeInstallHint(sourcePath: path))`."
+        case .none:
+            safePamReattach = nil
+            unsafeReattachNote = ""
+        }
         let cmd = "sudo install -m 0444 -o root -g wheel <private-tmp> /etc/pam.d/sudo_local"
         guard context.allowSudo else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         if dryRun {
-            let reattachNote = pamReattach != nil ? " (including detected pam_reattach.so for tmux)" : ""
+            let reattachNote = safePamReattach.map { " (including verified root-owned \($0) for tmux)" } ?? unsafeReattachNote
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
@@ -315,7 +509,7 @@ public struct TouchIDSudoRule: SettingRule {
                 payload["backupSHA256"] = RuleHelpers.sha256Hex(of: rawData)
             }
             var pamLines = ["# sudo_local: managed by devmac (survives macOS updates)"]
-            if let reattachPath = pamReattach {
+            if let reattachPath = safePamReattach {
                 pamLines.append("auth       optional       \(reattachPath)")
             }
             pamLines.append("auth       sufficient     pam_tid.so")
@@ -334,9 +528,16 @@ public struct TouchIDSudoRule: SettingRule {
                 summary: "Restore /etc/pam.d/sudo_local",
                 payload: payload
             ))
-            let tmuxNote = (context.runner.which("tmux") != nil && pamReattach == nil)
-                ? " Tip: install `brew install pam-reattach` if you also want Touch ID inside tmux."
-                : (pamReattach != nil ? " (with pam_reattach.so for tmux)" : "")
+            let tmuxNote: String
+            if let reattachPath = safePamReattach {
+                tmuxNote = " (with verified root-owned \(reattachPath) for tmux)"
+            } else if !unsafeReattachNote.isEmpty {
+                tmuxNote = unsafeReattachNote
+            } else if context.runner.which("tmux") != nil {
+                tmuxNote = " Tip: for Touch ID inside tmux, install `pam-reattach` into root-owned \(Self.safePamReattachPath)."
+            } else {
+                tmuxNote = ""
+            }
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled Touch ID for sudo in /etc/pam.d/sudo_local.\(tmuxNote)", commands: [cmd])
         } catch {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)

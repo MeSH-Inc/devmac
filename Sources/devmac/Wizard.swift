@@ -263,6 +263,15 @@ enum InteractiveWizard {
             enabledModules: enabledModules
         )
 
+        let lock: DevMacProcessLock
+        do {
+            lock = try DevMacProcessLock.acquire(atPath: DevMacProcessLock.defaultLockPath(fs: fs), command: "wizard")
+        } catch {
+            fputs("Error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        defer { lock.release() }
+
         do {
             let result = try DevMacEngine.apply(context: liveContext, dryRun: false, saveManifest: saveManifest)
             TerminalUI.printApply(result, hardware: hardware)

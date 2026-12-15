@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CoreFoundation
 
 public struct CommandResult: Sendable, Equatable {
     public let exitCode: Int32
@@ -27,6 +28,10 @@ public protocol CommandRunner: Sendable {
     /// so password / Touch ID prompts are never swallowed behind captured pipes.
     func authenticateSudoInteractively() -> Bool
 
+    /// Returns true when macOS MDM / Managed Preferences forces `key` in `domain`
+    /// (`CFPreferencesAppValueIsForced`), preventing local `defaults write` overrides.
+    func isPreferenceForced(domain: String, key: String) -> Bool
+
     var isRoot: Bool { get }
 }
 
@@ -37,6 +42,27 @@ public extension CommandRunner {
 
     func authenticateSudoInteractively() -> Bool {
         true
+    }
+
+    func isPreferenceForced(domain: String, key: String) -> Bool {
+        false
+    }
+
+    static func normalizePreferenceDomain(_ domain: String) -> String {
+        let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "-g" || trimmed == "Apple Global Domain" || trimmed == "NSGlobalDomain" {
+            return "NSGlobalDomain"
+        }
+        var normalized = trimmed
+        for prefix in ["/Library/Preferences/", "~/Library/Preferences/"] {
+            if normalized.hasPrefix(prefix) {
+                normalized = String(normalized.dropFirst(prefix.count))
+            }
+        }
+        if normalized.hasSuffix(".plist") {
+            normalized = String(normalized.dropLast(".plist".count))
+        }
+        return normalized
     }
 
     func runSudo(_ executable: String, _ arguments: [String] = []) -> CommandResult {
@@ -59,6 +85,14 @@ public final class LiveCommandRunner: CommandRunner, @unchecked Sendable {
 
     public var isRoot: Bool {
         geteuid() == 0
+    }
+
+    public func isPreferenceForced(domain: String, key: String) -> Bool {
+        let normalized = Self.normalizePreferenceDomain(domain)
+        let appID: CFString = (normalized == "NSGlobalDomain")
+            ? kCFPreferencesAnyApplication
+            : (normalized as CFString)
+        return CFPreferencesAppValueIsForced(key as CFString, appID)
     }
 
     public func authenticateSudoInteractively() -> Bool {

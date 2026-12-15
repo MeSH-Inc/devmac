@@ -191,6 +191,18 @@ public struct DisableDSStoreRule: SettingRule {
         if netOn && usbOn {
             return AuditReportItem(metadata: metadata, status: .configured, detail: ".DS_Store creation disabled for USB and network volumes.")
         }
+        var pendingPairs: [(domain: String, key: String)] = []
+        if !netOn { pendingPairs.append(("com.apple.desktopservices", "DSDontWriteNetworkStores")) }
+        if !usbOn { pendingPairs.append(("com.apple.desktopservices", "DSDontWriteUSBStores")) }
+        let mdmForced = RuleHelpers.mdmManagedKeys(pendingPairs, runner: context.runner)
+        if !mdmForced.isEmpty && mdmForced.count == pendingPairs.count {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Enforced by MDM profile (\(mdmForced.joined(separator: ", "))); cannot be overridden locally.",
+                remediation: "Skip this rule with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -200,26 +212,33 @@ public struct DisableDSStoreRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
-        let cmds = [
-            "defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true",
-            "defaults write com.apple.desktopservices DSDontWriteUSBStores -bool true",
-        ]
-        let r1 = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "com.apple.desktopservices", key: "DSDontWriteNetworkStores", value: true, context: context, dryRun: dryRun, records: &records)
-        guard r1.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
-        let r2 = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "com.apple.desktopservices", key: "DSDontWriteUSBStores", value: true, context: context, dryRun: dryRun, records: &records)
-        guard r2.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
+        var cmds: [String] = []
+        let keys = ["DSDontWriteNetworkStores", "DSDontWriteUSBStores"]
+        var skippedMDM: [String] = []
+        for key in keys {
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.desktopservices", key: key, runner: context.runner) {
+                skippedMDM.append(key)
+                continue
+            }
+            cmds.append("defaults write com.apple.desktopservices \(key) -bool true")
+            let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "com.apple.desktopservices", key: key, value: true, context: context, dryRun: dryRun, records: &records)
+            guard res.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+            }
         }
+        let mdmNote = skippedMDM.isEmpty ? "" : " (skipped MDM-managed: \(skippedMDM.joined(separator: ", ")))"
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: dryRun ? .wouldApply : .applied,
-            detail: dryRun ? "Would disable .DS_Store on USB and network volumes." : "Disabled .DS_Store creation on USB and network volumes.",
+            detail: dryRun ? "Would disable .DS_Store on USB and network volumes\(mdmNote)." : "Disabled .DS_Store creation on USB and network volumes\(mdmNote).",
             commands: cmds
         )
     }

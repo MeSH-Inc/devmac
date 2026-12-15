@@ -420,6 +420,14 @@ public struct CrashReporterDialogRule: SettingRule {
         if cur?.lowercased() == "none" {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "CrashReporter DialogType is set to none.")
         }
+        if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.CrashReporter", key: "DialogType", runner: context.runner) {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "com.apple.CrashReporter.DialogType is enforced by a macOS MDM / Managed Preferences profile and cannot be overridden locally.",
+                remediation: "Skip this rule with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -429,8 +437,12 @@ public struct CrashReporterDialogRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         let res = RuleHelpers.writeDefaultString(
             ruleID: metadata.id,
@@ -472,22 +484,54 @@ public struct AppNapDisableRule: SettingRule {
             .filter { $0.kind == .terminal || $0.kind == .ide }
     }
 
+    private func candidateProcessNames(for app: DetectedApp) -> [String] {
+        let appStem = URL(fileURLWithPath: app.appPath).deletingPathExtension().lastPathComponent
+        var names = [appStem, app.name]
+        switch app.bundleID {
+        case "com.googlecode.iterm2": names.append("iTerm2")
+        case "com.microsoft.VSCode": names.append(contentsOf: ["Code", "Electron"])
+        case "com.todesktop.230313mzl4w4u92": names.append("Cursor")
+        case "com.exafunction.windsurf": names.append("Windsurf")
+        case "com.mitchellh.ghostty": names.append("ghostty")
+        case "com.github.wez.wezterm": names.append("wezterm-gui")
+        case "net.kovidgoyal.kitty": names.append("kitty")
+        case "dev.zed.Zed": names.append("zed")
+        default: break
+        }
+        return names
+    }
+
     public func audit(context: SettingContext) -> AuditReportItem {
         let apps = targetApps(context: context)
         var missing: [String] = []
+        var mdmForced: [String] = []
         for app in apps {
             let cur = RuleHelpers.readDefault(domain: app.bundleID, key: "NSAppSleepDisabled", runner: context.runner)
             if cur != "1" && cur?.lowercased() != "true" {
-                missing.append("\(app.name) (\(app.bundleID))")
+                if RuleHelpers.isPreferenceManagedByMDM(domain: app.bundleID, key: "NSAppSleepDisabled", runner: context.runner) {
+                    mdmForced.append("\(app.name) (\(app.bundleID))")
+                } else {
+                    missing.append("\(app.name) (\(app.bundleID))")
+                }
             }
         }
-        if missing.isEmpty {
+        if missing.isEmpty && mdmForced.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "App Nap is disabled across all \(apps.count) detected terminals/IDEs.")
         }
+        if missing.isEmpty && !mdmForced.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "App Nap setting is enforced by an MDM profile for \(mdmForced.count) app(s) and cannot be overridden locally.",
+                remediation: "Skip this rule with `--skip \(metadata.id)` or adjust via MDM.",
+                suggestedItems: mdmForced
+            )
+        }
+        let mdmNote = mdmForced.isEmpty ? "" : " (\(mdmForced.count) additional app(s) enforced by MDM)"
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "App Nap is still enabled on \(missing.count) detected app(s).",
+            detail: "App Nap is still enabled on \(missing.count) detected app(s)\(mdmNote).",
             remediation: "Set NSAppSleepDisabled=true for each detected terminal/IDE.",
             suggestedItems: missing
         )
@@ -496,17 +540,37 @@ public struct AppNapDisableRule: SettingRule {
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
         let apps = targetApps(context: context)
         var pending: [DetectedApp] = []
+        var mdmForced: [String] = []
         for app in apps {
             let cur = RuleHelpers.readDefault(domain: app.bundleID, key: "NSAppSleepDisabled", runner: context.runner)
             if cur != "1" && cur?.lowercased() != "true" {
-                pending.append(app)
+                if RuleHelpers.isPreferenceManagedByMDM(domain: app.bundleID, key: "NSAppSleepDisabled", runner: context.runner) {
+                    mdmForced.append("\(app.name) (\(app.bundleID))")
+                } else {
+                    pending.append(app)
+                }
             }
         }
-        if pending.isEmpty {
+        if pending.isEmpty && mdmForced.isEmpty {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "App Nap already disabled on all detected terminals/IDEs.")
         }
+        if pending.isEmpty && !mdmForced.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .warning,
+                detail: "Skipped: NSAppSleepDisabled is enforced by an MDM profile for \(mdmForced.joined(separator: ", ")).",
+                suggestedItems: mdmForced
+            )
+        }
         var cmds: [String] = []
+        var runningToRestart: [String] = []
+        let allCandidateNames = pending.flatMap { candidateProcessNames(for: $0) }
+        let activeProcSet = Set(RuleHelpers.runningProcesses(matchingNames: allCandidateNames, runner: context.runner))
         for app in pending {
+            if candidateProcessNames(for: app).contains(where: { activeProcSet.contains($0) }) {
+                runningToRestart.append(app.name)
+            }
             cmds.append("defaults write \(app.bundleID) NSAppSleepDisabled -bool true")
             let res = RuleHelpers.writeDefaultBool(
                 ruleID: metadata.id,
@@ -521,11 +585,17 @@ public struct AppNapDisableRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "\(app.bundleID): \(res.stderr)")
             }
         }
+        let restartNote = runningToRestart.isEmpty
+            ? ""
+            : " Running app(s) detected (\(runningToRestart.joined(separator: ", "))) — restart them for App Nap disable to take effect."
+        let mdmNote = mdmForced.isEmpty ? "" : " (skipped \(mdmForced.count) MDM-managed app(s))"
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: dryRun ? .wouldApply : .applied,
-            detail: dryRun ? "Would disable App Nap on \(pending.count) terminal/IDE app(s)." : "Disabled App Nap on \(pending.count) terminal/IDE app(s).",
+            detail: (dryRun
+                ? "Would disable App Nap on \(pending.count) terminal/IDE app(s)\(mdmNote)."
+                : "Disabled App Nap on \(pending.count) terminal/IDE app(s)\(mdmNote).") + restartNote,
             commands: cmds,
             suggestedItems: pending.map { "\($0.name) (\($0.bundleID))" }
         )

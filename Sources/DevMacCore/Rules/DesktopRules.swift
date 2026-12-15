@@ -21,41 +21,60 @@ public struct DesktopFinderRule: SettingRule {
 
     public func audit(context: SettingContext) -> AuditReportItem {
         var missing: [String] = []
+        var mdmForced: [String] = []
         for s in specs {
             let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
             let expected = s.value ? ["1", "true"] : ["0", "false"]
             if cur == nil || !expected.contains(cur!.lowercased()) {
-                missing.append("\(s.domain).\(s.key)")
+                if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+                    mdmForced.append("\(s.domain).\(s.key)")
+                } else {
+                    missing.append("\(s.domain).\(s.key)")
+                }
             }
         }
-        if missing.isEmpty {
+        if missing.isEmpty && mdmForced.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Developer Finder visibility defaults configured.")
+        }
+        if missing.isEmpty && !mdmForced.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Finder defaults are enforced by an MDM profile (\(mdmForced.joined(separator: ", "))) and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Not yet set: \(missing.joined(separator: ", "))",
+            detail: "Not yet set: \(missing.joined(separator: ", "))" + (mdmForced.isEmpty ? "" : " (MDM-managed: \(mdmForced.joined(separator: ", ")))"),
             remediation: "Run `devmac apply --desktop-qol` (or `--only desktop.finder`)."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
         var cmds: [String] = []
-        for s in specs {
+        for s in specs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
             cmds.append("defaults write \(s.domain) \(s.key) -bool \(s.value)")
             let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr)
             }
         }
+        let finderRunning = !RuleHelpers.runningProcesses(matchingNames: ["Finder"], runner: context.runner).isEmpty
+        let finderNote = finderRunning ? " (Finder is running — run `killall Finder` for immediate effect)" : " (restart Finder for full effect)"
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: dryRun ? .wouldApply : .applied,
-            detail: dryRun ? "Would apply developer Finder defaults." : "Applied developer Finder defaults (restart Finder for full effect).",
+            detail: dryRun ? "Would apply developer Finder defaults." : "Applied developer Finder defaults\(finderNote).",
             commands: cmds
         )
     }
@@ -79,6 +98,14 @@ public struct DesktopKeyRepeatRule: SettingRule {
         if cur == "0" || cur?.lowercased() == "false" {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Editor key-repeat enabled (ApplePressAndHoldEnabled=false).")
         }
+        if RuleHelpers.isPreferenceManagedByMDM(domain: "NSGlobalDomain", key: "ApplePressAndHoldEnabled", runner: context.runner) {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "NSGlobalDomain.ApplePressAndHoldEnabled is enforced by an MDM profile and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -88,8 +115,12 @@ public struct DesktopKeyRepeatRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         let cmd = "defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool false"
         let res = RuleHelpers.writeDefaultBool(
@@ -142,39 +173,62 @@ public struct DesktopTypingRule: SettingRule {
 
     public func audit(context: SettingContext) -> AuditReportItem {
         var missing: [String] = []
+        var mdmForced: [String] = []
         for s in intSpecs {
             let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
-            if cur != "\(s.value)" { missing.append("\(s.key)=\(s.value)") }
+            if cur != "\(s.value)" {
+                if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+                    mdmForced.append("\(s.domain).\(s.key)")
+                } else {
+                    missing.append("\(s.key)=\(s.value)")
+                }
+            }
         }
         for s in boolSpecs {
             let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
             let expected = s.value ? ["1", "true"] : ["0", "false"]
             if cur == nil || !expected.contains(cur!.lowercased()) {
-                missing.append("\(s.key)=\(s.value)")
+                if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+                    mdmForced.append("\(s.domain).\(s.key)")
+                } else {
+                    missing.append("\(s.key)=\(s.value)")
+                }
             }
         }
-        if missing.isEmpty {
+        if missing.isEmpty && mdmForced.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Fast key repeat, anti-smart-text, and Full Keyboard Access configured.")
+        }
+        if missing.isEmpty && !mdmForced.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Typing defaults are enforced by an MDM profile (\(mdmForced.joined(separator: ", "))) and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Not yet set: \(missing.joined(separator: ", "))",
+            detail: "Not yet set: \(missing.joined(separator: ", "))" + (mdmForced.isEmpty ? "" : " (MDM-managed: \(mdmForced.joined(separator: ", ")))"),
             remediation: "Run `devmac apply --desktop-qol` (or `--only desktop.typing`)."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
         var cmds: [String] = []
-        for s in intSpecs {
+        for s in intSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
             cmds.append("defaults write \(s.domain) \(s.key) -int \(s.value)")
             let res = RuleHelpers.writeDefaultInt(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
         }
-        for s in boolSpecs {
+        for s in boolSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
             cmds.append("defaults write \(s.domain) \(s.key) -bool \(s.value)")
             let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
@@ -215,38 +269,64 @@ public struct DesktopSaveLocalRule: SettingRule {
 
     public func audit(context: SettingContext) -> AuditReportItem {
         var missing: [String] = []
+        var mdmForced: [String] = []
         for s in boolSpecs {
             let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
             let expected = s.value ? ["1", "true"] : ["0", "false"]
             if cur == nil || !expected.contains(cur!.lowercased()) {
-                missing.append("\(s.domain).\(s.key)")
+                if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+                    mdmForced.append("\(s.domain).\(s.key)")
+                } else {
+                    missing.append("\(s.domain).\(s.key)")
+                }
             }
         }
         if RuleHelpers.readDefault(domain: "com.apple.finder", key: "FXDefaultSearchScope", runner: context.runner) != "SCcf" {
-            missing.append("com.apple.finder.FXDefaultSearchScope=SCcf")
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.finder", key: "FXDefaultSearchScope", runner: context.runner) {
+                mdmForced.append("com.apple.finder.FXDefaultSearchScope")
+            } else {
+                missing.append("com.apple.finder.FXDefaultSearchScope=SCcf")
+            }
         }
         let screenshotsDir = context.fs.expandTilde("~/Screenshots")
         if RuleHelpers.readDefault(domain: "com.apple.screencapture", key: "location", runner: context.runner) != screenshotsDir {
-            missing.append("com.apple.screencapture.location=\(screenshotsDir)")
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.screencapture", key: "location", runner: context.runner) {
+                mdmForced.append("com.apple.screencapture.location")
+            } else {
+                missing.append("com.apple.screencapture.location=\(screenshotsDir)")
+            }
         }
-        if missing.isEmpty {
+        if missing.isEmpty && mdmForced.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Save-to-disk default, expanded panels, Finder search/sort polish, and ~/Screenshots configured.")
+        }
+        if missing.isEmpty && !mdmForced.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Save-local / Finder defaults are enforced by an MDM profile (\(mdmForced.joined(separator: ", "))) and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Pending: \(missing.prefix(5).joined(separator: ", "))" + (missing.count > 5 ? " (+\(missing.count - 5) more)" : ""),
+            detail: "Pending: \(missing.prefix(5).joined(separator: ", "))" + (missing.count > 5 ? " (+\(missing.count - 5) more)" : "") + (mdmForced.isEmpty ? "" : " (MDM-managed: \(mdmForced.count))"),
             remediation: "Run `devmac apply --desktop-qol` (or `--only desktop.save-local`)."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         let screenshotsDir = context.fs.expandTilde("~/Screenshots")
         var cmds: [String] = []
-        if !dryRun && !context.fs.isDirectory(atPath: screenshotsDir) {
+        let shotMDM = RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.screencapture", key: "location", runner: context.runner)
+        if !dryRun && !shotMDM && !context.fs.isDirectory(atPath: screenshotsDir) {
             do {
                 try context.fs.createDirectory(atPath: screenshotsDir)
                 records.append(RevertRecord(
@@ -259,24 +339,28 @@ public struct DesktopSaveLocalRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
             }
         }
-        for s in boolSpecs {
+        for s in boolSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
             cmds.append("defaults write \(s.domain) \(s.key) -bool \(s.value)")
             let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
         }
-        cmds.append("defaults write com.apple.finder FXDefaultSearchScope -string SCcf")
-        let rScope = RuleHelpers.writeDefaultString(ruleID: metadata.id, domain: "com.apple.finder", key: "FXDefaultSearchScope", value: "SCcf", context: context, dryRun: dryRun, records: &records)
-        if !rScope.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rScope.stderr) }
-
-        cmds.append("defaults write com.apple.screencapture location -string \"\(screenshotsDir)\"")
-        let rShot = RuleHelpers.writeDefaultString(ruleID: metadata.id, domain: "com.apple.screencapture", key: "location", value: screenshotsDir, context: context, dryRun: dryRun, records: &records)
-        if !rShot.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rShot.stderr) }
-
+        if !RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.finder", key: "FXDefaultSearchScope", runner: context.runner) {
+            cmds.append("defaults write com.apple.finder FXDefaultSearchScope -string SCcf")
+            let rScope = RuleHelpers.writeDefaultString(ruleID: metadata.id, domain: "com.apple.finder", key: "FXDefaultSearchScope", value: "SCcf", context: context, dryRun: dryRun, records: &records)
+            if !rScope.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rScope.stderr) }
+        }
+        if !shotMDM {
+            cmds.append("defaults write com.apple.screencapture location -string \"\(screenshotsDir)\"")
+            let rShot = RuleHelpers.writeDefaultString(ruleID: metadata.id, domain: "com.apple.screencapture", key: "location", value: screenshotsDir, context: context, dryRun: dryRun, records: &records)
+            if !rShot.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rShot.stderr) }
+        }
+        let finderRunning = !RuleHelpers.runningProcesses(matchingNames: ["Finder"], runner: context.runner).isEmpty
+        let finderNote = (!dryRun && finderRunning) ? " (Finder is running — run `killall Finder` for immediate effect)" : ""
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: dryRun ? .wouldApply : .applied,
-            detail: dryRun ? "Would apply save-local, Finder polish, and ~/Screenshots defaults." : "Applied save-local, Finder polish, and ~/Screenshots defaults.",
+            detail: dryRun ? "Would apply save-local, Finder polish, and ~/Screenshots defaults." : "Applied save-local, Finder polish, and ~/Screenshots defaults\(finderNote).",
             commands: cmds
         )
     }
@@ -303,46 +387,70 @@ public struct DesktopSnappyUIRule: SettingRule {
 
     public func audit(context: SettingContext) -> AuditReportItem {
         var missing: [String] = []
+        var mdmForced: [String] = []
         for s in floatSpecs {
             let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner).flatMap(Double.init)
             if cur == nil || abs(cur! - s.value) > 0.01 {
-                missing.append("\(s.domain).\(s.key)=\(s.value)")
+                if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+                    mdmForced.append("\(s.domain).\(s.key)")
+                } else {
+                    missing.append("\(s.domain).\(s.key)=\(s.value)")
+                }
             }
         }
         let drag = RuleHelpers.readDefault(domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", runner: context.runner)
         if drag != "1" && drag?.lowercased() != "true" {
-            missing.append("NSGlobalDomain.NSWindowShouldDragOnGesture=true")
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", runner: context.runner) {
+                mdmForced.append("NSGlobalDomain.NSWindowShouldDragOnGesture")
+            } else {
+                missing.append("NSGlobalDomain.NSWindowShouldDragOnGesture=true")
+            }
         }
-        if missing.isEmpty {
+        if missing.isEmpty && mdmForced.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Snappy Dock, Mission Control, and Ctrl+Cmd+Drag window gesture configured.")
+        }
+        if missing.isEmpty && !mdmForced.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Dock / UI defaults are enforced by an MDM profile (\(mdmForced.joined(separator: ", "))) and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Pending: \(missing.joined(separator: ", "))",
+            detail: "Pending: \(missing.joined(separator: ", "))" + (mdmForced.isEmpty ? "" : " (MDM-managed: \(mdmForced.joined(separator: ", ")))"),
             remediation: "Run `devmac apply --desktop-qol` (or `--only desktop.snappy-ui`)."
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
         }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
         var cmds: [String] = []
-        for s in floatSpecs {
+        for s in floatSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
             cmds.append("defaults write \(s.domain) \(s.key) -float \(String(format: "%g", s.value))")
             let res = RuleHelpers.writeDefaultFloat(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
         }
-        cmds.append("defaults write NSGlobalDomain NSWindowShouldDragOnGesture -bool true")
-        let rDrag = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", value: true, context: context, dryRun: dryRun, records: &records)
-        if !rDrag.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rDrag.stderr) }
-
+        if !RuleHelpers.isPreferenceManagedByMDM(domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", runner: context.runner) {
+            cmds.append("defaults write NSGlobalDomain NSWindowShouldDragOnGesture -bool true")
+            let rDrag = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", value: true, context: context, dryRun: dryRun, records: &records)
+            if !rDrag.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rDrag.stderr) }
+        }
+        let dockRunning = !RuleHelpers.runningProcesses(matchingNames: ["Dock"], runner: context.runner).isEmpty
+        let dockNote = dockRunning ? " (Dock is running — run `killall Dock` for immediate Dock effect)" : " (run `killall Dock` for immediate Dock effect)"
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: dryRun ? .wouldApply : .applied,
-            detail: dryRun ? "Would apply snappy Dock/Mission Control/window-drag defaults." : "Applied snappy UI defaults (run `killall Dock` for immediate Dock effect).",
+            detail: dryRun ? "Would apply snappy Dock/Mission Control/window-drag defaults." : "Applied snappy UI defaults\(dockNote).",
             commands: cmds
         )
     }

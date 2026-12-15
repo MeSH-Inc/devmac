@@ -2,6 +2,15 @@ import Foundation
 import Darwin
 import DevMacCore
 
+func acquireMutationLock(command: String, fs: FileSystemProviding) -> DevMacProcessLock? {
+    do {
+        return try DevMacProcessLock.acquire(atPath: DevMacProcessLock.defaultLockPath(fs: fs), command: command)
+    } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        return nil
+    }
+}
+
 func runMain() -> Int32 {
     let rawArgs = Array(CommandLine.arguments.dropFirst())
     let parsedInvocation: CLIInvocation
@@ -99,6 +108,19 @@ func runMain() -> Int32 {
             : nil
         let (allReceipts, receiptDecodeErrors) = ReceiptStore(fs: fs).listReceiptsWithErrors()
         let activeReceipts = allReceipts.filter { !$0.receipt.isReverted }
+        let plannedGPU = inv.enabledModules.contains(.localAI)
+            ? hardware.recommendedGPUWiredLimitMiB(overrideGiB: inv.gpuWiredLimitGiB)
+            : nil
+        let plannedGradle = inv.enabledModules.contains(.jvmMobile)
+            ? hardware.gradleHeapMiB(agentic: inv.profile.includes(.agentic))
+            : nil
+        let memBudget = HostMemoryBudget.inspect(
+            hardware: hardware,
+            fs: fs,
+            runner: runner,
+            plannedGPUWiredLimitMiB: plannedGPU,
+            plannedGradleHeapMiB: plannedGradle
+        )
 
         let snapshot = HostStatusSnapshot(
             hardware: hardware,
@@ -113,7 +135,8 @@ func runMain() -> Int32 {
             localSnapshotCount: snapCount,
             activeReceiptCount: activeReceipts.count,
             latestReceiptID: activeReceipts.first?.receipt.id,
-            receiptErrors: receiptDecodeErrors.map { "\($0.path): \($0.message)" }
+            receiptErrors: receiptDecodeErrors.map { "\($0.path): \($0.message)" },
+            memoryBudget: memBudget.consumers.isEmpty ? nil : memBudget
         )
         if inv.jsonOutput {
             TerminalUI.printJSON(snapshot)
@@ -165,6 +188,12 @@ func runMain() -> Int32 {
             }
             return st.stateWarning == nil ? 0 : 1
         case "pause":
+            var lock: DevMacProcessLock? = nil
+            if !parsedInvocation.dryRun {
+                guard let acquired = acquireMutationLock(command: "ext pause", fs: fs) else { return 1 }
+                lock = acquired
+            }
+            defer { lock?.release() }
             do {
                 let res = try ExternalOffloadManager.pause(
                     fs: fs,
@@ -184,6 +213,12 @@ func runMain() -> Int32 {
                 return 1
             }
         case "resume":
+            var lock: DevMacProcessLock? = nil
+            if !parsedInvocation.dryRun {
+                guard let acquired = acquireMutationLock(command: "ext resume", fs: fs) else { return 1 }
+                lock = acquired
+            }
+            defer { lock?.release() }
             do {
                 let res = try ExternalOffloadManager.resume(fs: fs, runner: runner, dryRun: parsedInvocation.dryRun)
                 if parsedInvocation.jsonOutput {
@@ -213,6 +248,12 @@ func runMain() -> Int32 {
     case .gc:
         // Safe default: bare `devmac gc` runs in dry-run mode unless `--apply` is explicitly passed.
         let isDryRun = parsedInvocation.dryRun || !parsedInvocation.explicitApply
+        var lock: DevMacProcessLock? = nil
+        if !isDryRun {
+            guard let acquired = acquireMutationLock(command: "gc", fs: fs) else { return 1 }
+            lock = acquired
+        }
+        defer { lock?.release() }
         let summary = StorageGCManager.run(fs: fs, runner: runner, dryRun: isDryRun, includeExtended: parsedInvocation.gcIncludeExtended)
         if parsedInvocation.jsonOutput {
             TerminalUI.printJSON(summary)
@@ -241,6 +282,8 @@ func runMain() -> Int32 {
                 print("Dry-run: would clear all acknowledged manual GUI checks.")
                 return 0
             }
+            guard let lock = acquireMutationLock(command: "ack --clear", fs: fs) else { return 1 }
+            defer { lock.release() }
             do {
                 try store.clear()
                 print("Cleared all acknowledged manual GUI checks.")
@@ -271,6 +314,8 @@ func runMain() -> Int32 {
             print("Dry-run: would acknowledge \(parsedInvocation.positionalArgs.joined(separator: ", ")).")
             return 0
         }
+        guard let lock = acquireMutationLock(command: "ack", fs: fs) else { return 1 }
+        defer { lock.release() }
         do {
             let updated = try store.acknowledge(parsedInvocation.positionalArgs)
             print("Acknowledged \(parsedInvocation.positionalArgs.count) rule(s). Total acknowledged: \(updated.count).")
@@ -403,6 +448,13 @@ func runMain() -> Int32 {
             }
         }
 
+        var lock: DevMacProcessLock? = nil
+        if !inv.dryRun {
+            guard let acquired = acquireMutationLock(command: "apply", fs: fs) else { return 1 }
+            lock = acquired
+        }
+        defer { lock?.release() }
+
         do {
             let summary = try DevMacEngine.apply(
                 context: context,
@@ -424,6 +476,12 @@ func runMain() -> Int32 {
         }
 
     case .revert:
+        var lock: DevMacProcessLock? = nil
+        if !parsedInvocation.dryRun {
+            guard let acquired = acquireMutationLock(command: parsedInvocation.revertAll ? "revert --all" : "revert", fs: fs) else { return 1 }
+            lock = acquired
+        }
+        defer { lock?.release() }
         let store = ReceiptStore(fs: fs)
         if parsedInvocation.revertAll {
             let (allReceipts, receiptErrors) = store.listReceiptsWithErrors()
@@ -579,27 +637,67 @@ func runMain() -> Int32 {
 
     case .unquarantine:
         guard !parsedInvocation.positionalArgs.isEmpty else {
-            fputs("Usage: devmac unquarantine <path> [path...]\n", stderr)
+            fputs("Usage: devmac unquarantine [--dry-run] [--yes] <path> [path...]\n", stderr)
             return 2
         }
         var exitCode: Int32 = 0
         for rawPath in parsedInvocation.positionalArgs {
-            let path = fs.expandTilde(rawPath)
-            guard fs.fileExists(atPath: path) else {
+            let canonical: String
+            switch UnquarantineGuard.validatePath(rawPath, fs: fs) {
+            case .rejectedBroadPath(_, let reason):
+                fputs("Error: \(reason)\n", stderr)
+                exitCode = 2
+                continue
+            case .notFound(let path):
                 fputs("Path not found: \(path)\n", stderr)
-                exitCode = 1
+                if exitCode == 0 { exitCode = 1 }
                 continue
+            case .allowed(let resolved):
+                canonical = resolved
             }
+
+            let inspection = UnquarantineGuard.inspect(inputPath: rawPath, canonicalPath: canonical, fs: fs, runner: runner)
+            let sigNote = "[\(inspection.signature.summary)]"
+
             if parsedInvocation.dryRun {
-                print("Dry-run: would remove com.apple.quarantine recursively from \(path)")
+                if !inspection.hasQuarantineAttribute {
+                    print("Dry-run: no com.apple.quarantine attribute found on \(canonical) \(sigNote)")
+                } else if inspection.signature.requiresExplicitConfirmation {
+                    print("Dry-run: would require confirmation before removing com.apple.quarantine from \(canonical) \(sigNote)")
+                } else {
+                    print("Dry-run: would remove com.apple.quarantine recursively from \(canonical) \(sigNote)")
+                }
                 continue
             }
-            let res = runner.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", path])
+
+            if !inspection.hasQuarantineAttribute {
+                print("No com.apple.quarantine attribute found on \(canonical) \(sigNote)")
+                continue
+            }
+
+            if inspection.signature.requiresExplicitConfirmation && !parsedInvocation.assumeYes {
+                if isatty(STDIN_FILENO) != 0 {
+                    print("\(TerminalUI.yellow("Warning:")) \(canonical) is \(inspection.signature.summary).")
+                    print("Remove com.apple.quarantine anyway? \(TerminalUI.dim("(y/N)")): ", terminator: "")
+                    fflush(stdout)
+                    let ans = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    guard ans == "y" || ans == "yes" else {
+                        print("Skipped \(canonical).")
+                        continue
+                    }
+                } else {
+                    fputs("Error: Refusing to remove com.apple.quarantine from '\(canonical)' (\(inspection.signature.summary)) without confirmation. Inspect the binary and pass `--yes` if trusted.\n", stderr)
+                    exitCode = 2
+                    continue
+                }
+            }
+
+            let res = runner.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", canonical])
             if res.succeeded {
-                print("Removed com.apple.quarantine from \(path)")
+                print("Removed com.apple.quarantine from \(canonical) \(sigNote)")
             } else {
-                fputs("Failed on \(path): \(res.stderr)\n", stderr)
-                exitCode = 1
+                fputs("Failed on \(canonical): \(res.stderr)\n", stderr)
+                if exitCode == 0 { exitCode = 1 }
             }
         }
         return exitCode

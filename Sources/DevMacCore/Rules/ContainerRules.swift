@@ -194,6 +194,24 @@ public struct ContainerRuntimeAuditRule: SettingRule {
             warnings.append("Both Podman and \(hasOrbStack ? "OrbStack" : "Docker Desktop") are installed — verify which daemon `DOCKER_HOST` targets")
         }
 
+        // Cross-module host RAM budget check (Docker/Colima/Podman VM RAM + GPU wired cap + Gradle heap)
+        let plannedGPU = context.enabledModules.contains(.localAI)
+            ? context.hardware.recommendedGPUWiredLimitMiB(overrideGiB: context.gpuWiredLimitGiB)
+            : nil
+        let plannedGradle = context.enabledModules.contains(.jvmMobile)
+            ? context.hardware.gradleHeapMiB(agentic: context.profile.includes(.agentic))
+            : nil
+        let memBudget = HostMemoryBudget.inspect(
+            hardware: context.hardware,
+            fs: context.fs,
+            runner: context.runner,
+            plannedGPUWiredLimitMiB: plannedGPU,
+            plannedGradleHeapMiB: plannedGradle
+        )
+        if let budgetWarn = memBudget.warningSummary {
+            warnings.append(budgetWarn)
+        }
+
         if warnings.isEmpty {
             return AuditReportItem(
                 metadata: metadata,

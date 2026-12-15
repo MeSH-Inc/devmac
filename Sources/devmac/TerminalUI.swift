@@ -16,6 +16,7 @@ struct HostStatusSnapshot: Codable, Sendable {
     let activeReceiptCount: Int
     let latestReceiptID: String?
     let receiptErrors: [String]
+    let memoryBudget: HostMemoryBudgetReport?
 }
 
 enum TerminalUI {
@@ -155,6 +156,9 @@ enum TerminalUI {
         if !snap.receiptErrors.isEmpty {
             print("  \(red("Corrupt:"))    \(red("\(snap.receiptErrors.count) unreadable receipt(s) — run `devmac receipts` to inspect"))")
         }
+        if let budget = snap.memoryBudget, budget.isOvercommitted, let warn = budget.warningSummary {
+            print("  \(magenta("RAM Budget:")) \(magenta(warn))")
+        }
 
         // Actionable next-step hints (omitted when the Mac is completely healthy & synced).
         var nextSteps: [String] = []
@@ -176,6 +180,9 @@ enum TerminalUI {
         }
         if !snap.receiptErrors.isEmpty {
             nextSteps.append("Inspect unreadable receipt(s) with `devmac receipts`")
+        }
+        if let budget = snap.memoryBudget, budget.isOvercommitted {
+            nextSteps.append("Cross-module RAM budget is tight: lower `--gpu-wired-gb` or container VM / Gradle memory caps")
         }
         if snap.manifestPath == nil {
             nextSteps.append("No host manifest saved yet: run `devmac wizard` or `devmac apply`")

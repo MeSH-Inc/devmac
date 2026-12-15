@@ -21,6 +21,8 @@ public struct StorageGCAgentRule: SettingRule {
 
     public init() {}
 
+    public static let maxLogBytes: Int = 1_048_576 // 1 MiB single-backup rotation cap
+
     public static func renderGCScript(logPath: String) -> String {
         let logLit = RuleHelpers.shellSingleQuoted(logPath)
         return """
@@ -29,13 +31,42 @@ public struct StorageGCAgentRule: SettingRule {
         # (Never deletes brew formulas, simulator devices, or source trees)
         set -u
         export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+        # Load managed devmac env so offloaded UV_CACHE_DIR (external APFS or ~/DevBuild.noindex) is respected.
+        if [ -f "$HOME/.config/devmac/env.zsh" ]; then
+          . "$HOME/.config/devmac/env.zsh" 2>/dev/null || true
+        elif [ -f "$HOME/.config/devmac/env.sh" ]; then
+          . "$HOME/.config/devmac/env.sh" 2>/dev/null || true
+        elif [ -f "$HOME/.config/fish/conf.d/devmac.fish" ] && command -v fish >/dev/null 2>&1; then
+          _devmac_uv="$(fish -c 'source "$HOME/.config/fish/conf.d/devmac.fish" 2>/dev/null; printf "%s" "$UV_CACHE_DIR"' 2>/dev/null || true)"
+          [ -n "$_devmac_uv" ] && export UV_CACHE_DIR="$_devmac_uv"
+          unset _devmac_uv
+        fi
         LOG_FILE=\(logLit)
         mkdir -p "$(dirname "$LOG_FILE")"
+        # Rotate log at 1 MiB (single backup) so gc.log never grows unbounded.
+        if [ -f "$LOG_FILE" ]; then
+          LOG_SIZE="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]')"
+          if [ -n "$LOG_SIZE" ] && [ "$LOG_SIZE" -ge \(maxLogBytes) ] 2>/dev/null; then
+            mv -f "$LOG_FILE" "${LOG_FILE}.1"
+          fi
+        fi
         RC=0
         {
           echo "=== devmac storage-gc run $(date -u '+%Y-%m-%dT%H:%M:%SZ') ==="
-          if command -v uv >/dev/null 2>&1; then uv cache prune || RC=1; fi
-          if command -v pnpm >/dev/null 2>&1; then pnpm store prune || RC=1; fi
+          if command -v uv >/dev/null 2>&1; then
+            if /usr/bin/pgrep -x uv >/dev/null 2>&1; then
+              echo "Skipped uv cache prune: active uv process detected"
+            else
+              uv cache prune || RC=1
+            fi
+          fi
+          if command -v pnpm >/dev/null 2>&1; then
+            if /usr/bin/pgrep -x pnpm >/dev/null 2>&1; then
+              echo "Skipped pnpm store prune: active pnpm process detected"
+            else
+              pnpm store prune || RC=1
+            fi
+          fi
           echo "=== done (rc=$RC) ==="
         } >> "$LOG_FILE" 2>&1
         exit "$RC"
@@ -401,11 +432,24 @@ public enum StorageGCManager {
         let logPath = fs.expandTilde(StorageGCAgentRule.logRelPath)
         var tasks: [GCTaskResult] = []
 
-        func handle(name: String, binary: String, args: [String], extraCheck: Bool = true) {
+        let activeProcs = Set(RuleHelpers.runningProcesses(matchingNames: ["uv", "pnpm", "brew"], runner: runner))
+
+        func handle(name: String, binary: String, args: [String], conflictProcess: String? = nil, extraCheck: Bool = true) {
             guard extraCheck, let binPath = runner.which(binary) else { return }
             let cmdStr = ([binary] + args).joined(separator: " ")
+            let busy = conflictProcess.map { activeProcs.contains($0) } ?? false
             if dryRun {
-                tasks.append(GCTaskResult(name: name, command: cmdStr, status: "would-run", detail: "Ready (pass `--apply` to run)."))
+                let busyNote = busy ? " Note: active `\(conflictProcess!)` process detected — live run will skip until idle." : ""
+                tasks.append(GCTaskResult(name: name, command: cmdStr, status: "would-run", detail: "Ready (pass `--apply` to run).\(busyNote)"))
+                return
+            }
+            if busy {
+                tasks.append(GCTaskResult(
+                    name: name,
+                    command: cmdStr,
+                    status: "skipped",
+                    detail: "Skipped while active `\(conflictProcess!)` process is running; re-run when idle."
+                ))
                 return
             }
             // Cache pruning can legitimately take minutes on large stores; never kill at the 15s default timeout.
@@ -421,12 +465,12 @@ public enum StorageGCManager {
         }
 
         // Strictly disposable cache pruners (safe for unattended/default GC)
-        handle(name: "uv Python cache", binary: "uv", args: ["cache", "prune"])
-        handle(name: "pnpm store unreferenced packages", binary: "pnpm", args: ["store", "prune"])
+        handle(name: "uv Python cache", binary: "uv", args: ["cache", "prune"], conflictProcess: "uv")
+        handle(name: "pnpm store unreferenced packages", binary: "pnpm", args: ["store", "prune"], conflictProcess: "pnpm")
 
         // Extended operations (removes outdated Homebrew formula versions / unavailable simulator device state) — explicit opt-in only!
         if includeExtended {
-            handle(name: "Homebrew cleanup (outdated formulas & >14d downloads)", binary: "brew", args: ["cleanup", "--prune=14"])
+            handle(name: "Homebrew cleanup (outdated formulas & >14d downloads)", binary: "brew", args: ["cleanup", "--prune=14"], conflictProcess: "brew")
             handle(name: "Unavailable Xcode simulator devices", binary: "xcrun", args: ["simctl", "delete", "unavailable"], extraCheck: fs.isDirectory(atPath: "/Applications/Xcode.app"))
         }
 
@@ -436,8 +480,14 @@ public enum StorageGCManager {
             for t in tasks {
                 entry += "[\(t.status)] \(t.name): \(t.command) -> \(t.detail)\n"
             }
-            let existing = (try? fs.readString(atPath: logPath)) ?? ""
-            try? fs.writeString(existing + entry, toPath: logPath)
+            let existingData = (try? fs.readData(atPath: logPath)) ?? Data()
+            if existingData.count >= StorageGCAgentRule.maxLogBytes {
+                try? fs.writeData(existingData, toPath: "\(logPath).1")
+                try? fs.writeString(entry, toPath: logPath)
+            } else {
+                let existing = String(data: existingData, encoding: .utf8) ?? ""
+                try? fs.writeString(existing + entry, toPath: logPath)
+            }
         }
 
         return GCRunSummary(dryRun: dryRun, includeExtended: includeExtended, logPath: logPath, tasks: tasks)

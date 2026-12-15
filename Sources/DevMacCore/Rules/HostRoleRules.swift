@@ -339,6 +339,14 @@ public struct HeadlessUpdateGuardRule: SettingRule {
         if cur == "0" || cur?.lowercased() == "false" {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Unattended macOS auto-install reboots are disabled (AutomaticallyInstallMacOSUpdates=false).")
         }
+        if RuleHelpers.isPreferenceManagedByMDM(domain: Self.domain, key: Self.key, runner: context.runner) {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "\(Self.domain).\(Self.key) is enforced by a macOS MDM / Managed Preferences profile (current: '\(cur ?? "managed")') and cannot be overridden locally.",
+                remediation: "Contact your MDM administrator or skip this rule with `--skip \(metadata.id)`."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -348,8 +356,12 @@ public struct HeadlessUpdateGuardRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Unattended OS auto-reboots already disabled.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         let cmd = "sudo defaults write \(Self.domain) \(Self.key) -bool false"
         guard context.allowSudo else {

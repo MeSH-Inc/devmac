@@ -39,6 +39,13 @@ public enum PersistedGoEnvMapResult: Sendable, Equatable {
     case unreadable(String)
 }
 
+public enum ZshNonInteractiveStatus: Sendable, Equatable {
+    case notApplicable
+    case coveredByZshenv
+    case earlyReturnInZshrc(lineNumber: Int)
+    case zshrcOnly
+}
+
 public enum TMExclusionProbe: Sendable, Equatable {
     case excluded
     case included
@@ -1109,6 +1116,13 @@ public enum RuleHelpers {
         if dryRun {
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
         }
+        if isPreferenceManagedByMDM(domain: domain, key: key, runner: context.runner) {
+            return CommandResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "Preference \(domain) \(key) is enforced by a macOS MDM / Managed Preferences profile and cannot be overridden locally."
+            )
+        }
         let priorState = inspectDefault(domain: domain, key: key, runner: context.runner)
         if case .unreadable(let msg) = priorState {
             return CommandResult(exitCode: 1, stdout: "", stderr: "Refusing to overwrite unreadable default \(domain) \(key): \(msg)")
@@ -1248,5 +1262,85 @@ public enum RuleHelpers {
     public static func openSystemSettingsURL(_ url: String, context: SettingContext, dryRun: Bool) {
         guard context.openGuidedPanes && !dryRun else { return }
         _ = context.runner.run("/usr/bin/open", [url])
+    }
+
+    /// Returns true when a macOS MDM / Managed Preferences profile forces `key` in `domain`.
+    public static func isPreferenceManagedByMDM(domain: String, key: String, runner: CommandRunner) -> Bool {
+        runner.isPreferenceForced(domain: domain, key: key)
+    }
+
+    /// Returns human-readable `domain.key` entries that are enforced by a macOS MDM / Managed Preferences profile.
+    public static func mdmManagedKeys(_ pairs: [(domain: String, key: String)], runner: CommandRunner) -> [String] {
+        pairs.compactMap {
+            isPreferenceManagedByMDM(domain: $0.domain, key: $0.key, runner: runner) ? "\($0.domain).\($0.key)" : nil
+        }
+    }
+
+    /// Returns deduplicated matching process basenames from `/bin/ps -axo comm=` (preserving requested order).
+    /// Safe with mock runners whose default stdout is empty (returns `[]`).
+    public static func runningProcesses(matchingNames names: [String], runner: CommandRunner) -> [String] {
+        guard !names.isEmpty else { return [] }
+        let res = runner.run("/bin/ps", ["-axo", "comm="])
+        guard res.succeeded, !res.stdout.isEmpty else { return [] }
+        var active = Set<String>()
+        for raw in res.stdout.components(separatedBy: .newlines) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let base = URL(fileURLWithPath: trimmed).lastPathComponent
+            active.insert(base)
+        }
+        var matched: [String] = []
+        var seen = Set<String>()
+        for name in names {
+            if active.contains(name) && seen.insert(name).inserted {
+                matched.append(name)
+            }
+        }
+        return matched
+    }
+
+    /// Inspects whether `zsh` non-interactive subshells (e.g. `zsh -c ...` spawned by coding agents)
+    /// will inherit `~/.config/devmac/env.zsh`, and detects early interactive-only return guards in `~/.zshrc`
+    /// that precede the `# >>> devmac:shell >>>` hook block.
+    public static func inspectZshNonInteractiveEnv(context: SettingContext) -> ZshNonInteractiveStatus {
+        guard context.detectedShell == .zsh,
+              context.fs.fileExists(atPath: context.shellEnvFile) else {
+            return .notApplicable
+        }
+        let zshenvPath = context.fs.expandTilde("~/.zshenv")
+        if let zshenv = try? context.fs.readString(atPath: zshenvPath) {
+            for raw in zshenv.components(separatedBy: .newlines) {
+                let t = raw.trimmingCharacters(in: .whitespaces)
+                if t.isEmpty || t.hasPrefix("#") { continue }
+                if t.contains("devmac/env.zsh") {
+                    return .coveredByZshenv
+                }
+            }
+        }
+        guard !context.noShellRC,
+              let rcFile = context.shellRCFile,
+              let rcText = try? context.fs.readString(atPath: rcFile),
+              ManagedBlock.contains(section: "shell", in: rcText) else {
+            return .notApplicable
+        }
+        let marker = ManagedBlock.startMarker(section: "shell")
+        for (idx, raw) in rcText.components(separatedBy: .newlines).enumerated() {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed == marker {
+                break
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let compact = trimmed.replacingOccurrences(of: " ", with: "")
+            let isInteractiveGuard = (compact.contains("$-!=*i*") && trimmed.contains("return"))
+                || (trimmed.contains("! -o interactive") && trimmed.contains("return"))
+                || (compact.contains("$-==*i*") && compact.contains("||return"))
+                || (trimmed.contains("case $-") && trimmed.contains("return"))
+                || (compact.contains("-z\"$PS1\"") && trimmed.contains("return"))
+                || (compact.contains("-z\"${PS1") && trimmed.contains("return"))
+            if isInteractiveGuard {
+                return .earlyReturnInZshrc(lineNumber: idx + 1)
+            }
+        }
+        return .zshrcOnly
     }
 }

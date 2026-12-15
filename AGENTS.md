@@ -87,7 +87,7 @@ Remind the user of four macOS-specific details that commonly trip people up:
 - **TCC pre-flight (`security.tcc-preflight`):** never tell users to blindly grant Full Disk Access to every app. Explain that FDA is only needed if tools read macOS-protected folders or invoke `sudo tmutil addexclusion -v` (required by `tmutil(8)` for volume-level exclusions), and Accessibility/Automation are only needed if agents drive GUI apps.
 - **Spotlight Privacy hidden dotfiles:** in macOS's folder picker, press `Cmd+Shift+.` to reveal hidden directories or `Cmd+Shift+G` to paste paths like `~/.cargo`, `~/.npm`, `~/.cache`, and `~/.rustup`.
 - **Developer Tools & multiplexers:** toggle ON every terminal and IDE that runs builds/tests. If the user runs `tmux` or `zellij`, add the multiplexer binary itself too, otherwise child processes do not inherit the `syspolicyd`/XProtect exemption.
-- **Touch ID inside `tmux`:** macOS's native `pam_tid.so` does not prompt inside `tmux` unless `pam-reattach` (`brew install pam-reattach`) is installed.
+- **Touch ID inside `tmux`:** macOS's native `pam_tid.so` does not prompt inside `tmux` unless `pam_reattach.so` is installed in a root-owned, non-writable path (e.g., `/Library/PAM/pam_reattach.so` via `sudo install -d -m 0755 -o root -g wheel /Library/PAM && sudo install -m 0444 -o root -g wheel /opt/homebrew/lib/pam/pam_reattach.so /Library/PAM/pam_reattach.so`); `devmac` intentionally refuses to wire user-owned Homebrew PAM paths into `/etc/pam.d/sudo_local` to prevent local privilege escalation.
 
 Once the user confirms the manual panes are set, offer `devmac ack security.dev-tools spotlight.privacy-guide` so future audits report them cleanly.
 

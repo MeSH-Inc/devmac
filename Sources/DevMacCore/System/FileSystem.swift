@@ -1,6 +1,27 @@
 import Foundation
 import Darwin
 
+public struct PosixPathStat: Sendable, Equatable {
+    public let uid: UInt32
+    public let gid: UInt32
+    public let mode: Int
+    public let isDirectory: Bool
+    public let isSymlink: Bool
+    public let isRegularFile: Bool
+
+    public init(uid: UInt32, gid: UInt32, mode: Int, isDirectory: Bool, isSymlink: Bool, isRegularFile: Bool) {
+        self.uid = uid
+        self.gid = gid
+        self.mode = mode
+        self.isDirectory = isDirectory
+        self.isSymlink = isSymlink
+        self.isRegularFile = isRegularFile
+    }
+
+    public var isRootOwned: Bool { uid == 0 }
+    public var isGroupOrWorldWritable: Bool { (mode & 0o022) != 0 }
+}
+
 public protocol FileSystemProviding: Sendable {
     var homeDirectory: String { get }
     var currentUser: String { get }
@@ -11,6 +32,8 @@ public protocol FileSystemProviding: Sendable {
     func isSymlink(atPath path: String) -> Bool
     func symlinkDestination(atPath path: String) -> String?
     func posixPermissions(atPath path: String) -> Int?
+    func lstatInfo(atPath path: String) -> PosixPathStat?
+    func statInfo(atPath path: String) -> PosixPathStat?
     func fileIdentity(atPath path: String) -> String?
     func isWritable(atPath path: String) -> Bool
     func readString(atPath path: String) throws -> String
@@ -34,6 +57,8 @@ public extension FileSystemProviding {
     func isSymlink(atPath path: String) -> Bool { false }
     func symlinkDestination(atPath path: String) -> String? { nil }
     func posixPermissions(atPath path: String) -> Int? { nil }
+    func lstatInfo(atPath path: String) -> PosixPathStat? { nil }
+    func statInfo(atPath path: String) -> PosixPathStat? { nil }
 
     func expandTilde(_ path: String) -> String {
         if path == "~" { return homeDirectory }
@@ -113,6 +138,30 @@ public final class LiveFileSystem: FileSystemProviding, @unchecked Sendable {
         var st = stat()
         guard stat(path, &st) == 0 else { return nil }
         return Int(st.st_mode) & 0o777
+    }
+
+    private static func makePosixStat(_ st: stat) -> PosixPathStat {
+        let fmt = st.st_mode & S_IFMT
+        return PosixPathStat(
+            uid: st.st_uid,
+            gid: st.st_gid,
+            mode: Int(st.st_mode) & 0o7777,
+            isDirectory: fmt == S_IFDIR,
+            isSymlink: fmt == S_IFLNK,
+            isRegularFile: fmt == S_IFREG
+        )
+    }
+
+    public func lstatInfo(atPath path: String) -> PosixPathStat? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return Self.makePosixStat(st)
+    }
+
+    public func statInfo(atPath path: String) -> PosixPathStat? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return Self.makePosixStat(st)
     }
 
     public func fileIdentity(atPath path: String) -> String? {

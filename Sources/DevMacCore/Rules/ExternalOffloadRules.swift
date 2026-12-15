@@ -894,6 +894,10 @@ public enum ExternalOffloadManager {
         var changes: [String] = []
         var failures: [String] = []
         var notes = ["Env-based caches (uv/pip/npm/Playwright/models) auto-fallback to ~/DevBuild.noindex automatically when unplugged."]
+        let activeBuildProcs = RuleHelpers.runningProcesses(matchingNames: ["cargo", "rustc", "xcodebuild", "Xcode", "go"], runner: runner)
+        if !activeBuildProcs.isEmpty {
+            notes.append("Warning: active build/IDE process(es) detected (\(activeBuildProcs.joined(separator: ", "))) — stop or finish active builds (and quit Xcode if pausing DerivedData) before unplugging.")
+        }
         let localRoot = fs.expandTilde("~/DevBuild.noindex")
 
         // Strictly probe every persistent binding (absent vs present vs unreadable) so unreadable config never returns false success!
@@ -1418,6 +1422,10 @@ public enum ExternalOffloadManager {
         var changes: [String] = []
         var failures: [String] = []
         var notes: [String] = []
+        let activeBuildProcs = RuleHelpers.runningProcesses(matchingNames: ["cargo", "rustc", "xcodebuild", "Xcode", "go"], runner: runner)
+        if !activeBuildProcs.isEmpty {
+            notes.append("Warning: active build/IDE process(es) detected (\(activeBuildProcs.joined(separator: ", "))) — quit Xcode or finish active builds so resumed paths take effect cleanly.")
+        }
 
         @discardableResult
         func checkpoint() -> Bool {

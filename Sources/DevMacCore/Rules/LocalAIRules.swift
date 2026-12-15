@@ -41,6 +41,17 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
         let plistText = try? context.fs.readString(atPath: Self.launchDaemonPath)
         let daemonMatches = plistText?.contains("iogpu.wired_limit_mb=\(targetMiB)") == true
 
+        let plannedGradleMiB = context.enabledModules.contains(.jvmMobile)
+            ? context.hardware.gradleHeapMiB(agentic: context.profile.includes(.agentic))
+            : nil
+        let memBudget = HostMemoryBudget.inspect(
+            hardware: context.hardware,
+            fs: context.fs,
+            runner: context.runner,
+            plannedGPUWiredLimitMiB: targetMiB,
+            plannedGradleHeapMiB: plannedGradleMiB
+        )
+
         if let cur, cur > maxSafeMiB, maxSafeMiB > 0 {
             return AuditReportItem(
                 metadata: metadata,
@@ -50,6 +61,14 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
             )
         }
         if let cur, cur == targetMiB, daemonMatches {
+            if let budgetWarn = memBudget.warningSummary {
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB), but cross-module RAM budget is tight: \(budgetWarn)",
+                    remediation: "Lower `--gpu-wired-gb` or reduce container VM RAM / Gradle `-Xmx` so macOS WindowServer keeps >= \(memBudget.recommendedMinHeadroomMiB / 1024) GiB headroom."
+                )
+            }
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
@@ -57,10 +76,11 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
             )
         }
         let curDesc = cur.map { $0 == 0 ? "0 (macOS default ~66%)" : "\($0) MiB" } ?? "unknown"
+        let budgetNote = memBudget.warningSummary.map { " Warning: \($0)" } ?? ""
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "iogpu.wired_limit_mb is \(curDesc) (daemon matches: \(daemonMatches ? "yes" : "no")); target is \(targetMiB) MiB (\(targetMiB / 1024) GiB of \(context.hardware.memoryGiB) GiB RAM, keeping \(context.hardware.memoryGiB - targetMiB / 1024) GiB OS headroom).",
+            detail: "iogpu.wired_limit_mb is \(curDesc) (daemon matches: \(daemonMatches ? "yes" : "no")); target is \(targetMiB) MiB (\(targetMiB / 1024) GiB of \(context.hardware.memoryGiB) GiB RAM, keeping \(context.hardware.memoryGiB - targetMiB / 1024) GiB OS headroom).\(budgetNote)",
             remediation: "Install \(Self.launchDaemonPath) and run `sudo sysctl -w iogpu.wired_limit_mb=\(targetMiB)`."
         )
     }
@@ -73,9 +93,23 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
         if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
         }
+        if auditItem.status == .warning && auditItem.detail.contains("cross-module RAM budget") {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
         guard let targetMiB = context.hardware.recommendedGPUWiredLimitMiB(overrideGiB: context.gpuWiredLimitGiB) else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Unsafe or unsupported RAM tier for GPU wired limit.")
         }
+        let plannedGradleMiB = context.enabledModules.contains(.jvmMobile)
+            ? context.hardware.gradleHeapMiB(agentic: context.profile.includes(.agentic))
+            : nil
+        let memBudget = HostMemoryBudget.inspect(
+            hardware: context.hardware,
+            fs: context.fs,
+            runner: context.runner,
+            plannedGPUWiredLimitMiB: targetMiB,
+            plannedGradleHeapMiB: plannedGradleMiB
+        )
+        let budgetWarnSuffix = memBudget.warningSummary.map { " Cross-module RAM warning: \($0)" } ?? ""
 
         guard context.allowSudo else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
@@ -99,7 +133,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would set iogpu.wired_limit_mb=\(targetMiB) MiB (\(targetMiB / 1024) GiB) with boot-persistent LaunchDaemon (OS retains \(context.hardware.memoryGiB - targetMiB / 1024) GiB headroom; note: wired GPU memory cannot be paged — oversized models near the cap can freeze WindowServer or panic macOS).",
+                detail: "Would set iogpu.wired_limit_mb=\(targetMiB) MiB (\(targetMiB / 1024) GiB) with boot-persistent LaunchDaemon (OS retains \(context.hardware.memoryGiB - targetMiB / 1024) GiB headroom; note: wired GPU memory cannot be paged — oversized models near the cap can freeze WindowServer or panic macOS).\(budgetWarnSuffix)",
                 commands: cmds
             )
         }
@@ -154,7 +188,7 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Raised Apple Silicon GPU wired memory limit to \(targetMiB) MiB (\(targetMiB / 1024) GiB).",
+                detail: "Raised Apple Silicon GPU wired memory limit to \(targetMiB) MiB (\(targetMiB / 1024) GiB).\(budgetWarnSuffix)",
                 commands: cmds
             )
         } catch {
@@ -332,15 +366,28 @@ public struct LocalAIOllamaTuningRule: SettingRule {
         let envOK = RuleHelpers.isEnvConfigured(varName: "OLLAMA_FLASH_ATTENTION", expectedSubstring: "1", section: "local-ai-tuning", context: context)
             && RuleHelpers.isEnvConfigured(varName: "OLLAMA_KV_CACHE_TYPE", expectedSubstring: "q8_0", section: "local-ai-tuning", context: context)
         var pendingApps: [String] = []
+        var mdmApps: [String] = []
         for app in Self.aiApps where context.fs.isDirectory(atPath: app.path) {
             let resolvedID = AppDetector.readBundleIdentifier(appPath: app.path, fs: context.fs) ?? app.bundleID
             let cur = RuleHelpers.readDefault(domain: resolvedID, key: "NSAppSleepDisabled", runner: context.runner)
             if cur != "1" && cur?.lowercased() != "true" {
-                pendingApps.append("\(app.name) (\(resolvedID))")
+                if RuleHelpers.isPreferenceManagedByMDM(domain: resolvedID, key: "NSAppSleepDisabled", runner: context.runner) {
+                    mdmApps.append("\(app.name) (\(resolvedID))")
+                } else {
+                    pendingApps.append("\(app.name) (\(resolvedID))")
+                }
             }
         }
-        if envOK && pendingApps.isEmpty {
+        if envOK && pendingApps.isEmpty && mdmApps.isEmpty {
             return AuditReportItem(metadata: metadata, status: .configured, detail: "Ollama flash-attention + q8_0 KV cache configured and App Nap disabled on detected LLM apps.")
+        }
+        if envOK && pendingApps.isEmpty && !mdmApps.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Ollama tuning env is active, but NSAppSleepDisabled is enforced by MDM for \(mdmApps.joined(separator: ", ")).",
+                suggestedItems: mdmApps
+            )
         }
         return AuditReportItem(
             metadata: metadata,
@@ -352,8 +399,12 @@ public struct LocalAIOllamaTuningRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail, suggestedItems: auditItem.suggestedItems)
         }
         let body = """
         export OLLAMA_FLASH_ATTENTION=1
@@ -364,17 +415,22 @@ public struct LocalAIOllamaTuningRule: SettingRule {
         for app in Self.aiApps where context.fs.isDirectory(atPath: app.path) {
             let resolvedID = AppDetector.readBundleIdentifier(appPath: app.path, fs: context.fs) ?? app.bundleID
             let cur = RuleHelpers.readDefault(domain: resolvedID, key: "NSAppSleepDisabled", runner: context.runner)
-            if cur != "1" && cur?.lowercased() != "true" {
+            if cur != "1" && cur?.lowercased() != "true",
+               !RuleHelpers.isPreferenceManagedByMDM(domain: resolvedID, key: "NSAppSleepDisabled", runner: context.runner) {
                 appsToUpdate.append((app.name, resolvedID))
                 cmds.append("defaults write \(resolvedID) NSAppSleepDisabled -bool true")
             }
         }
+        let runningAIApps = RuleHelpers.runningProcesses(matchingNames: appsToUpdate.map(\.name) + ["ollama"], runner: context.runner)
+        let runningNote = runningAIApps.isEmpty
+            ? ""
+            : " Running local AI process(es) detected (\(runningAIApps.joined(separator: ", "))) — restart them so env & App Nap changes take effect."
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would enable Ollama flash-attention/q8_0 KV cache and disable App Nap on \(appsToUpdate.count) local AI app(s).",
+                detail: "Would enable Ollama flash-attention/q8_0 KV cache and disable App Nap on \(appsToUpdate.count) local AI app(s).\(runningNote)",
                 commands: cmds
             )
         }
@@ -405,7 +461,7 @@ public struct LocalAIOllamaTuningRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Configured Ollama flash-attention + q8_0 KV cache" + (appsToUpdate.isEmpty ? "." : " and disabled App Nap on \(appsToUpdate.count) app(s)."),
+                detail: "Configured Ollama flash-attention + q8_0 KV cache" + (appsToUpdate.isEmpty ? "." : " and disabled App Nap on \(appsToUpdate.count) app(s).") + runningNote,
                 commands: cmds
             )
         } catch {

@@ -71,7 +71,7 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 | `devmac gc [--dry-run\|--apply]` | Strictly disposable cache pruning (`uv`, `pnpm store`); defaults to `--dry-run` (add `--include-extended` for `brew cleanup` / unavailable Xcode simulators) |
 | `devmac ack [<rule-id>\|--clear]` | Acknowledge completed manual GUI checks (`security.dev-tools`, `spotlight.privacy-guide`) |
 | `devmac open-panes [pane]` | Open System Settings panes (`spotlight --copy --reveal`, `devtools`, `local-network`, `fda`, `accessibility`, `automation`, `all`) |
-| `devmac unquarantine <path>...` | Recursively strip `com.apple.quarantine` from downloaded tools or fixtures |
+| `devmac unquarantine <path>...` | Recursively strip `com.apple.quarantine` from specific trusted tools or fixtures (blocks broad system/user roots and inspects `codesign` status) |
 | `devmac awake -- <cmd>` | Run a command under `caffeinate -dims` in the foreground TTY |
 | `devmac completions <zsh\|bash\|fish>` | Print shell completion script |
 
@@ -83,7 +83,7 @@ See [AGENTS.md](AGENTS.md) for the step-by-step protocol coding agents should fo
 
 | Profile | Audience | Included Scope |
 |---|---|---|
-| `standard` *(default)* | Any dev Mac (personal laptop, desktop, or corporate Mac) | Xcode CLT & Rosetta 2 checks, `~/DevBuild.noindex` + Spotlight Privacy guide, Developer Tools (`Privacy_DevTools`), `DevToolsSecurity` + `_developer` group, update-safe Touch ID `sudo` (auto-detects `pam_reattach.so` for `tmux`), Application Firewall audit, Time Machine cache exclusions, iCloud workspace hazard audit, `.DS_Store` off on USB/network, `maxfiles` `65536/524288` LaunchDaemon + shell `ulimit`, CrashReporter dialogs off, Git macOS perf (`fsmonitor`, `untrackedCache`, `precomposeUnicode`, `manyFiles`). |
+| `standard` *(default)* | Any dev Mac (personal laptop, desktop, or corporate Mac) | Xcode CLT & Rosetta 2 checks, `~/DevBuild.noindex` + Spotlight Privacy guide, Developer Tools (`Privacy_DevTools`), `DevToolsSecurity` + `_developer` group, update-safe Touch ID `sudo` (only wires `pam_reattach.so` when root-owned, e.g. `/Library/PAM/pam_reattach.so`), Application Firewall audit, Time Machine cache exclusions, iCloud workspace hazard audit, `.DS_Store` off on USB/network, `maxfiles` `65536/524288` LaunchDaemon + shell `ulimit`, CrashReporter dialogs off, Git macOS perf (`fsmonitor`, `untrackedCache`, `precomposeUnicode`, `manyFiles`). |
 | `agentic` | Daily-driver Macs running coding agents & parallel toolchains | `standard` + App Nap disabled on detected terminals & IDEs, macOS 15/26 Local Network privacy pre-flight (`dns-sd`), optional scoped TCC review panes (FDA/Accessibility/Automation), and `HOMEBREW_NO_AUTO_UPDATE=1` / `HOMEBREW_NO_ANALYTICS=1` / `HOMEBREW_NO_ENV_HINTS=1`. |
 
 ### Layer 1 · Host Role & Compute

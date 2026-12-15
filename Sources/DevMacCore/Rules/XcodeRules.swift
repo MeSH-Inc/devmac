@@ -68,21 +68,46 @@ public struct XcodeDerivedDataRule: SettingRule {
             )
         }
         var gaps: [String] = []
-        if curLoc != target { gaps.append("IDECustomDerivedDataLocation -> \(target)") }
-        if !durOn { gaps.append("ShowBuildOperationDuration=YES") }
+        var mdmForced: [String] = []
+        if curLoc != target {
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner) {
+                mdmForced.append("com.apple.dt.Xcode.IDECustomDerivedDataLocation")
+            } else {
+                gaps.append("IDECustomDerivedDataLocation -> \(target)")
+            }
+        }
+        if !durOn {
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner) {
+                mdmForced.append("com.apple.dt.Xcode.ShowBuildOperationDuration")
+            } else {
+                gaps.append("ShowBuildOperationDuration=YES")
+            }
+        }
         if !tmMissing.isEmpty { gaps.append("exclude \(tmMissing.count) Xcode/SwiftPM cache dir(s) from TM") }
+        if gaps.isEmpty && !mdmForced.isEmpty {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Xcode defaults are enforced by an MDM profile (\(mdmForced.joined(separator: ", "))) and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "Pending: \(gaps.joined(separator: "; ")).",
+            detail: "Pending: \(gaps.joined(separator: "; "))" + (mdmForced.isEmpty ? "." : " (MDM-managed: \(mdmForced.joined(separator: ", ")))."),
             remediation: "Run `devmac apply --xcode`.",
             suggestedItems: tmMissing
         )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Xcode DerivedData & build duration already configured.")
+        }
+        if auditItem.status == .warning && auditItem.detail.contains("MDM profile") {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         if let ext = context.externalVolumePath {
             if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
@@ -92,11 +117,20 @@ public struct XcodeDerivedDataRule: SettingRule {
 
         let target = Self.targetDerivedDataPath(context: context)
         let (tmMissing, tmUnknown) = probeXcodeTMCaches(context: context)
-        var cmds = [
-            "mkdir -p \"\(target)\"",
-            "defaults write com.apple.dt.Xcode IDECustomDerivedDataLocation -string \"\(target)\"",
-            "defaults write com.apple.dt.Xcode ShowBuildOperationDuration -bool true",
-        ]
+        let locMDM = RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner)
+        let durMDM = RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner)
+        let xcodeRunning = !RuleHelpers.runningProcesses(matchingNames: ["Xcode"], runner: context.runner).isEmpty
+        let xcodeRunningNote = xcodeRunning
+            ? " Warning: Xcode is currently running — quit and reopen Xcode so DerivedData changes take effect and are not overwritten by Xcode on exit."
+            : ""
+        var cmds: [String] = []
+        if !locMDM {
+            cmds.append("mkdir -p \"\(target)\"")
+            cmds.append("defaults write com.apple.dt.Xcode IDECustomDerivedDataLocation -string \"\(target)\"")
+        }
+        if !durMDM {
+            cmds.append("defaults write com.apple.dt.Xcode ShowBuildOperationDuration -bool true")
+        }
         for p in tmMissing {
             cmds.append("tmutil addexclusion \"\(p)\"")
         }
@@ -106,49 +140,53 @@ public struct XcodeDerivedDataRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would route Xcode DerivedData to \(target), enable build duration display, and exclude \(tmMissing.count) cache dir(s) from Time Machine.",
+                detail: "Would route Xcode DerivedData to \(target), enable build duration display, and exclude \(tmMissing.count) cache dir(s) from Time Machine.\(xcodeRunningNote)",
                 commands: cmds
             )
         }
 
-        do {
-            if !context.fs.isDirectory(atPath: target) {
-                try context.fs.createDirectory(atPath: target)
-                records.append(RuleHelpers.makeDirectoryRevertRecord(
-                    ruleID: metadata.id,
-                    path: target,
-                    summary: "Remove \(target) if empty",
-                    context: context
-                ))
-                try context.persistRecords(records)
+        if !locMDM {
+            do {
+                if !context.fs.isDirectory(atPath: target) {
+                    try context.fs.createDirectory(atPath: target)
+                    records.append(RuleHelpers.makeDirectoryRevertRecord(
+                        ruleID: metadata.id,
+                        path: target,
+                        summary: "Remove \(target) if empty",
+                        context: context
+                    ))
+                    try context.persistRecords(records)
+                }
+            } catch {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
             }
-        } catch {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
-        }
 
-        let r1 = RuleHelpers.writeDefaultString(
-            ruleID: metadata.id,
-            domain: "com.apple.dt.Xcode",
-            key: "IDECustomDerivedDataLocation",
-            value: target,
-            context: context,
-            dryRun: false,
-            records: &records
-        )
-        guard r1.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
+            let r1 = RuleHelpers.writeDefaultString(
+                ruleID: metadata.id,
+                domain: "com.apple.dt.Xcode",
+                key: "IDECustomDerivedDataLocation",
+                value: target,
+                context: context,
+                dryRun: false,
+                records: &records
+            )
+            guard r1.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
+            }
         }
-        let r2 = RuleHelpers.writeDefaultBool(
-            ruleID: metadata.id,
-            domain: "com.apple.dt.Xcode",
-            key: "ShowBuildOperationDuration",
-            value: true,
-            context: context,
-            dryRun: false,
-            records: &records
-        )
-        guard r2.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
+        if !durMDM {
+            let r2 = RuleHelpers.writeDefaultBool(
+                ruleID: metadata.id,
+                domain: "com.apple.dt.Xcode",
+                key: "ShowBuildOperationDuration",
+                value: true,
+                context: context,
+                dryRun: false,
+                records: &records
+            )
+            guard r2.succeeded else {
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r2.stderr.isEmpty ? r2.stdout : r2.stderr)
+            }
         }
 
         var excluded: [String] = []
@@ -183,7 +221,7 @@ public struct XcodeDerivedDataRule: SettingRule {
             ruleID: metadata.id,
             title: metadata.title,
             status: .applied,
-            detail: "Configured Xcode DerivedData at \(target) with build duration enabled.",
+            detail: "Configured Xcode DerivedData at \(target) with build duration enabled.\(xcodeRunningNote)",
             commands: cmds
         )
     }
@@ -212,6 +250,14 @@ public struct XcodeCompileConcurrencyRule: SettingRule {
                 detail: "Xcode max concurrent compile tasks capped at \(target) (sized for \(context.hardware.performanceCores)P cores, \(context.hardware.memoryGiB) GiB RAM)."
             )
         }
+        if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDEBuildOperationMaxNumberOfConcurrentCompileTasks", runner: context.runner) {
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "com.apple.dt.Xcode.IDEBuildOperationMaxNumberOfConcurrentCompileTasks is enforced by an MDM profile and cannot be overridden locally.",
+                remediation: "Skip with `--skip \(metadata.id)` on MDM-managed Macs."
+            )
+        }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
@@ -221,17 +267,24 @@ public struct XcodeCompileConcurrencyRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         let target = context.hardware.xcodeCompileTasks(agentic: context.profile.includes(.agentic))
         let cmd = "defaults write com.apple.dt.Xcode IDEBuildOperationMaxNumberOfConcurrentCompileTasks -int \(target)"
+        let xcodeRunningNote = RuleHelpers.runningProcesses(matchingNames: ["Xcode"], runner: context.runner).isEmpty
+            ? ""
+            : " Warning: Xcode is currently running — restart Xcode so compile-task caps take effect and are not overwritten on exit."
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would cap Xcode concurrent compile tasks at \(target).",
+                detail: "Would cap Xcode concurrent compile tasks at \(target).\(xcodeRunningNote)",
                 commands: [cmd]
             )
         }
@@ -251,7 +304,7 @@ public struct XcodeCompileConcurrencyRule: SettingRule {
             ruleID: metadata.id,
             title: metadata.title,
             status: .applied,
-            detail: "Capped Xcode concurrent compile tasks at \(target).",
+            detail: "Capped Xcode concurrent compile tasks at \(target).\(xcodeRunningNote)",
             commands: [cmd]
         )
     }

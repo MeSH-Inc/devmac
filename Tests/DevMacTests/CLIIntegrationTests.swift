@@ -138,6 +138,15 @@ final class CLIIntegrationTests: XCTestCase {
         let movedRustPause = try runCLI(["rust", "pause"])
         XCTAssertEqual(movedRustPause.exitCode, 2)
         XCTAssertTrue(movedRustPause.stderr.contains("devmac ext pause"))
+
+        // Broad-path refusal on `devmac unquarantine` must exit 2 before touching xattr
+        let unqRoot = try runCLI(["unquarantine", "/"])
+        XCTAssertEqual(unqRoot.exitCode, 2)
+        XCTAssertTrue(unqRoot.stderr.contains("broad system directory"))
+
+        let unqHome = try runCLI(["unquarantine", "~"])
+        XCTAssertEqual(unqHome.exitCode, 2)
+        XCTAssertTrue(unqHome.stderr.contains("broad user directory"))
     }
 
     func testLiveHostReadOnlyParsersAndUXFlags() throws {

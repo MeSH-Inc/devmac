@@ -180,8 +180,17 @@ public struct NetSocketTuningRule: SettingRule {
     }
 }
 
+public enum SSHControlPathResolution: Sendable, Equatable {
+    case ok(configValue: String, estimatedMaxBytes: Int)
+    case tooLong(homeBytes: Int, estimatedMinBytes: Int, limitBytes: Int)
+}
+
 public struct NetSSHMuxRule: SettingRule {
     public static let dropInRelPath = "~/.config/devmac/ssh_mux.conf"
+    /// macOS `sockaddr_un.sun_path` is 104 bytes including NUL (103 usable bytes).
+    public static let macOSSunPathMaxBytes = 103
+    /// OpenSSH expands `%C` to 40 hex chars and appends a 17-byte `.XXXXXXXXXXXXXXXX` atomic suffix.
+    public static let openSSHControlSuffixBytes = 40 + 17
 
     public let metadata = SettingMetadata(
         id: "net.ssh-mux",
@@ -195,13 +204,33 @@ public struct NetSSHMuxRule: SettingRule {
 
     public init() {}
 
-    public static func dropInContent(includeMacOSKeychain: Bool = true) -> String {
+    /// Computes a macOS `sun_path`-safe `ControlPath` under `~/.ssh/` accounting for `%C` (40 bytes)
+    /// plus OpenSSH's 17-byte atomic temp suffix. Falls back to `~/.ssh/%C` for 38–40 byte `$HOME`
+    /// and refuses to install a broken `ControlPath` when `$HOME` exceeds 40 bytes.
+    public static func resolveControlPath(homeDirectory: String) -> SSHControlPathResolution {
+        let home = RuleHelpers.normalizeMountPath(homeDirectory)
+        let homeBytes = home.utf8.count
+        let primaryEst = homeBytes + "/.ssh/cm-".utf8.count + openSSHControlSuffixBytes
+        if primaryEst <= macOSSunPathMaxBytes {
+            return .ok(configValue: "~/.ssh/cm-%C", estimatedMaxBytes: primaryEst)
+        }
+        let compactEst = homeBytes + "/.ssh/".utf8.count + openSSHControlSuffixBytes
+        if compactEst <= macOSSunPathMaxBytes {
+            return .ok(configValue: "~/.ssh/%C", estimatedMaxBytes: compactEst)
+        }
+        return .tooLong(homeBytes: homeBytes, estimatedMinBytes: compactEst, limitBytes: macOSSunPathMaxBytes)
+    }
+
+    public static func dropInContent(
+        includeMacOSKeychain: Bool = true,
+        controlPath: String = "~/.ssh/cm-%C"
+    ) -> String {
         var lines = [
             "# Managed by devmac — SSH multiplexing & macOS Keychain fallback defaults",
             "# Included after a trailing `Host *` boundary in ~/.ssh/config so explicit per-Host blocks above always win.",
             "Host *",
             "  ControlMaster auto",
-            "  ControlPath ~/.ssh/cm-%C",
+            "  ControlPath \(controlPath)",
             "  ControlPersist 10m",
             "  ServerAliveInterval 30",
             "  ServerAliveCountMax 3",
@@ -212,6 +241,90 @@ public struct NetSSHMuxRule: SettingRule {
             lines.append("  UseKeychain yes")
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func simpleGlobMatches(pattern: String, filename: String) -> Bool {
+        let p = Array(pattern)
+        let s = Array(filename)
+        var pi = 0, si = 0, starIdx = -1, matchIdx = 0
+        while si < s.count {
+            if pi < p.count && (p[pi] == "?" || p[pi] == s[si]) {
+                pi += 1; si += 1
+            } else if pi < p.count && p[pi] == "*" {
+                starIdx = pi; matchIdx = si; pi += 1
+            } else if starIdx != -1 {
+                pi = starIdx + 1; matchIdx += 1; si = matchIdx
+            } else {
+                return false
+            }
+        }
+        while pi < p.count && p[pi] == "*" { pi += 1 }
+        return pi == p.count
+    }
+
+    /// Recursively expands `Include` directives from `~/.ssh/config` (relative to `~/.ssh/`, ignoring
+    /// devmac's own drop-in and guarding against cycles) so `IgnoreUnknown` directives in included
+    /// sub-files are respected just like top-level ones.
+    public static func collectExternalSSHConfigTexts(
+        rootConfigPath: String,
+        rootConfigText: String,
+        fs: FileSystemProviding
+    ) -> [String] {
+        let sshDir = fs.expandTilde("~/.ssh")
+        let ownDropIn = URL(fileURLWithPath: fs.expandTilde(Self.dropInRelPath)).standardizedFileURL.path
+        let strippedRoot = ManagedBlock.remove(section: "ssh-mux", from: rootConfigText)
+        var collected: [String] = [strippedRoot]
+        var visited: Set<String> = [URL(fileURLWithPath: rootConfigPath).standardizedFileURL.path, ownDropIn]
+
+        func expandIncludePattern(_ rawPattern: String) -> [String] {
+            var pat = rawPattern
+            if (pat.hasPrefix("\"") && pat.hasSuffix("\"")) || (pat.hasPrefix("'") && pat.hasSuffix("'")), pat.count >= 2 {
+                pat = String(pat.dropFirst().dropLast())
+            }
+            let expanded: String
+            if pat.hasPrefix("~/") || pat == "~" {
+                expanded = fs.expandTilde(pat)
+            } else if pat.hasPrefix("/") {
+                expanded = pat
+            } else {
+                expanded = "\(sshDir)/\(pat)"
+            }
+            let normalized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            if !normalized.contains("*") && !normalized.contains("?") {
+                return fs.fileExists(atPath: normalized) && !fs.isDirectory(atPath: normalized) ? [normalized] : []
+            }
+            let dir = URL(fileURLWithPath: normalized).deletingLastPathComponent().path
+            let filePat = URL(fileURLWithPath: normalized).lastPathComponent
+            return fs.listDirectory(atPath: dir)
+                .sorted()
+                .filter { !filePat.hasPrefix(".") ? !$0.hasPrefix(".") : true }
+                .filter { simpleGlobMatches(pattern: filePat, filename: $0) }
+                .map { "\(dir)/\($0)" }
+                .filter { !fs.isDirectory(atPath: $0) }
+        }
+
+        func walk(text: String, depth: Int) {
+            guard depth < 8 else { return }
+            for raw in text.components(separatedBy: .newlines) {
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                guard tokens.count >= 2, tokens[0].lowercased() == "include" else { continue }
+                for pattern in tokens.dropFirst() {
+                    for matchPath in expandIncludePattern(pattern) {
+                        let norm = URL(fileURLWithPath: matchPath).standardizedFileURL.path
+                        guard visited.insert(norm).inserted else { continue }
+                        if let subText = try? fs.readString(atPath: norm) {
+                            collected.append(subText)
+                            walk(text: subText, depth: depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        walk(text: strippedRoot, depth: 0)
+        return collected
     }
 
     /// Detects an earlier user `IgnoreUnknown` directive outside the devmac block that does not allow `UseKeychain`.
@@ -233,6 +346,15 @@ public struct NetSSHMuxRule: SettingRule {
             }
         }
         return false
+    }
+
+    public static func hasConflictingIgnoreUnknown(
+        rootConfigPath: String,
+        rootConfigText: String,
+        fs: FileSystemProviding
+    ) -> Bool {
+        let allTexts = collectExternalSSHConfigTexts(rootConfigPath: rootConfigPath, rootConfigText: rootConfigText, fs: fs)
+        return allTexts.contains(where: { hasConflictingIgnoreUnknown(in: $0) })
     }
 
     /// Trailing `Host *` resets any preceding `Host`/`Match` scope in `~/.ssh/config` before `Include`!
@@ -258,8 +380,21 @@ public struct NetSSHMuxRule: SettingRule {
             return AuditReportItem(metadata: metadata, status: .error, detail: "\(sshConfig): \(error.localizedDescription)")
         }
 
-        let includeKeychain = !Self.hasConflictingIgnoreUnknown(in: sshConfigContent)
-        let expectedDropIn = Self.dropInContent(includeMacOSKeychain: includeKeychain) + "\n"
+        let controlPathValue: String
+        switch Self.resolveControlPath(homeDirectory: context.fs.homeDirectory) {
+        case .ok(let pathVal, _):
+            controlPathValue = pathVal
+        case .tooLong(let homeBytes, let estBytes, let limit):
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Home directory '\(context.fs.homeDirectory)' (\(homeBytes) bytes) makes ~/.ssh/%C expand to ~\(estBytes) bytes (including OpenSSH's 40-char %C hash + 17-char atomic suffix), exceeding macOS's \(limit)-byte Unix domain socket (`sun_path`) limit; refusing to install a broken ControlPath.",
+                remediation: "Configure a short user-private ControlPath manually in ~/.ssh/config or skip with `--skip \(metadata.id)`."
+            )
+        }
+
+        let includeKeychain = !Self.hasConflictingIgnoreUnknown(rootConfigPath: sshConfig, rootConfigText: sshConfigContent, fs: context.fs)
+        let expectedDropIn = Self.dropInContent(includeMacOSKeychain: includeKeychain, controlPath: controlPathValue) + "\n"
         let hasDropIn = (try? context.fs.readString(atPath: dropIn)) == expectedDropIn
         let sshSection = ManagedBlock.extract(section: "ssh-mux", from: sshConfigContent)
         let atBottom = ManagedBlock.isAtBottom(section: "ssh-mux", in: sshConfigContent)
@@ -275,10 +410,11 @@ public struct NetSSHMuxRule: SettingRule {
 
         if hasDropIn && hasProperInclude && permIssues.isEmpty {
             let kcNote = includeKeychain ? "" : " (omitted UseKeychain to respect existing IgnoreUnknown)"
+            let cpNote = controlPathValue == "~/.ssh/cm-%C" ? "" : " (using compact ControlPath \(controlPathValue) for macOS sun_path limit)"
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
-                detail: "SSH multiplexing active via \(dropIn) included at bottom of \(sshConfig)\(kcNote)."
+                detail: "SSH multiplexing active via \(dropIn) included at bottom of \(sshConfig)\(kcNote)\(cpNote)."
             )
         }
         if hasDropIn && hasProperInclude && !permIssues.isEmpty {
@@ -309,6 +445,13 @@ public struct NetSSHMuxRule: SettingRule {
         if auditItem.status == .warning {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
+        let controlPathValue: String
+        switch Self.resolveControlPath(homeDirectory: context.fs.homeDirectory) {
+        case .ok(let pathVal, _):
+            controlPathValue = pathVal
+        case .tooLong:
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+        }
         let sshDir = context.fs.expandTilde("~/.ssh")
         let dropIn = context.fs.expandTilde(Self.dropInRelPath)
         let sshConfig = "\(sshDir)/config"
@@ -319,9 +462,9 @@ public struct NetSSHMuxRule: SettingRule {
         case .unreadable(let err):
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: err)
         }
-        let includeKeychain = !Self.hasConflictingIgnoreUnknown(in: existingConfig)
+        let includeKeychain = !Self.hasConflictingIgnoreUnknown(rootConfigPath: sshConfig, rootConfigText: existingConfig, fs: context.fs)
         let cmds = [
-            "Write \(dropIn) (mode 0600, ControlMaster auto, ControlPath ~/.ssh/cm-%C\(includeKeychain ? ", IgnoreUnknown UseKeychain" : ""))",
+            "Write \(dropIn) (mode 0600, ControlMaster auto, ControlPath \(controlPathValue)\(includeKeychain ? ", IgnoreUnknown UseKeychain" : ""))",
             "Ensure managed `Host *` + `Include \(Self.dropInRelPath)` block sits at bottom of \(sshConfig) (mode 0600)",
         ]
         if dryRun {
@@ -345,7 +488,7 @@ public struct NetSSHMuxRule: SettingRule {
                 records.append(RevertRecord(ruleID: metadata.id, kind: .removeDirectoryIfEmpty, summary: "Remove \(sshDir) if empty", payload: ["path": sshDir]))
             }
 
-            let expectedDropIn = Self.dropInContent(includeMacOSKeychain: includeKeychain) + "\n"
+            let expectedDropIn = Self.dropInContent(includeMacOSKeychain: includeKeychain, controlPath: controlPathValue) + "\n"
             if (try? context.fs.readString(atPath: dropIn)) != expectedDropIn {
                 try RuleHelpers.writeManagedFile(
                     ruleID: metadata.id,

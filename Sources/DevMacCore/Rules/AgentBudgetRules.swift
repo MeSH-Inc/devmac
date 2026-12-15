@@ -30,11 +30,27 @@ public struct AgentConcurrencyEnvRule: SettingRule {
         let (expectedBody, plan) = renderBody(context: context)
         let configured = RuleHelpers.shellEnvSectionMatches(section: "agent-budget", expectedBody: expectedBody, preFormatted: false, context: context)
         if configured {
-            return AuditReportItem(
-                metadata: metadata,
-                status: .configured,
-                detail: "Cross-toolchain agent concurrency budget active (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads), UV_CONCURRENT_BUILDS=\(plan.uvConcurrentBuilds))."
-            )
+            switch RuleHelpers.inspectZshNonInteractiveEnv(context: context) {
+            case .earlyReturnInZshrc(let line):
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .warning,
+                    detail: "Cross-toolchain thread caps are in \(context.shellEnvFile), but ~/.zshrc exits early for non-interactive shells on line \(line) before sourcing devmac (and ~/.zshenv does not source devmac). Non-interactive `zsh -c` agent subshells will not inherit these caps.",
+                    remediation: "Add `[ -f \"$HOME/.config/devmac/env.zsh\" ] && . \"$HOME/.config/devmac/env.zsh\"` to ~/.zshenv if your coding agents spawn non-interactive zsh."
+                )
+            case .zshrcOnly:
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .configured,
+                    detail: "Cross-toolchain agent concurrency budget active (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads), UV_CONCURRENT_BUILDS=\(plan.uvConcurrentBuilds)). Note: hooked via ~/.zshrc; if agents spawn non-interactive `zsh -c`, source ~/.config/devmac/env.zsh from ~/.zshenv."
+                )
+            case .coveredByZshenv, .notApplicable:
+                return AuditReportItem(
+                    metadata: metadata,
+                    status: .configured,
+                    detail: "Cross-toolchain agent concurrency budget active (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads), UV_CONCURRENT_BUILDS=\(plan.uvConcurrentBuilds))."
+                )
+            }
         }
         return AuditReportItem(
             metadata: metadata,
@@ -45,8 +61,12 @@ public struct AgentConcurrencyEnvRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        if audit(context: context).status == .configured {
+        let auditItem = audit(context: context)
+        if auditItem.status == .configured {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
+        }
+        if auditItem.status == .warning {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         let (body, plan) = renderBody(context: context)
         let cmd = "Write agent-budget thread caps to \(context.shellEnvFile) (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs))"

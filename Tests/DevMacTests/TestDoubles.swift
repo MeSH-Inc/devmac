@@ -23,6 +23,13 @@ final class MockCommandRunner: CommandRunner, @unchecked Sendable {
     private var handler: (String, [String]) -> CommandResult
     var isRoot: Bool = false
     var sudoAuthSucceeds: Bool = true
+    /// Entries formatted as `"<normalizedDomain>::<key>"` (e.g. `"NSGlobalDomain::KeyRepeat"` or `"com.apple.SoftwareUpdate::AutomaticallyInstallMacOSUpdates"`).
+    var forcedPreferences: Set<String> = []
+
+    func isPreferenceForced(domain: String, key: String) -> Bool {
+        let norm = Self.normalizePreferenceDomain(domain)
+        return forcedPreferences.contains("\(norm)::\(key)") || forcedPreferences.contains("\(domain)::\(key)")
+    }
 
     init(handler: @escaping (String, [String]) -> CommandResult = { _, _ in CommandResult(exitCode: 0, stdout: "", stderr: "") }) {
         self.handler = handler
@@ -75,12 +82,20 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     var loginShellPath: String = "/bin/zsh"
     var envVars: [String: String] = [:]
     var failWritesAtPaths: Set<String> = []
+    /// Explicit per-path stat overrides for deterministic POSIX ownership/mode testing.
+    var statOverrides: [String: PosixPathStat] = [:]
+    /// Logical paths (or prefixes like `"/Library/Application Support/pam-reattach"`) whose stat/lstat
+    /// calls should report root ownership (`uid = 0, gid = 0`) and `0755`/`0444` non-group-writable modes.
+    var rootOwnedPaths: Set<String> = []
     private let fm = FileManager.default
 
-    init() throws {
-        let base = NSTemporaryDirectory() + "devmac-tests-\(UUID().uuidString)"
+    init(homeSubpath: String = "home") throws {
+        // Keep default test sandbox home paths short (<=30 bytes) so macOS Unix domain socket
+        // (`sun_path` 104-byte) tests mirror realistic `/Users/<name>` paths unless a test opts into a long home.
+        let shortID = String(UUID().uuidString.prefix(8)).lowercased()
+        let base = "/tmp/dmt-\(shortID)"
         self.rootDir = base
-        self.homeDirectory = base + "/home"
+        self.homeDirectory = base + "/" + homeSubpath
         try fm.createDirectory(atPath: homeDirectory, withIntermediateDirectories: true)
     }
 
@@ -119,9 +134,49 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     func posixPermissions(atPath path: String) -> Int? {
+        if let ov = statOverrides[path] { return ov.mode & 0o777 }
         var st = stat()
         guard stat(resolveWriteTarget(path).path, &st) == 0 else { return nil }
         return Int(st.st_mode) & 0o777
+    }
+
+    private func makeSandboxStat(_ st: stat, logicalPath: String) -> PosixPathStat {
+        let fmt = st.st_mode & S_IFMT
+        let isDir = fmt == S_IFDIR
+        let isLink = fmt == S_IFLNK
+        let isReg = fmt == S_IFREG
+        let simulatedRoot = rootOwnedPaths.contains(logicalPath)
+            || logicalPath == "/"
+            || rootOwnedPaths.contains(where: { p in
+                let normP = p.hasSuffix("/") ? String(p.dropLast()) : p
+                return normP.hasPrefix(logicalPath.hasSuffix("/") ? logicalPath : logicalPath + "/")
+            })
+        let uid: UInt32 = simulatedRoot ? 0 : st.st_uid
+        let gid: UInt32 = simulatedRoot ? 0 : st.st_gid
+        let mode: Int = simulatedRoot ? (Int(st.st_mode) & ~0o022 & 0o7777) : (Int(st.st_mode) & 0o7777)
+        return PosixPathStat(uid: uid, gid: gid, mode: mode, isDirectory: isDir, isSymlink: isLink, isRegularFile: isReg)
+    }
+
+    func lstatInfo(atPath path: String) -> PosixPathStat? {
+        let norm = URL(fileURLWithPath: path).standardizedFileURL.path
+        if let ov = statOverrides[path] ?? statOverrides[norm] { return ov }
+        if norm == "/" {
+            return PosixPathStat(uid: 0, gid: 0, mode: 0o755, isDirectory: true, isSymlink: false, isRegularFile: false)
+        }
+        var st = stat()
+        guard lstat(mapPath(norm), &st) == 0 else { return nil }
+        return makeSandboxStat(st, logicalPath: norm)
+    }
+
+    func statInfo(atPath path: String) -> PosixPathStat? {
+        let norm = URL(fileURLWithPath: path).standardizedFileURL.path
+        if let ov = statOverrides[path] ?? statOverrides[norm] { return ov }
+        if norm == "/" {
+            return PosixPathStat(uid: 0, gid: 0, mode: 0o755, isDirectory: true, isSymlink: false, isRegularFile: false)
+        }
+        var st = stat()
+        guard stat(resolveWriteTarget(norm).path, &st) == 0 else { return nil }
+        return makeSandboxStat(st, logicalPath: norm)
     }
 
     func fileIdentity(atPath path: String) -> String? {
