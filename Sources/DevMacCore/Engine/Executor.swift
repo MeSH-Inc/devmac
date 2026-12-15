@@ -1258,8 +1258,9 @@ public enum DevMacEngine {
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "\(domain) \(key) already matches pre-apply value (\(prior)).", revertDisposition: .alreadyClean)
                 }
                 if let expectedApplied = appliedValue {
-                    if !defaultValueMatches(liveVal, expected: expectedApplied, type: appliedType) {
-                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(domain) \(key) was modified after apply (found '\(liveVal)', expected '\(expectedApplied)'); preserved your change.", revertDisposition: .conflict)
+                    let appliedTypeMatches = (record.payload["type"] == nil) || (liveType == nil) || (liveType == appliedType)
+                    if !appliedTypeMatches || !defaultValueMatches(liveVal, expected: expectedApplied, type: appliedType) {
+                        return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: \(domain) \(key) was modified after apply (found '\(liveVal)' [\(liveType ?? "unknown")], expected '\(expectedApplied)' [\(appliedType)]); preserved your change.", revertDisposition: .conflict)
                     }
                 } else {
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: legacy receipt lacks appliedValue for \(domain) \(key) (live value '\(liveVal)'); refusing to overwrite without verifying post-apply edits.", revertDisposition: .conflict)
@@ -1352,12 +1353,64 @@ public enum DevMacEngine {
             let scheduleRepo = record.payload["scheduleRepo"]
             let hasPriorRegisteredKey = record.payload["priorRegisteredRepos"] != nil
             let priorRegisteredSet = Set((record.payload["priorRegisteredRepos"] ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }.map { canonicalPath($0) })
-            let createdSchedulePlists = (record.payload["createdSchedulePlists"] ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }
-            var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String)] = []
+            var createdSchedulePlists: [(file: String, postSHA: String?)] = []
+            for line in (record.payload["createdSchedulePlists"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
+                let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                let sha = parts.count >= 2 && !parts[1].isEmpty ? parts[1] : nil
+                createdSchedulePlists.append((parts[0], sha))
+            }
+            var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String, backupSHA: String?, postSHA: String?)] = []
             for line in (record.payload["priorSchedulePlists"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
                 let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 if parts.count >= 3 {
-                    priorScheduleMeta.append((parts[0], parts[1] == "true", parts[2]))
+                    let bakSHA = parts.count >= 4 && !parts[3].isEmpty ? parts[3] : nil
+                    let postSHA = parts.count >= 5 && !parts[4].isEmpty ? parts[4] : nil
+                    priorScheduleMeta.append((parts[0], parts[1] == "true", parts[2], bakSHA, postSHA))
+                }
+            }
+
+            // R7-02: Verify external volumes backing any registered maintenance repo/commonDir BEFORE treating missing dirs as deleted!
+            var requiredExtVolumes: [String: String?] = [:]
+            for line in (record.payload["externalVolumes"] ?? "").components(separatedBy: .newlines) where !line.isEmpty {
+                let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                let uuid = parts.count >= 2 && !parts[1].isEmpty ? parts[1] : nil
+                requiredExtVolumes[parts[0]] = uuid
+            }
+            for candidate in repos + (scheduleRepo.map { [$0] } ?? []) {
+                if let vol = volumeRoot(from: candidate), requiredExtVolumes[vol] == nil {
+                    requiredExtVolumes[vol] = nil
+                }
+            }
+            for vol in requiredExtVolumes.keys.sorted() {
+                if !fs.isDirectory(atPath: vol) {
+                    return ActionOutcome(
+                        ruleID: record.ruleID,
+                        title: record.summary,
+                        status: .skipped,
+                        detail: "External volume \(vol) is unmounted; deferred git maintenance revert until reconnected.",
+                        revertDisposition: .deferredUnmountedVolume
+                    )
+                }
+                if let expectedUUID = requiredExtVolumes[vol] ?? nil, !expectedUUID.isEmpty {
+                    guard let liveInfo = VolumeInspector.inspectVolume(atPath: vol, runner: runner, fs: fs),
+                          let liveUUID = liveInfo.volumeUUID else {
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .failed,
+                            detail: "Could not verify volume UUID at \(vol) (expected \(expectedUUID)); refusing to revert git maintenance on unverified disk.",
+                            revertDisposition: .failed
+                        )
+                    }
+                    if liveUUID != expectedUUID {
+                        return ActionOutcome(
+                            ruleID: record.ruleID,
+                            title: record.summary,
+                            status: .failed,
+                            detail: "Volume UUID mismatch at \(vol) (expected \(expectedUUID), found \(liveUUID)); refusing to revert git maintenance on replacement disk.",
+                            revertDisposition: .failed
+                        )
+                    }
                 }
             }
 
@@ -1503,13 +1556,20 @@ public enum DevMacEngine {
                 }
             }
 
-            // R6-10 + Opus P1-1: Restore prior partial schedule OR stop newly installed schedule (even when preexisting user repos remain registered!).
+            // R6-10 + Opus P1-1 + R7-03 + Opus P2-1: Restore prior partial schedule with full backup & SHA verification
+            // OR stop newly installed schedule (even when preexisting user repos remain registered!).
             let agentDir = fs.expandTilde("~/Library/LaunchAgents")
             let uid = getuid()
             if !priorScheduleMeta.isEmpty {
-                for file in createdSchedulePlists {
-                    let full = "\(agentDir)/\(file)"
-                    let label = String(file.dropLast(".plist".count))
+                for created in createdSchedulePlists {
+                    let full = "\(agentDir)/\(created.file)"
+                    let label = String(created.file.dropLast(".plist".count))
+                    if fs.fileExists(atPath: full), let expectedPost = created.postSHA,
+                       let liveData = try? fs.readData(atPath: full),
+                       RuleHelpers.sha256Hex(of: liveData) != expectedPost {
+                        conflicts.append("schedule plist \(full) was modified after apply; preserved your change")
+                        continue
+                    }
                     if let err = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner) {
                         failures.append(err)
                     } else if fs.fileExists(atPath: full) {
@@ -1520,16 +1580,47 @@ public enum DevMacEngine {
                 for priorItem in priorScheduleMeta {
                     let full = "\(agentDir)/\(priorItem.file)"
                     let label = String(priorItem.file.dropLast(".plist".count))
-                    if !priorItem.backupPath.isEmpty, let bakData = try? fs.readData(atPath: priorItem.backupPath) {
-                        _ = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner)
+                    let verifiedBackup: Data
+                    switch loadVerifiedBackup(
+                        backupPath: priorItem.backupPath.isEmpty ? nil : priorItem.backupPath,
+                        expectedBackupSHA256: priorItem.backupSHA,
+                        targetPath: full,
+                        fs: fs
+                    ) {
+                    case .failed(let err):
+                        failures.append(err)
+                        continue
+                    case .verified(let data):
+                        verifiedBackup = data
+                    }
+                    let backupSHA = priorItem.backupSHA ?? RuleHelpers.sha256Hex(of: verifiedBackup)
+                    var alreadyMatchesBackup = false
+                    if fs.fileExists(atPath: full), let liveData = try? fs.readData(atPath: full) {
+                        let liveSHA = RuleHelpers.sha256Hex(of: liveData)
+                        if liveSHA == backupSHA {
+                            alreadyMatchesBackup = true
+                        } else if let expectedPost = priorItem.postSHA, liveSHA != expectedPost {
+                            conflicts.append("schedule plist \(full) was modified after apply; preserved your change")
+                            continue
+                        }
+                    }
+                    if !alreadyMatchesBackup {
+                        if let err = verifiedBootout(target: "gui/\(uid)/\(label)", useSudo: false, runner: runner) {
+                            failures.append(err)
+                            continue
+                        }
                         do {
-                            try fs.writeData(bakData, toPath: full)
-                            if priorItem.loaded {
-                                let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", full])
-                                if !boot.succeeded { failures.append("re-bootstrap \(full): \(boot.stderr)") }
-                            }
+                            try fs.writeData(verifiedBackup, toPath: full)
                         } catch {
                             failures.append("restore \(full): \(error.localizedDescription)")
+                            continue
+                        }
+                    }
+                    if priorItem.loaded {
+                        let isLoaded = runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(label)"]).succeeded
+                        if !isLoaded {
+                            let boot = runner.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", full])
+                            if !boot.succeeded { failures.append("re-bootstrap \(full): \(boot.stderr)") }
                         }
                     }
                 }

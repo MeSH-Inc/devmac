@@ -778,4 +778,128 @@ final class Round6HardeningTests: XCTestCase {
         let escaped = RuleHelpers.tomlBasicString("a\u{000C}b\u{001B}c\u{007F}d")
         XCTAssertEqual(escaped, "\"a\\fb\\u001Bc\\u007Fd\"")
     }
+
+    // MARK: - 9. Round 7 Polish Regressions (R7-01, R7-02, R7-03 + Opus P2-1, R7-05, R7-06, R7-10, Opus Nit-1 & Nit-2)
+
+    func testRound7PolishParentSymlinkExtVolumeOfflineGitScheduleIntegrityNoSudoSSHAndTypeChecks() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+        let volPath = "/Volumes/ExtProj"
+        try fs.createDirectory(atPath: "\(volPath)/cargo")
+        try fs.createDirectory(atPath: "\(volPath)/repos/proj/.git")
+
+        // R7-01: Regular file created inside a symlinked parent dir (`~/.cargo -> /Volumes/ExtProj/cargo`)
+        // must record volume & UUID and defer when SSD is disconnected instead of marking absent/complete!
+        let cargoDirLink = fs.expandTilde("~/.cargo")
+        try FileManager.default.createSymbolicLink(atPath: cargoDirLink, withDestinationPath: "\(volPath)/cargo")
+        var mounted = true
+        let volRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/sbin/diskutil", args == ["info", "-plist", volPath] {
+                return mounted
+                    ? CommandResult(exitCode: 0, stdout: self.apfsPlist(mountPoint: volPath, name: "ExtProj", uuid: "UUID-R7-01"), stderr: "")
+                    : CommandResult(exitCode: 1, stdout: "", stderr: "unmounted")
+            }
+            if exe == "/usr/bin/which", args == ["git"] { return CommandResult(exitCode: 0, stdout: "/opt/homebrew/bin/git\n", stderr: "") }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let store = ReceiptStore(fs: fs)
+        let ctx1 = SettingContext(fs: fs, runner: volRunner, hardware: studioHardware, profile: .agentic, backupDirectory: store.backupDirectory(forReceiptID: "r7-01"))
+        var recs1: [RevertRecord] = []
+        let cargoFile = fs.expandTilde("~/.cargo/config.toml")
+        try RuleHelpers.writeManagedFile(ruleID: "rust.cargo-config", path: cargoFile, content: "[build]\njobs = 4\n", summary: "Cargo", context: ctx1, records: &recs1)
+        XCTAssertEqual(recs1.first?.payload["volume"], volPath)
+        XCTAssertEqual(recs1.first?.payload["volumeUUID"], "UUID-R7-01")
+        mounted = false
+        try fs.removeItem(atPath: volPath)
+        let r701Rev = DevMacEngine.revert(
+            receipt: StateReceipt(id: "r7-01", createdAtISO8601: "2026-12-14T00:00:00Z", profile: .agentic, macOSVersion: "15.4", backupDirectory: "", records: recs1),
+            fs: fs,
+            runner: volRunner,
+            allowSudo: false,
+            dryRun: false
+        )
+        XCTAssertEqual(r701Rev.deferredUnmountedCount, 1, "Unmounted symlinked parent ~/.cargo must defer cleanly")
+
+        // R7-02: Offline git maintenance repo on external SSD defers cleanly instead of treating as deleted!
+        let r702Rec = RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Git maint", payload: [
+            "repos": "\(volPath)/repos/proj",
+            "externalVolumes": "\(volPath)\tUUID-R7-01",
+            "stopSchedule": "false",
+        ])
+        let r702Rev = DevMacEngine.revert(
+            receipt: StateReceipt(id: "r7-02", createdAtISO8601: "2026-12-14T00:00:00Z", profile: .agentic, macOSVersion: "15.4", backupDirectory: "", records: [r702Rec]),
+            fs: fs,
+            runner: volRunner,
+            allowSudo: false,
+            dryRun: false
+        )
+        XCTAssertEqual(r702Rev.deferredUnmountedCount, 1, "Offline external git maintenance repo must defer instead of marking deleted")
+
+        // R7-03 + Opus P2-1: Modified post-apply schedule plist conflicts instead of being overwritten/deleted, AND missing backup fails!
+        let agentsDir = fs.expandTilde("~/Library/LaunchAgents")
+        try fs.createDirectory(atPath: agentsDir)
+        let dailyPath = "\(agentsDir)/org.git-scm.git.daily.plist"
+        try fs.writeString("<plist>user-edited-daily</plist>", toPath: dailyPath)
+        let r703Rec = RevertRecord(ruleID: "git.maintenance", kind: .gitMaintenanceUnregister, summary: "Git sched", payload: [
+            "repos": "",
+            "priorSchedulePlists": "org.git-scm.git.hourly.plist\ttrue\t/nonexistent/hourly.bak\tdeadbeef\tfeedface",
+            "createdSchedulePlists": "org.git-scm.git.daily.plist\tabcd1234",
+            "stopSchedule": "false",
+        ])
+        let r703Rev = DevMacEngine.revert(
+            receipt: StateReceipt(id: "r7-03", createdAtISO8601: "2026-12-14T00:00:00Z", profile: .agentic, macOSVersion: "15.4", backupDirectory: "", records: [r703Rec]),
+            fs: fs,
+            runner: volRunner,
+            allowSudo: false,
+            dryRun: false
+        )
+        XCTAssertEqual(r703Rev.failedCount, 1, "Missing prior schedule backup must fail instead of silently succeeding")
+        XCTAssertEqual(try fs.readString(atPath: dailyPath), "<plist>user-edited-daily</plist>", "Post-apply edited schedule plist must never be deleted")
+
+        // R7-05: `--no-sudo` skips `headless.ssh-hardening` cleanly even when `sshd_config` has `Match` blocks without `SSH_CONNECTION`!
+        let pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@devmac\n"
+        try fs.writeString(pubKey, toPath: fs.expandTilde("~/.ssh/authorized_keys"))
+        try fs.writeString("Match User deploy\n  PasswordAuthentication yes\n", toPath: "/etc/ssh/sshd_config")
+        let sshRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/ssh-keygen" { return CommandResult(exitCode: 0, stdout: "256 SHA256:abc test (ED25519)\n", stderr: "") }
+            if exe == "/usr/sbin/sshd", args.contains("-T") {
+                return CommandResult(exitCode: 0, stdout: "passwordauthentication yes\nkbdinteractiveauthentication yes\npubkeyauthentication yes\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let noSudoSSHCtx = SettingContext(fs: fs, runner: sshRunner, hardware: studioHardware, profile: .agentic, role: .headless, allowSudo: false, enabledModules: [.headless])
+        let noSudoRes = try DevMacEngine.apply(context: noSudoSSHCtx, dryRun: false, onlyIDs: ["headless.ssh-hardening"])
+        XCTAssertEqual(noSudoRes.outcomes.first?.status, .skipped, "`--no-sudo` must skip headless SSH rule cleanly despite Match blocks")
+
+        // R7-06: `defaultsRestore` rejects live plist type mismatch against applied type (string "1" != bool true)!
+        let typeRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/defaults", args == ["read", "com.apple.finder", "ShowPathbar"] {
+                return CommandResult(exitCode: 0, stdout: "1\n", stderr: "")
+            }
+            if exe == "/usr/bin/defaults", args == ["read-type", "com.apple.finder", "ShowPathbar"] {
+                return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let typeRec = RevertRecord(ruleID: "desktop.finder", kind: .defaultsRestore, summary: "Type mismatch", payload: [
+            "domain": "com.apple.finder",
+            "key": "ShowPathbar",
+            "prior": "0",
+            "priorType": "bool",
+            "type": "bool",
+            "appliedValue": "true",
+        ])
+        let typeRev = DevMacEngine.revert(
+            receipt: StateReceipt(id: "r7-06", createdAtISO8601: "2026-12-14T00:00:00Z", profile: .agentic, macOSVersion: "15.4", backupDirectory: "", records: [typeRec]),
+            fs: fs,
+            runner: typeRunner,
+            allowSudo: false,
+            dryRun: false
+        )
+        XCTAssertEqual(typeRev.conflictCount, 1, "Live string '1' must not match applied bool 'true'")
+
+        // Opus Nit-1 & Nit-2 + R7-10: Mid-word `#` in shell value, fish `set -e _devmac_nofile`, and non-lowering `ulimit -Sn` messages!
+        XCTAssertTrue(RuleHelpers.shellTextDefinesEnv(varName: "TAG", expectedValue: "a#b", in: "export TAG=a#b # trailing comment\n"))
+        XCTAssertTrue(MaxFilesLimitRule.renderShellUlimitBody(for: .fish).contains("set -e _devmac_nofile"))
+    }
 }

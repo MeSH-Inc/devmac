@@ -246,8 +246,9 @@ public struct GitMaintenanceRule: SettingRule {
         let priorRegisteredList = registered.sorted()
         let agentDir = context.fs.expandTilde("~/Library/LaunchAgents")
         let uid = getuid()
-        // R6-10: Snapshot prior schedule plists (existence, loaded state, and backup copy) so partial-schedule repairs revert cleanly!
-        var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String)] = []
+        // R6-10 + R7-03 + Opus P2-1: Snapshot & reliably back up prior schedule plists BEFORE mutating;
+        // fail closed if any backup read/write fails instead of proceeding without rollback data!
+        var priorScheduleMeta: [(file: String, loaded: Bool, backupPath: String, backupSHA: String)] = []
         var priorScheduleSet = Set<String>()
         if !hadCompleteSchedule {
             for file in Self.requiredSchedulePlists {
@@ -256,20 +257,34 @@ public struct GitMaintenanceRule: SettingRule {
                     priorScheduleSet.insert(file)
                     let label = String(file.dropLast(".plist".count))
                     let loaded = context.runner.run("/bin/launchctl", ["print", "gui/\(uid)/\(label)"]).succeeded
-                    var bakPath = ""
-                    if let data = try? context.fs.readData(atPath: full) {
-                        do {
-                            try RuleHelpers.ensureBackupDirectory(context: context)
-                            let dest = "\(context.backupDirectory)/\(file).bak"
-                            try context.fs.writeData(data, toPath: dest)
-                            bakPath = dest
-                        } catch {}
+                    do {
+                        let data = try context.fs.readData(atPath: full)
+                        try RuleHelpers.ensureBackupDirectory(context: context)
+                        let dest = "\(context.backupDirectory)/\(file).bak"
+                        try context.fs.writeData(data, toPath: dest)
+                        let sha = RuleHelpers.sha256Hex(of: data)
+                        priorScheduleMeta.append((file, loaded, dest, sha))
+                    } catch {
+                        return ActionOutcome(
+                            ruleID: metadata.id,
+                            title: metadata.title,
+                            status: .failed,
+                            detail: "Could not back up existing schedule plist \(full) before repair: \(error.localizedDescription)"
+                        )
                     }
-                    priorScheduleMeta.append((file, loaded, bakPath))
                 }
             }
         }
         var createdSchedulePlists: [String] = []
+        var externalVolumes: [String: String] = [:]
+
+        func recordExternalVolume(for path: String) {
+            let resolved = RuleHelpers.resolveDestinationPath(atPath: path, fs: context.fs)
+            if let vol = RuleHelpers.externalVolumeRoot(from: resolved), externalVolumes[vol] == nil {
+                let uuid = VolumeInspector.inspectVolume(atPath: vol, runner: context.runner, fs: context.fs)?.volumeUUID ?? ""
+                externalVolumes[vol] = uuid
+            }
+        }
 
         func refreshCreatedSchedulePlists() {
             createdSchedulePlists = Self.requiredSchedulePlists.filter { file in
@@ -294,6 +309,8 @@ public struct GitMaintenanceRule: SettingRule {
             } else {
                 key = repo
             }
+            recordExternalVolume(for: repo)
+            recordExternalVolume(for: key)
             let ident = context.fs.fileIdentity(atPath: key) ?? ""
             return (key, ident)
         }
@@ -305,7 +322,14 @@ public struct GitMaintenanceRule: SettingRule {
                 return "\(k)\t\(s.priorAuto)\t\(s.priorStrat)\t\(s.appliedAuto)\t\(s.appliedStrat)"
             }
             let mapLines = repoCommonDirs.map { "\($0.repo)\t\($0.commonDir)\t\($0.identity)" }
-            let priorSchedLines = priorScheduleMeta.map { "\($0.file)\t\($0.loaded ? "true" : "false")\t\($0.backupPath)" }
+            let priorSchedLines = priorScheduleMeta.map { item -> String in
+                let postSHA = (try? context.fs.readData(atPath: "\(agentDir)/\(item.file)")).map { RuleHelpers.sha256Hex(of: $0) } ?? ""
+                return "\(item.file)\t\(item.loaded ? "true" : "false")\t\(item.backupPath)\t\(item.backupSHA)\t\(postSHA)"
+            }
+            let createdSchedLines = createdSchedulePlists.map { file -> String in
+                let postSHA = (try? context.fs.readData(atPath: "\(agentDir)/\(file)")).map { RuleHelpers.sha256Hex(of: $0) } ?? ""
+                return postSHA.isEmpty ? file : "\(file)\t\(postSHA)"
+            }
             var payload: [String: String] = [
                 "repos": added.joined(separator: "\n"),
                 "priorRegisteredRepos": priorRegisteredList.joined(separator: "\n"),
@@ -318,8 +342,11 @@ public struct GitMaintenanceRule: SettingRule {
             if !priorSchedLines.isEmpty {
                 payload["priorSchedulePlists"] = priorSchedLines.joined(separator: "\n")
             }
-            if !createdSchedulePlists.isEmpty {
-                payload["createdSchedulePlists"] = createdSchedulePlists.joined(separator: "\n")
+            if !createdSchedLines.isEmpty {
+                payload["createdSchedulePlists"] = createdSchedLines.joined(separator: "\n")
+            }
+            if !externalVolumes.isEmpty {
+                payload["externalVolumes"] = externalVolumes.keys.sorted().map { "\($0)\t\(externalVolumes[$0] ?? "")" }.joined(separator: "\n")
             }
             if let scheduleRepo {
                 payload["scheduleRepo"] = scheduleRepo
@@ -349,12 +376,13 @@ public struct GitMaintenanceRule: SettingRule {
                 let postAny = hasAnyMaintenanceSchedulePlist(fs: context.fs)
                 refreshCreatedSchedulePlists()
                 let postLocal = readRepoLocalMaintenance(repairRepo)
+                let localChanged = postLocal.auto != priorLocal.auto || postLocal.strat != priorLocal.strat
                 if startRes.succeeded {
                     if !hadAnySchedule {
                         startedNewSchedule = true
                     }
                     scheduleRepo = repairRepo
-                    if postLocal.auto != priorLocal.auto || postLocal.strat != priorLocal.strat {
+                    if localChanged {
                         commonDirSnapshots[cdKey] = (priorLocal.auto, priorLocal.strat, postLocal.auto, postLocal.strat)
                         repoCommonDirs.append((repairRepo, cdKey, cdIdent))
                     }
@@ -369,10 +397,10 @@ public struct GitMaintenanceRule: SettingRule {
                         commands: cmds
                     )
                 } else {
-                    if (!hadAnySchedule && postAny) || !createdSchedulePlists.isEmpty {
-                        startedNewSchedule = !hadAnySchedule
+                    if (!hadAnySchedule && postAny) || !createdSchedulePlists.isEmpty || localChanged {
+                        startedNewSchedule = !hadAnySchedule && postAny
                         scheduleRepo = repairRepo
-                        if postLocal.auto != priorLocal.auto || postLocal.strat != priorLocal.strat {
+                        if localChanged {
                             commonDirSnapshots[cdKey] = (priorLocal.auto, priorLocal.strat, postLocal.auto, postLocal.strat)
                             repoCommonDirs.append((repairRepo, cdKey, cdIdent))
                         }

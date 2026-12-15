@@ -747,6 +747,12 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             )
         }
 
+        let cmd = "sudo install -m 0644 \(Self.dropInPath) (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no)"
+        // R7-05: Respect `--no-sudo` before privileged SSH refusal so user-only applies skip cleanly!
+        guard context.allowSudo else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
+        }
+
         // Opus P2-4: Evaluate the Match-block / no-SSH-session refusal BEFORE `if dryRun` so dry-run never promises an install that live apply will refuse!
         if Self.hasActiveSSHDMatchBlocks(fs: context.fs) && Self.activeSSHClientIP(fs: context.fs) == nil {
             return ActionOutcome(
@@ -757,10 +763,6 @@ public struct HeadlessSSHHardeningRule: SettingRule {
             )
         }
 
-        let cmd = "sudo install -m 0644 \(Self.dropInPath) (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin no)"
-        guard context.allowSudo else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
-        }
         if dryRun {
             return ActionOutcome(
                 ruleID: metadata.id,

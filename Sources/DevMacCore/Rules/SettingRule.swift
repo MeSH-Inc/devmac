@@ -461,6 +461,22 @@ public enum RuleHelpers {
         records[idx].payload["postApplySHA256"] = sha256Hex(of: data)
     }
 
+    /// Resolves symlinks along existing parent directories AND the leaf itself (R7-01),
+    /// so files created inside symlinked directories (e.g. `~/.cargo -> /Volumes/SSD/cargo`)
+    /// accurately reveal their backing `/Volumes/<Name>` mount root!
+    public static func resolveDestinationPath(atPath path: String, fs: FileSystemProviding) -> String {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var current = ""
+        for comp in components {
+            current = current.isEmpty ? "/\(comp)" : "\(current)/\(comp)"
+            if fs.isSymlink(atPath: current) {
+                current = fs.resolveSymlinkTarget(atPath: current)
+            }
+        }
+        return current.isEmpty ? normalized : current
+    }
+
     /// Writes a user file atomically with pre-write backup, dangling-symlink tracking, mode preservation,
     /// non-managed content change tracking, post-write SHA-256 fingerprint, AND mandatory receipt checkpointing.
     /// Commits the revert record ONLY AFTER `writeString` succeeds so failed writes never leave
@@ -480,7 +496,7 @@ public enum RuleHelpers {
         let existingRecordIdx = records.firstIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path })
         let wasSymlink = context.fs.isSymlink(atPath: path)
         let existedBefore = context.fs.fileExists(atPath: path)
-        let resolvedTargetPath = wasSymlink ? context.fs.resolveSymlinkTarget(atPath: path) : path
+        let resolvedTargetPath = Self.resolveDestinationPath(atPath: path, fs: context.fs)
         let priorPerms = existedBefore ? context.fs.posixPermissions(atPath: resolvedTargetPath) : nil
         var stagedBackupPath: String? = nil
         var stagedBackupSHA: String? = nil
@@ -855,22 +871,27 @@ public enum RuleHelpers {
             var inDouble = false
             var inSingle = false
             var escaped = false
+            var prevWasWhitespace = true
             for ch in raw {
                 if inDouble {
                     out.append(ch)
                     if escaped { escaped = false }
                     else if ch == "\\" { escaped = true }
                     else if ch == "\"" { inDouble = false }
+                    prevWasWhitespace = false
                     continue
                 }
                 if inSingle {
                     out.append(ch)
                     if ch == "'" { inSingle = false }
+                    prevWasWhitespace = false
                     continue
                 }
-                if ch == "#" { break }
+                // Opus R7 Nit-1: In POSIX/fish shells, `#` starts a comment only at the start of a word!
+                if ch == "#" && prevWasWhitespace { break }
                 if ch == "\"" { inDouble = true }
                 else if ch == "'" { inSingle = true }
+                prevWasWhitespace = ch.isWhitespace
                 out.append(ch)
             }
             return out

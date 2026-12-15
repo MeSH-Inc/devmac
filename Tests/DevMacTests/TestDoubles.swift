@@ -143,18 +143,22 @@ final class SandboxFileSystem: FileSystemProviding, @unchecked Sendable {
     }
 
     private func resolveWriteTarget(_ path: String) -> URL {
-        var current = URL(fileURLWithPath: mapPath(path))
-        for _ in 0..<16 {
-            guard let dest = try? fm.destinationOfSymbolicLink(atPath: current.path) else {
-                break
-            }
-            if dest.hasPrefix("/") {
-                current = URL(fileURLWithPath: mapPath(dest)).standardizedFileURL
-            } else {
-                current = current.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
+        let initial = URL(fileURLWithPath: mapPath(path)).standardizedFileURL.path
+        let components = initial.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var current = ""
+        for comp in components {
+            current = current.isEmpty ? "/\(comp)" : "\(current)/\(comp)"
+            var hops = 0
+            while hops < 16, let dest = try? fm.destinationOfSymbolicLink(atPath: current) {
+                hops += 1
+                if dest.hasPrefix("/") {
+                    current = URL(fileURLWithPath: mapPath(dest)).standardizedFileURL.path
+                } else {
+                    current = URL(fileURLWithPath: current).deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL.path
+                }
             }
         }
-        return current
+        return URL(fileURLWithPath: current.isEmpty ? initial : current)
     }
 
     func writeString(_ content: String, toPath path: String, posixPermissions: Int?) throws {

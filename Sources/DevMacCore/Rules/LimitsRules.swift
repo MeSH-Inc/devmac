@@ -97,6 +97,7 @@ public struct MaxFilesLimitRule: SettingRule {
             if test "$_devmac_nofile" != "unlimited"; and string match -rq '^[0-9]+$' -- "$_devmac_nofile"; and test "$_devmac_nofile" -lt \(softLimit)
               ulimit -Sn \(softLimit) 2>/dev/null; or true
             end
+            set -e _devmac_nofile
             """
         case .zsh, .bash:
             return """
@@ -193,14 +194,14 @@ public struct MaxFilesLimitRule: SettingRule {
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
-                detail: "launchd maxfiles is \(limits.soft)/\(limits.hard) (\(persistenceDesc)) and shell ulimit -n \(Self.softLimit) is configured."
+                detail: "launchd maxfiles is \(limits.soft)/\(limits.hard) (\(persistenceDesc)) and non-lowering shell `ulimit -Sn \(Self.softLimit)` guard is configured."
             )
         }
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
             detail: "launchd maxfiles is \(limits.soft)/\(limits.hard) (daemon matches: \(state.daemonMatches ? "yes" : "no"), daemon loaded: \(state.daemonLoaded ? "yes" : "no"), shell ulimit: \(state.shellSet ? "yes" : "no")).",
-            remediation: "Install/load \(Self.launchDaemonPath) and set `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile)."
+            remediation: "Install/load \(Self.launchDaemonPath) and configure non-lowering `ulimit -Sn \(Self.softLimit)` guard in \(context.shellEnvFile)."
         )
     }
 
@@ -296,7 +297,7 @@ public struct MaxFilesLimitRule: SettingRule {
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .applied,
-                detail: "Configured shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (preserved stronger preexisting launchd limits).",
+                detail: "Configured non-lowering shell `ulimit -Sn \(Self.softLimit)` guard in \(context.shellEnvFile) (preserved stronger preexisting launchd limits).",
                 commands: cmds
             )
         }
@@ -307,8 +308,8 @@ public struct MaxFilesLimitRule: SettingRule {
                     ruleID: metadata.id,
                     title: metadata.title,
                     status: .applied,
-                    detail: "Configured shell `ulimit -n \(Self.softLimit)` in \(context.shellEnvFile) (skipped system LaunchDaemon because --no-sudo was specified).",
-                    commands: ["Write ulimit -n \(Self.softLimit) to \(context.shellEnvFile)"]
+                    detail: "Configured non-lowering shell `ulimit -Sn \(Self.softLimit)` guard in \(context.shellEnvFile) (skipped system LaunchDaemon because --no-sudo was specified).",
+                    commands: ["Write non-lowering `ulimit -Sn \(Self.softLimit)` guard to \(context.shellEnvFile)"]
                 )
             }
             return ActionOutcome(

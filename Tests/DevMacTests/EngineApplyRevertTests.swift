@@ -287,10 +287,13 @@ final class EngineApplyRevertTests: XCTestCase {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
         var defaultsStore: [String: String] = [:]
+        var defaultsTypes: [String: String] = [:]
         let runner = MockCommandRunner { exe, args in
             if exe == "/usr/bin/defaults", args.first == "read-type", args.count >= 3 {
-                if defaultsStore["\(args[1])::\(args[2])"] != nil {
-                    return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "")
+                let k = "\(args[1])::\(args[2])"
+                if defaultsStore[k] != nil {
+                    let t = defaultsTypes[k] ?? "string"
+                    return CommandResult(exitCode: 0, stdout: "Type is \(t)\n", stderr: "")
                 }
                 return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
             }
@@ -301,11 +304,19 @@ final class EngineApplyRevertTests: XCTestCase {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
             }
             if exe == "/usr/bin/defaults", args.first == "write", args.count >= 5 {
-                defaultsStore["\(args[1])::\(args[2])"] = args[4]
+                let k = "\(args[1])::\(args[2])"
+                defaultsStore[k] = args[4]
+                switch args[3] {
+                case "-bool": defaultsTypes[k] = "boolean"
+                case "-int": defaultsTypes[k] = "integer"
+                case "-float": defaultsTypes[k] = "float"
+                default: defaultsTypes[k] = "string"
+                }
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if exe == "/usr/bin/defaults", args.first == "delete", args.count >= 3 {
                 defaultsStore.removeValue(forKey: "\(args[1])::\(args[2])")
+                defaultsTypes.removeValue(forKey: "\(args[1])::\(args[2])")
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
@@ -500,10 +511,13 @@ final class EngineApplyRevertTests: XCTestCase {
         let fs = try SandboxFileSystem()
         defer { fs.cleanup() }
         var defaultsStore: [String: String] = [:]
+        var defaultsTypes: [String: String] = [:]
         let runner = MockCommandRunner { exe, args in
             if exe == "/usr/bin/defaults", args.first == "read-type", args.count >= 3 {
-                if defaultsStore["\(args[1])::\(args[2])"] != nil {
-                    return CommandResult(exitCode: 0, stdout: "Type is string\n", stderr: "")
+                let k = "\(args[1])::\(args[2])"
+                if defaultsStore[k] != nil {
+                    let t = defaultsTypes[k] ?? "string"
+                    return CommandResult(exitCode: 0, stdout: "Type is \(t)\n", stderr: "")
                 }
                 return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
             }
@@ -514,11 +528,19 @@ final class EngineApplyRevertTests: XCTestCase {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "missing")
             }
             if exe == "/usr/bin/defaults", args.first == "write", args.count >= 5 {
-                defaultsStore["\(args[1])::\(args[2])"] = args[4]
+                let k = "\(args[1])::\(args[2])"
+                defaultsStore[k] = args[4]
+                switch args[3] {
+                case "-bool": defaultsTypes[k] = "boolean"
+                case "-int": defaultsTypes[k] = "integer"
+                case "-float": defaultsTypes[k] = "float"
+                default: defaultsTypes[k] = "string"
+                }
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if exe == "/usr/bin/defaults", args.first == "delete", args.count >= 3 {
                 defaultsStore.removeValue(forKey: "\(args[1])::\(args[2])")
+                defaultsTypes.removeValue(forKey: "\(args[1])::\(args[2])")
                 return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")
