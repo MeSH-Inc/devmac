@@ -3,19 +3,53 @@ import Foundation
 @testable import DevMacCore
 
 final class CLIIntegrationTests: XCTestCase {
+    private var sandboxHome: String!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let dir = "/tmp/dmcli-\(UUID().uuidString.prefix(8).lowercased())"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        sandboxHome = dir
+    }
+
+    override func tearDownWithError() throws {
+        if let dir = sandboxHome {
+            try? FileManager.default.removeItem(atPath: dir)
+        }
+        sandboxHome = nil
+        try super.tearDownWithError()
+    }
+
     private func binaryURL() -> URL {
         let productsDir = Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
         return productsDir.appendingPathComponent("devmac")
     }
 
-    private func runCLI(_ args: [String], stdinNull: Bool = true) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+    private func runCLI(
+        _ args: [String],
+        stdinNull: Bool = true,
+        useLiveHome: Bool = false
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let bin = binaryURL()
         guard FileManager.default.isExecutableFile(atPath: bin.path) else {
+            if ProcessInfo.processInfo.environment["DEVMAC_REQUIRE_CLI_BINARY"] == "1" {
+                XCTFail("DEVMAC_REQUIRE_CLI_BINARY=1 set, but compiled devmac executable was not found at \(bin.path)")
+            }
             throw XCTSkip("Compiled devmac executable not found at \(bin.path)")
         }
         let process = Process()
         process.executableURL = bin
         process.arguments = args
+        if !useLiveHome, let home = sandboxHome {
+            var env = ProcessInfo.processInfo.environment
+            env["HOME"] = home
+            // Opus P2-6: Foundation's `NSHomeDirectory()` ignores `HOME` on macOS unless `CFFIXED_USER_HOME` is set!
+            env["CFFIXED_USER_HOME"] = home
+            env["ZDOTDIR"] = home
+            env.removeValue(forKey: "CARGO_HOME")
+            env.removeValue(forKey: "SUDO_USER")
+            process.environment = env
+        }
         if stdinNull {
             process.standardInput = FileHandle.nullDevice
         }
@@ -71,6 +105,12 @@ final class CLIIntegrationTests: XCTestCase {
         let status = try runCLI(["status", "--no-manifest", "--json"])
         XCTAssertEqual(status.exitCode, 0)
         XCTAssertNotNil(try JSONSerialization.jsonObject(with: Data(status.stdout.utf8)) as? [String: Any])
+
+        // Opus P2-6 proof: verify CLI truly uses sandboxHome (zero receipts in empty sandbox even if host has receipts).
+        let receipts = try runCLI(["receipts", "--json"])
+        XCTAssertEqual(receipts.exitCode, 0)
+        let decodedReceipts = try JSONSerialization.jsonObject(with: Data(receipts.stdout.utf8)) as? [[String: Any]]
+        XCTAssertEqual(decodedReceipts?.count, 0, "Sandboxed CLI must read from CFFIXED_USER_HOME, not host's real home")
     }
 
     func testInvalidArgsAndNonTTYGuardsExitWithCode2() throws {

@@ -193,8 +193,27 @@ public enum DevMacEngine {
             onlyIDs: onlyIDs,
             skipIDs: skipIDs
         )
+        let auditContext = SettingContext(
+            fs: context.fs,
+            runner: context.runner,
+            hardware: context.hardware,
+            profile: context.profile,
+            role: context.role,
+            preset: context.preset,
+            externalVolumePath: context.externalVolumePath,
+            expectedExternalVolumeUUID: context.expectedExternalVolumeUUID,
+            gpuWiredLimitGiB: context.gpuWiredLimitGiB,
+            rustOptions: context.rustOptions,
+            openGuidedPanes: context.openGuidedPanes,
+            allowSudo: context.allowSudo,
+            noShellRC: context.noShellRC,
+            enabledModules: context.enabledModules,
+            selectedRuleIDs: Set(rules.map(\.metadata.id)),
+            backupDirectory: context.backupDirectory,
+            checkpointRecords: context.checkpointRecords
+        )
         let items = rules.map { rule -> AuditReportItem in
-            let item = rule.audit(context: context)
+            let item = rule.audit(context: auditContext)
             if item.status == .guidedRequired && acked.contains(item.metadata.id) {
                 return AuditReportItem(
                     metadata: item.metadata,
@@ -290,6 +309,13 @@ public enum DevMacEngine {
             }
         }
 
+        let rules = RuleRegistry.selectRules(
+            profile: baseContext.profile,
+            enabledModules: baseContext.enabledModules,
+            onlyIDs: onlyIDs,
+            skipIDs: skipIDs
+        )
+
         let context = SettingContext(
             fs: baseContext.fs,
             runner: baseContext.runner,
@@ -305,16 +331,37 @@ public enum DevMacEngine {
             allowSudo: baseContext.allowSudo,
             noShellRC: baseContext.noShellRC,
             enabledModules: baseContext.enabledModules,
+            selectedRuleIDs: Set(rules.map(\.metadata.id)),
             backupDirectory: backupDir,
             checkpointRecords: persistClosure
         )
 
-        let rules = RuleRegistry.selectRules(
-            profile: context.profile,
-            enabledModules: context.enabledModules,
-            onlyIDs: onlyIDs,
-            skipIDs: skipIDs
-        )
+        // DM-04: Prevent `devmac apply` from overwriting bindings that are currently paused via `devmac ext pause`,
+        // which would strand `devmac ext resume` and create a recovery dead end.
+        var pausedOverlapByRuleID: [String: String] = [:]
+        switch ExternalOffloadManager.loadPausedStateResult(fs: context.fs) {
+        case .absent:
+            break
+        case .corrupt(let err):
+            for id in ["rust.cargo-config", "rust.cache-env", "xcode.derived-data", "caches.multi-stack-offload"] {
+                pausedOverlapByRuleID[id] = "External offload pause state file is corrupt or unreadable (\(err)); inspect ~/.config/devmac/ext-paused-state.json before modifying offload bindings."
+            }
+        case .loaded(let paused) where !paused.isEmpty:
+            if paused.cargoBuildDir != nil || paused.cargoTargetDir != nil {
+                pausedOverlapByRuleID["rust.cargo-config"] = "Cargo external offload is currently paused via `devmac ext pause`; run `devmac ext resume` before re-applying Cargo routing so paused recovery state is not stranded."
+            }
+            if paused.sccacheDir != nil {
+                pausedOverlapByRuleID["rust.cache-env"] = "sccache external offload is currently paused via `devmac ext pause`; run `devmac ext resume` before re-applying sccache routing so paused recovery state is not stranded."
+            }
+            if paused.xcodeDerivedData != nil {
+                pausedOverlapByRuleID["xcode.derived-data"] = "Xcode DerivedData offload is currently paused via `devmac ext pause`; run `devmac ext resume` before re-applying DerivedData routing so paused recovery state is not stranded."
+            }
+            if paused.goCache != nil || paused.goModCache != nil {
+                pausedOverlapByRuleID["caches.multi-stack-offload"] = "Go cache external offload is currently paused via `devmac ext pause`; run `devmac ext resume` before re-applying cache offload so paused recovery state is not stranded."
+            }
+        case .loaded:
+            break
+        }
 
         var externalVolumeRejection: String? = nil
         var validatedExternalVolumeUUID: String? = nil
@@ -372,6 +419,29 @@ public enum DevMacEngine {
         var records: [RevertRecord] = []
 
         for rule in rules {
+            if let pauseReason = pausedOverlapByRuleID[rule.metadata.id] {
+                outcomes.append(ActionOutcome(
+                    ruleID: rule.metadata.id,
+                    title: rule.metadata.title,
+                    status: .warning,
+                    detail: pauseReason
+                ))
+                continue
+            }
+            // DM-05: Re-verify external volume UUID immediately before mutating any external-volume-dependent
+            // rule so a drive disconnect/swap during interactive `sudo -v` or earlier rules never touches the wrong disk.
+            if !dryRun,
+               externalVolumeRejection == nil,
+               Self.externalVolumeDependentRuleIDs.contains(rule.metadata.id),
+               let ext = context.externalVolumePath,
+               let expectedUUID = validatedExternalVolumeUUID ?? context.expectedExternalVolumeUUID,
+               !expectedUUID.isEmpty {
+                let liveUUID = VolumeInspector.inspectVolume(atPath: ext, runner: context.runner, fs: context.fs)?.volumeUUID
+                if liveUUID != expectedUUID {
+                    let got = (liveUUID?.isEmpty == false) ? liveUUID! : "unreadable/unmounted"
+                    externalVolumeRejection = "External volume at '\(ext)' changed during apply (expected UUID \(expectedUUID), live UUID \(got)); halting dependent rules to protect the newly mounted disk."
+                }
+            }
             if let rejection = externalVolumeRejection,
                Self.externalVolumeDependentRuleIDs.contains(rule.metadata.id) {
                 outcomes.append(ActionOutcome(
@@ -851,6 +921,8 @@ public enum DevMacEngine {
             case .restoreFile, .sudoFileRestore, .launchDaemonRemove, .launchAgentRemove:
                 if let p = rec.payload["path"] { keys.insert("file:\(p)") }
                 if let r = rec.payload["resolvedTargetPath"] { keys.insert("file:\(r)") }
+            case .sudoLocalRestore:
+                keys.insert("file:\(TouchIDSudoRule.sudoLocalPath)")
             case .defaultsRestore:
                 if let d = rec.payload["domain"], let k = rec.payload["key"] { keys.insert("default:\(d)::\(k)") }
             case .gitGlobalRestore:
@@ -1289,6 +1361,16 @@ public enum DevMacEngine {
                 }
             case .unreadable(let msg):
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .warning, detail: "Conflict: could not inspect current \(domain) \(key) (\(msg)); refusing to overwrite.", revertDisposition: .conflict)
+            }
+            // DM-08: Refuse silent no-op revert when the key has become MDM-managed since apply.
+            if RuleHelpers.isPreferenceManagedByMDM(domain: domain, key: key, runner: runner) {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Conflict: \(domain) \(key) is now enforced by an MDM / Managed Preferences profile and cannot be restored locally.",
+                    revertDisposition: .conflict
+                )
             }
             let prefix = useSudo ? "sudo " : ""
             if dryRun {
@@ -1944,6 +2026,22 @@ public enum DevMacEngine {
                 case .failed(let err):
                     return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: err, revertDisposition: .failed)
                 case .verified(let data):
+                    // Opus P1-1: Never re-introduce an unsafe or missing PAM module path into /etc/pam.d/sudo_local
+                    // (e.g., reverting a v0.6.0 remediation receipt that stripped user-writable Homebrew pam_reattach.so).
+                    if record.kind == .sudoLocalRestore,
+                       let backupText = String(data: data, encoding: .utf8) {
+                        let backupHazards = TouchIDSudoRule.scanAbsolutePAMHazards(in: backupText, fs: fs)
+                        if !backupHazards.isEmpty {
+                            return ActionOutcome(
+                                ruleID: record.ruleID,
+                                title: record.summary,
+                                status: .warning,
+                                detail: "Conflict: refusing to restore \(targetPath) from backup because the backup references unsafe or missing PAM module(s) (\(backupHazards.map(\.modulePath).joined(separator: ", "))) — leaving the safer current file intact.",
+                                suggestedItems: backupHazards.map(\.detail),
+                                revertDisposition: .conflict
+                            )
+                        }
+                    }
                     if dryRun {
                         return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would restore prior \(targetPath).", revertDisposition: .wouldRevert)
                     }
@@ -2083,8 +2181,29 @@ public enum DevMacEngine {
                 }
             }
 
+            var liveConflicts: [String] = []
             if let restoreSysctl = record.payload["restoreSysctl"], !restoreSysctl.isEmpty {
+                var appliedMap: [String: String] = [:]
+                if let appliedSysctl = record.payload["appliedSysctl"] {
+                    for line in appliedSysctl.components(separatedBy: .newlines) where !line.isEmpty {
+                        if let eq = line.firstIndex(of: "=") {
+                            appliedMap[String(line[..<eq])] = String(line[line.index(after: eq)...])
+                        }
+                    }
+                }
                 for line in restoreSysctl.components(separatedBy: .newlines) where !line.isEmpty {
+                    if let eq = line.firstIndex(of: "=") {
+                        let k = String(line[..<eq])
+                        let priorVal = String(line[line.index(after: eq)...])
+                        if let appliedVal = appliedMap[k],
+                           let liveVal = RuleHelpers.readSysctl(k, runner: runner) {
+                            if liveVal == priorVal { continue }
+                            if liveVal != appliedVal {
+                                liveConflicts.append("sysctl \(k) was modified after apply (live=\(liveVal), expected=\(appliedVal)); preserved")
+                                continue
+                            }
+                        }
+                    }
                     let s = runner.runSudo("/usr/sbin/sysctl", ["-w", line])
                     if !s.succeeded {
                         failures.append("sysctl -w \(line): \(s.stderr)")
@@ -2094,20 +2213,50 @@ public enum DevMacEngine {
             if let restoreMaxfiles = record.payload["restoreMaxfiles"], !restoreMaxfiles.isEmpty {
                 let parts = restoreMaxfiles.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 if parts.count == 2 {
-                    let lim = runner.runSudo("/bin/launchctl", ["limit", "maxfiles", parts[0], parts[1]])
-                    if !lim.succeeded {
-                        failures.append("launchctl limit maxfiles \(parts[0]) \(parts[1]): \(lim.stderr)")
+                    var shouldRestoreLimits = true
+                    if let appliedMax = record.payload["appliedMaxfiles"] {
+                        let appParts = appliedMax.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                        if appParts.count == 2, let liveLim = MaxFilesLimitRule.currentLimits(runner: runner) {
+                            if liveLim.soft == parts[0] && liveLim.hard == parts[1] {
+                                shouldRestoreLimits = false
+                            } else if liveLim.soft != appParts[0] || liveLim.hard != appParts[1] {
+                                liveConflicts.append("launchctl maxfiles was modified after apply (live=\(liveLim.soft)/\(liveLim.hard), expected=\(appParts[0])/\(appParts[1])); preserved")
+                                shouldRestoreLimits = false
+                            }
+                        }
+                    }
+                    if shouldRestoreLimits {
+                        let lim = runner.runSudo("/bin/launchctl", ["limit", "maxfiles", parts[0], parts[1]])
+                        if !lim.succeeded {
+                            failures.append("launchctl limit maxfiles \(parts[0]) \(parts[1]): \(lim.stderr)")
+                        }
                     }
                 }
+            }
+            if !failures.isEmpty {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .failed,
+                    detail: "LaunchDaemon revert issues: \(failures.joined(separator: "; "))",
+                    revertDisposition: .failed
+                )
+            }
+            if !liveConflicts.isEmpty {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Conflict: \(liveConflicts.joined(separator: "; ")).",
+                    revertDisposition: .conflict
+                )
             }
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
-                status: failures.isEmpty ? .reverted : .failed,
-                detail: failures.isEmpty
-                    ? (!shouldTouchDaemonService ? "Restored live limits (left loaded daemon \(label) untouched)." : (existed ? "Restored prior LaunchDaemon \(path)." : "Unloaded and removed \(path)."))
-                    : "LaunchDaemon revert issues: \(failures.joined(separator: "; "))",
-                revertDisposition: failures.isEmpty ? .reverted : .failed
+                status: .reverted,
+                detail: !shouldTouchDaemonService ? "Restored live limits (left loaded daemon \(label) untouched)." : (existed ? "Restored prior LaunchDaemon \(path)." : "Unloaded and removed \(path)."),
+                revertDisposition: .reverted
             )
 
         case .launchAgentRemove:
@@ -2254,27 +2403,86 @@ public enum DevMacEngine {
             }
             let scope = record.payload["scope"] ?? "-c"
             let pairs = record.payload
-                .filter { $0.key != "scope" }
+                .filter { $0.key != "scope" && !$0.key.hasPrefix("applied_") }
                 .sorted { $0.key < $1.key }
             guard !pairs.isEmpty else {
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .alreadyConfigured, detail: "No pmset key/value pairs recorded.", revertDisposition: .alreadyClean)
             }
+            var appliedMap: [String: String] = [:]
+            for (k, v) in record.payload where k.hasPrefix("applied_") {
+                appliedMap[String(k.dropFirst("applied_".count))] = v
+            }
+            let liveAC: [String: String]? = (scope == "-c" && !appliedMap.isEmpty) ? PMSetParser.parseCustomAC(runner: runner) : nil
+            var pairsToRestore: [(key: String, value: String)] = []
+            var conflicts: [String] = []
+            for (k, priorVal) in pairs {
+                if let live = liveAC, let liveVal = live[k] {
+                    if liveVal == priorVal {
+                        continue
+                    }
+                    if let appliedVal = appliedMap[k], liveVal != appliedVal {
+                        conflicts.append("\(k) (live=\(liveVal), expected=\(appliedVal))")
+                        continue
+                    }
+                }
+                pairsToRestore.append((k, priorVal))
+            }
+            if pairsToRestore.isEmpty {
+                if !conflicts.isEmpty {
+                    return ActionOutcome(
+                        ruleID: record.ruleID,
+                        title: record.summary,
+                        status: .warning,
+                        detail: "Conflict: pmset \(scope) setting(s) modified after apply: \(conflicts.joined(separator: ", ")); preserved your changes.",
+                        revertDisposition: .conflict
+                    )
+                }
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .alreadyConfigured,
+                    detail: "pmset \(scope) settings already match pre-apply values.",
+                    revertDisposition: .alreadyClean
+                )
+            }
             var args = [scope]
-            for (k, v) in pairs {
+            for (k, v) in pairsToRestore {
                 args.append(k)
                 args.append(v)
             }
             let cmd = "sudo pmset " + args.joined(separator: " ")
             if dryRun {
+                if !conflicts.isEmpty {
+                    return ActionOutcome(
+                        ruleID: record.ruleID,
+                        title: record.summary,
+                        status: .warning,
+                        detail: "Conflict: pmset \(scope) setting(s) modified after apply (\(conflicts.joined(separator: ", "))); would only restore unchanged keys via `\(cmd)`.",
+                        commands: [cmd],
+                        revertDisposition: .conflict
+                    )
+                }
                 return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .wouldApply, detail: "Would run `\(cmd)`.", commands: [cmd], revertDisposition: .wouldRevert)
             }
             let res = runner.runSudo("/usr/bin/pmset", args)
+            guard res.succeeded else {
+                return ActionOutcome(ruleID: record.ruleID, title: record.summary, status: .failed, detail: res.stderr, revertDisposition: .failed)
+            }
+            if !conflicts.isEmpty {
+                return ActionOutcome(
+                    ruleID: record.ruleID,
+                    title: record.summary,
+                    status: .warning,
+                    detail: "Restored unchanged pmset \(scope) values, but preserved manually edited key(s): \(conflicts.joined(separator: ", ")).",
+                    revertDisposition: .conflict
+                )
+            }
             return ActionOutcome(
                 ruleID: record.ruleID,
                 title: record.summary,
-                status: res.succeeded ? .reverted : .failed,
-                detail: res.succeeded ? "Restored pmset \(scope) values." : res.stderr,
-                revertDisposition: res.succeeded ? .reverted : .failed
+                status: .reverted,
+                detail: "Restored pmset \(scope) values.",
+                revertDisposition: .reverted
             )
         }
     }

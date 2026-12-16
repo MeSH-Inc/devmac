@@ -223,6 +223,8 @@ public struct DisableDSStoreRule: SettingRule {
         let keys = ["DSDontWriteNetworkStores", "DSDontWriteUSBStores"]
         var skippedMDM: [String] = []
         for key in keys {
+            let cur = RuleHelpers.readDefault(domain: "com.apple.desktopservices", key: key, runner: context.runner)
+            if cur == "1" || cur?.lowercased() == "true" { continue }
             if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.desktopservices", key: key, runner: context.runner) {
                 skippedMDM.append(key)
                 continue

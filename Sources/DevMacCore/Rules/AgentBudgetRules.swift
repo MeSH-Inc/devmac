@@ -35,7 +35,7 @@ public struct AgentConcurrencyEnvRule: SettingRule {
                 return AuditReportItem(
                     metadata: metadata,
                     status: .warning,
-                    detail: "Cross-toolchain thread caps are in \(context.shellEnvFile), but ~/.zshrc exits early for non-interactive shells on line \(line) before sourcing devmac (and ~/.zshenv does not source devmac). Non-interactive `zsh -c` agent subshells will not inherit these caps.",
+                    detail: "Cross-toolchain thread caps are in \(context.shellEnvFile) (hooked via ~/.zshrc), but ~/.zshrc exits early for non-interactive shells on line \(line) and ~/.zshenv does not source devmac. Non-interactive `zsh -c` never reads ~/.zshrc at all, and this early return also blocks scripts that explicitly source ~/.zshrc.",
                     remediation: "Add `[ -f \"$HOME/.config/devmac/env.zsh\" ] && . \"$HOME/.config/devmac/env.zsh\"` to ~/.zshenv if your coding agents spawn non-interactive zsh."
                 )
             case .zshrcOnly:
@@ -79,13 +79,19 @@ public struct AgentConcurrencyEnvRule: SettingRule {
                 dryRun: dryRun,
                 records: &records
             )
+            var zshNote = ""
+            if !dryRun {
+                if case .earlyReturnInZshrc(let line) = RuleHelpers.inspectZshNonInteractiveEnv(context: context) {
+                    zshNote = " Note: ~/.zshrc has an interactive-only early return on line \(line) and ~/.zshenv does not source devmac; add `[ -f \"$HOME/.config/devmac/env.zsh\" ] && . \"$HOME/.config/devmac/env.zsh\"` to ~/.zshenv if agents spawn non-interactive `zsh -c`."
+                }
+            }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: dryRun ? .wouldApply : .applied,
                 detail: dryRun
                     ? "Would configure cross-toolchain thread caps (GOMAXPROCS=\(plan.gomaxprocs), MAKEFLAGS=-j\(plan.makeJobs), OMP=\(plan.ompThreads))."
-                    : "Configured cross-toolchain multi-agent concurrency caps in \(context.shellEnvFile).",
+                    : "Configured cross-toolchain multi-agent concurrency caps in \(context.shellEnvFile).\(zshNote)",
                 commands: [cmd]
             )
         } catch {

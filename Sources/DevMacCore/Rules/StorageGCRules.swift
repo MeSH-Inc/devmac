@@ -23,8 +23,34 @@ public struct StorageGCAgentRule: SettingRule {
 
     public static let maxLogBytes: Int = 1_048_576 // 1 MiB single-backup rotation cap
 
-    public static func renderGCScript(logPath: String) -> String {
+    public static func renderGCScript(logPath: String, preferredShell: DetectedShell = .zsh) -> String {
         let logLit = RuleHelpers.shellSingleQuoted(logPath)
+        let zshClause = """
+        if [ -f "$HOME/.config/devmac/env.zsh" ]; then
+          . "$HOME/.config/devmac/env.zsh" 2>/dev/null || true
+        """
+        let bashClause = """
+        if [ -f "$HOME/.config/devmac/env.sh" ]; then
+          . "$HOME/.config/devmac/env.sh" 2>/dev/null || true
+        """
+        let fishClause = """
+        if [ -f "$HOME/.config/fish/conf.d/devmac.fish" ] && command -v fish >/dev/null 2>&1; then
+          _devmac_uv="$(fish -c 'source "$HOME/.config/fish/conf.d/devmac.fish" 2>/dev/null; printf "%s" "$UV_CACHE_DIR"' 2>/dev/null || true)"
+          [ -n "$_devmac_uv" ] && export UV_CACHE_DIR="$_devmac_uv"
+          unset _devmac_uv
+        """
+        let orderedClauses: [String]
+        switch preferredShell {
+        case .bash:
+            orderedClauses = [bashClause, zshClause, fishClause]
+        case .fish:
+            orderedClauses = [fishClause, zshClause, bashClause]
+        case .zsh:
+            orderedClauses = [zshClause, bashClause, fishClause]
+        }
+        let envLoadBlock = orderedClauses.enumerated().map { idx, clause in
+            idx == 0 ? clause : "el" + clause
+        }.joined(separator: "\n") + "\nfi"
         return """
         #!/usr/bin/env bash
         # Managed by devmac — strictly disposable cache-only weekly pruner
@@ -32,17 +58,21 @@ public struct StorageGCAgentRule: SettingRule {
         set -u
         export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
         # Load managed devmac env so offloaded UV_CACHE_DIR (external APFS or ~/DevBuild.noindex) is respected.
-        if [ -f "$HOME/.config/devmac/env.zsh" ]; then
-          . "$HOME/.config/devmac/env.zsh" 2>/dev/null || true
-        elif [ -f "$HOME/.config/devmac/env.sh" ]; then
-          . "$HOME/.config/devmac/env.sh" 2>/dev/null || true
-        elif [ -f "$HOME/.config/fish/conf.d/devmac.fish" ] && command -v fish >/dev/null 2>&1; then
-          _devmac_uv="$(fish -c 'source "$HOME/.config/fish/conf.d/devmac.fish" 2>/dev/null; printf "%s" "$UV_CACHE_DIR"' 2>/dev/null || true)"
-          [ -n "$_devmac_uv" ] && export UV_CACHE_DIR="$_devmac_uv"
-          unset _devmac_uv
-        fi
+        # Relax nounset (`set +u`) while sourcing shell env scripts under macOS Bash 3.2.
+        set +u
+        \(envLoadBlock)
+        set -u
         LOG_FILE=\(logLit)
-        mkdir -p "$(dirname "$LOG_FILE")"
+        LOCK_FILE="$HOME/.config/devmac/.devmac.lock"
+        mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")"
+        # Serialize with interactive `devmac` mutations & `devmac gc --apply` via the same flock(2) lockfile
+        # (fd-based lockf implies `-k` so the lock inode is never unlinked).
+        if [ -x /usr/bin/lockf ]; then
+          exec 9>>"$LOCK_FILE"
+          if ! /usr/bin/lockf -s -t 0 9; then
+            exit 0
+          fi
+        fi
         # Rotate log at 1 MiB (single backup) so gc.log never grows unbounded.
         if [ -f "$LOG_FILE" ]; then
           LOG_SIZE="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]')"
@@ -61,7 +91,7 @@ public struct StorageGCAgentRule: SettingRule {
             fi
           fi
           if command -v pnpm >/dev/null 2>&1; then
-            if /usr/bin/pgrep -x pnpm >/dev/null 2>&1; then
+            if /usr/bin/pgrep -x pnpm >/dev/null 2>&1 || /bin/ps -axo args= 2>/dev/null | /usr/bin/grep -v devmac-gc | /usr/bin/grep -Eq '(^|/)[p]npm(\\.[cm]?js)?([[:space:]]|$)'; then
               echo "Skipped pnpm store prune: active pnpm process detected"
             else
               pnpm store prune || RC=1
@@ -94,7 +124,7 @@ public struct StorageGCAgentRule: SettingRule {
         let scriptPath = context.fs.expandTilde(Self.scriptRelPath)
         let logPath = context.fs.expandTilde(Self.logRelPath)
         let logDir = URL(fileURLWithPath: logPath).deletingLastPathComponent().path
-        let expectedScript = Self.renderGCScript(logPath: logPath) + "\n"
+        let expectedScript = Self.renderGCScript(logPath: logPath, preferredShell: context.detectedShell) + "\n"
         let expectedPlist = try? Self.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath)
         let scriptMatches = (try? context.fs.readString(atPath: scriptPath)) == expectedScript
         let plistMatches = expectedPlist != nil && (try? context.fs.readString(atPath: plistPath)) == expectedPlist
@@ -128,7 +158,7 @@ public struct StorageGCAgentRule: SettingRule {
         let scriptPath = context.fs.expandTilde(Self.scriptRelPath)
         let logPath = context.fs.expandTilde(Self.logRelPath)
         let logDir = URL(fileURLWithPath: logPath).deletingLastPathComponent().path
-        let expectedScript = Self.renderGCScript(logPath: logPath) + "\n"
+        let expectedScript = Self.renderGCScript(logPath: logPath, preferredShell: context.detectedShell) + "\n"
         let cmds = [
             "mkdir -p \"\(logDir)\"",
             "Write disposable cache-pruner script at \(scriptPath) (0755)",
@@ -426,18 +456,196 @@ public struct GCRunSummary: Codable, Sendable, Equatable {
 }
 
 public enum StorageGCManager {
+    private static func decodePOSIXSingleQuoted(_ token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.hasPrefix("'"), trimmed.hasSuffix("'") else { return nil }
+        let inner = String(trimmed.dropFirst().dropLast())
+        return inner.replacingOccurrences(of: "'\\''", with: "'")
+    }
+
+    private static func decodeFishSingleQuoted(_ token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.hasPrefix("'"), trimmed.hasSuffix("'") else { return nil }
+        var out = ""
+        var escaped = false
+        for ch in trimmed.dropFirst().dropLast() {
+            if escaped {
+                out.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// Reads devmac's managed `caches` block (from `env.zsh`, `env.sh`, or `devmac.fish`) and evaluates
+    /// its mount-aware external vs local fallback root without spawning a shell. Any variable already
+    /// set in `baseEnvironment` takes precedence and is not overridden.
+    public static func resolveManagedCacheEnvironment(
+        fs: FileSystemProviding,
+        preferredShell: DetectedShell = .zsh,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        let needsUV = (baseEnvironment["UV_CACHE_DIR"] ?? "").isEmpty
+        let needsBrew = (baseEnvironment["HOMEBREW_CACHE"] ?? "").isEmpty
+        guard needsUV || needsBrew else { return [:] }
+
+        let candidates: [(path: String, isFish: Bool)]
+        switch preferredShell {
+        case .bash:
+            candidates = [
+                ("~/.config/devmac/env.sh", false),
+                ("~/.config/devmac/env.zsh", false),
+                ("~/.config/fish/conf.d/devmac.fish", true),
+            ]
+        case .fish:
+            candidates = [
+                ("~/.config/fish/conf.d/devmac.fish", true),
+                ("~/.config/devmac/env.zsh", false),
+                ("~/.config/devmac/env.sh", false),
+            ]
+        case .zsh:
+            candidates = [
+                ("~/.config/devmac/env.zsh", false),
+                ("~/.config/devmac/env.sh", false),
+                ("~/.config/fish/conf.d/devmac.fish", true),
+            ]
+        }
+
+        for candidate in candidates {
+            let expanded = fs.expandTilde(candidate.path)
+            guard let content = try? fs.readString(atPath: expanded),
+                  let block = ManagedBlock.extract(section: "caches", from: content) else {
+                continue
+            }
+            var extRoot: String?
+            var localRoot: String?
+            var exportsUV = false
+            var exportsBrew = false
+            var uvLinkMode: String?
+
+            if candidate.isFish {
+                var inExtIf = false
+                for raw in block.components(separatedBy: .newlines) {
+                    let line = raw.trimmingCharacters(in: .whitespaces)
+                    if line.hasPrefix("if test -d ") {
+                        inExtIf = true
+                        let arg = String(line.dropFirst("if test -d ".count))
+                        if let decoded = decodeFishSingleQuoted(arg) {
+                            extRoot = decoded
+                        }
+                    } else if line == "end" {
+                        inExtIf = false
+                    } else if line.hasPrefix("set -l _DEVMAC_CACHE_ROOT ") {
+                        let arg = String(line.dropFirst("set -l _DEVMAC_CACHE_ROOT ".count))
+                        localRoot = decodeFishSingleQuoted(arg)
+                    } else if inExtIf && line.hasPrefix("set _DEVMAC_CACHE_ROOT ") {
+                        let arg = String(line.dropFirst("set _DEVMAC_CACHE_ROOT ".count))
+                        if let decoded = decodeFishSingleQuoted(arg) {
+                            extRoot = decoded
+                        }
+                    } else if line.hasPrefix("set -gx UV_CACHE_DIR ") {
+                        exportsUV = true
+                    } else if line.hasPrefix("set -gx HOMEBREW_CACHE ") {
+                        exportsBrew = true
+                    } else if line.hasPrefix("set -gx UV_LINK_MODE ") {
+                        let arg = String(line.dropFirst("set -gx UV_LINK_MODE ".count))
+                        uvLinkMode = decodeFishSingleQuoted(arg)
+                    }
+                }
+            } else {
+                var sawConditional = false
+                var inElse = false
+                for raw in block.components(separatedBy: .newlines) {
+                    let line = raw.trimmingCharacters(in: .whitespaces)
+                    if line.hasPrefix("if [ -d ") && line.hasSuffix(" ]; then") {
+                        sawConditional = true
+                        inElse = false
+                        let inner = String(line.dropFirst("if [ -d ".count).dropLast(" ]; then".count))
+                        if let decoded = decodePOSIXSingleQuoted(inner) {
+                            extRoot = decoded
+                        }
+                    } else if line == "else" {
+                        inElse = true
+                    } else if line == "fi" {
+                        inElse = false
+                    } else if line.hasPrefix("_DEVMAC_CACHE_ROOT=") {
+                        let rhs = String(line.dropFirst("_DEVMAC_CACHE_ROOT=".count))
+                        if let decoded = decodePOSIXSingleQuoted(rhs) {
+                            if sawConditional && !inElse {
+                                extRoot = decoded
+                            } else {
+                                localRoot = decoded
+                            }
+                        }
+                    } else if line.hasPrefix("export UV_CACHE_DIR=") {
+                        exportsUV = true
+                    } else if line.hasPrefix("export HOMEBREW_CACHE=") {
+                        exportsBrew = true
+                    } else if line.hasPrefix("export UV_LINK_MODE=") {
+                        let rhs = String(line.dropFirst("export UV_LINK_MODE=".count))
+                        uvLinkMode = decodePOSIXSingleQuoted(rhs)
+                    }
+                }
+            }
+
+            let activeRoot: String?
+            if let ext = extRoot, fs.isDirectory(atPath: ext) {
+                activeRoot = ext
+            } else {
+                activeRoot = localRoot
+            }
+            guard let root = activeRoot, !root.isEmpty else { continue }
+
+            var overrides: [String: String] = [:]
+            if needsUV && exportsUV {
+                overrides["UV_CACHE_DIR"] = "\(root)/uv"
+                if (baseEnvironment["UV_LINK_MODE"] ?? "").isEmpty, let mode = uvLinkMode {
+                    overrides["UV_LINK_MODE"] = mode
+                }
+            }
+            if needsBrew && exportsBrew {
+                overrides["HOMEBREW_CACHE"] = "\(root)/homebrew"
+            }
+            return overrides
+        }
+        return [:]
+    }
+
     /// Runs strictly disposable cache pruners by default (`uv`, `pnpm`).
     /// Pass `includeExtended: true` (`--include-extended`) to also run `brew cleanup --prune=14` and `xcrun simctl delete unavailable`.
-    public static func run(fs: FileSystemProviding, runner: CommandRunner, dryRun: Bool, includeExtended: Bool = false) -> GCRunSummary {
+    public static func run(
+        fs: FileSystemProviding,
+        runner: CommandRunner,
+        dryRun: Bool,
+        includeExtended: Bool = false,
+        preferredShell: DetectedShell = .zsh,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> GCRunSummary {
         let logPath = fs.expandTilde(StorageGCAgentRule.logRelPath)
         var tasks: [GCTaskResult] = []
 
-        let activeProcs = Set(RuleHelpers.runningProcesses(matchingNames: ["uv", "pnpm", "brew"], runner: runner))
+        let envOverrides = resolveManagedCacheEnvironment(
+            fs: fs,
+            preferredShell: preferredShell,
+            baseEnvironment: baseEnvironment
+        )
+        let runEnv: [String: String]? = envOverrides.isEmpty ? nil : envOverrides
 
         func handle(name: String, binary: String, args: [String], conflictProcess: String? = nil, extraCheck: Bool = true) {
             guard extraCheck, let binPath = runner.which(binary) else { return }
             let cmdStr = ([binary] + args).joined(separator: " ")
-            let busy = conflictProcess.map { activeProcs.contains($0) } ?? false
+            // DM-11: Refresh active-process detection immediately before each tool prune so a process
+            // started during an earlier lengthy prune (e.g. pnpm starting during uv prune) is not missed.
+            let busy: Bool
+            if let proc = conflictProcess {
+                busy = RuleHelpers.activeCLITools(matching: [proc], runner: runner).contains(proc)
+            } else {
+                busy = false
+            }
             if dryRun {
                 let busyNote = busy ? " Note: active `\(conflictProcess!)` process detected — live run will skip until idle." : ""
                 tasks.append(GCTaskResult(name: name, command: cmdStr, status: "would-run", detail: "Ready (pass `--apply` to run).\(busyNote)"))
@@ -453,7 +661,7 @@ public enum StorageGCManager {
                 return
             }
             // Cache pruning can legitimately take minutes on large stores; never kill at the 15s default timeout.
-            let res = runner.run(binPath, arguments: args, environment: nil, timeoutSeconds: nil)
+            let res = runner.run(binPath, arguments: args, environment: runEnv, timeoutSeconds: nil)
             let out = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = out.components(separatedBy: .newlines).suffix(2).joined(separator: " | ")
             tasks.append(GCTaskResult(
@@ -480,13 +688,15 @@ public enum StorageGCManager {
             for t in tasks {
                 entry += "[\(t.status)] \(t.name): \(t.command) -> \(t.detail)\n"
             }
+            let entryData = Data(entry.utf8)
             let existingData = (try? fs.readData(atPath: logPath)) ?? Data()
             if existingData.count >= StorageGCAgentRule.maxLogBytes {
                 try? fs.writeData(existingData, toPath: "\(logPath).1")
-                try? fs.writeString(entry, toPath: logPath)
+                try? fs.writeData(entryData, toPath: logPath)
             } else {
-                let existing = String(data: existingData, encoding: .utf8) ?? ""
-                try? fs.writeString(existing + entry, toPath: logPath)
+                var combined = existingData
+                combined.append(entryData)
+                try? fs.writeData(combined, toPath: logPath)
             }
         }
 

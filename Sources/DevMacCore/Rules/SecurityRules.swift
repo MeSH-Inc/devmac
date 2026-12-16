@@ -226,6 +226,7 @@ public enum PamReattachDiscovery: Sendable, Equatable {
 public struct TouchIDSudoRule: SettingRule {
     public static let sudoLocalPath = "/etc/pam.d/sudo_local"
     public static let sudoTemplatePath = "/etc/pam.d/sudo_local.template"
+    public static let managedHeader = "# sudo_local: managed by devmac (survives macOS updates)"
     public static let safePamReattachPath = "/Library/PAM/pam_reattach.so"
     public static let pamReattachCandidates = [
         "/Library/PAM/pam_reattach.so",
@@ -310,33 +311,138 @@ public struct TouchIDSudoRule: SettingRule {
         return .safe(resolvedPath: resolved)
     }
 
+    struct PAMLineHazard {
+        let lineIndex: Int
+        let modulePath: String
+        let detail: String
+    }
+
+    private static func isManagedHeaderLine(_ rawLine: String) -> Bool {
+        let t = rawLine.trimmingCharacters(in: .whitespaces)
+        return t.hasPrefix("# sudo_local: managed by devmac") || t.hasPrefix("# sudo_local: managed by yolomac")
+    }
+
+    private static func extractAbsolutePAMPath(fromLine rawLine: String) -> String? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { return nil }
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 3 else { return nil }
+        var idx = 1
+        if tokens[idx].hasPrefix("[") {
+            while idx < tokens.count && !tokens[idx].hasSuffix("]") {
+                idx += 1
+            }
+            idx += 1
+        } else {
+            idx += 1
+        }
+        guard idx < tokens.count, tokens[idx].hasPrefix("/") else { return nil }
+        return tokens[idx]
+    }
+
     /// Extracts explicit absolute PAM module paths (e.g. `/opt/homebrew/lib/pam/pam_reattach.so`)
     /// from active non-comment lines in a PAM config file.
     public static func extractReferencedAbsolutePAMPaths(from content: String) -> [String] {
-        var paths: [String] = []
-        for rawLine in content.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            guard tokens.count >= 3 else { continue }
-            // Skip facility (tokens[0]) and control (either a single keyword or `[...]` block).
-            var idx = 1
-            if tokens[idx].hasPrefix("[") {
-                while idx < tokens.count && !tokens[idx].hasSuffix("]") {
-                    idx += 1
-                }
-                idx += 1
-            } else {
-                idx += 1
-            }
-            if idx < tokens.count {
-                let moduleToken = tokens[idx]
-                if moduleToken.hasPrefix("/") {
-                    paths.append(moduleToken)
-                }
+        content.components(separatedBy: .newlines).compactMap { extractAbsolutePAMPath(fromLine: $0) }
+    }
+
+    static func scanAbsolutePAMHazards(in content: String, fs: FileSystemProviding) -> [PAMLineHazard] {
+        var hazards: [PAMLineHazard] = []
+        for (idx, rawLine) in content.components(separatedBy: .newlines).enumerated() {
+            guard let modPath = extractAbsolutePAMPath(fromLine: rawLine) else { continue }
+            switch inspectPAMModulePath(modPath, fs: fs) {
+            case .safe:
+                break
+            case .missing:
+                hazards.append(PAMLineHazard(
+                    lineIndex: idx,
+                    modulePath: modPath,
+                    detail: "Missing PAM module '\(modPath)' (broken reference; remove line from \(sudoLocalPath) or reinstall)"
+                ))
+            case .unsafePermissions(_, let failing, let reason):
+                hazards.append(PAMLineHazard(
+                    lineIndex: idx,
+                    modulePath: modPath,
+                    detail: "Unsafe PAM module '\(modPath)' — '\(failing)' is \(reason); any user-space process or agent can overwrite it to escalate to root on the next sudo"
+                ))
             }
         }
-        return paths
+        return hazards
+    }
+
+    /// True only when every detected PAM hazard sits inside the exact contiguous devmac/yolomac
+    /// managed stanza starting immediately after `headerIdx` (before any unrelated administrator-authored
+    /// PAM directive) and is a `pam_reattach.so` line written by an earlier release (`<= v0.5.0`).
+    private static func canAutoRemediateManagedHazards(in content: String, hazards: [PAMLineHazard]) -> Bool {
+        guard !hazards.isEmpty else { return false }
+        let lines = content.components(separatedBy: .newlines)
+        guard let headerIdx = lines.firstIndex(where: { isManagedHeaderLine($0) }) else {
+            return false
+        }
+        // Walk only the contiguous devmac-managed stanza immediately following `headerIdx`.
+        var managedIndices = Set<Int>()
+        for idx in (headerIdx + 1)..<lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                continue
+            }
+            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let isDevMacReattach = tokens.count == 3
+                && tokens[0] == "auth"
+                && tokens[1] == "optional"
+                && tokens[2].hasSuffix("/pam_reattach.so")
+            let isDevMacTid = tokens.count == 3
+                && tokens[0] == "auth"
+                && tokens[1] == "sufficient"
+                && tokens[2] == "pam_tid.so"
+            if isDevMacReattach {
+                managedIndices.insert(idx)
+            } else if isDevMacTid {
+                managedIndices.insert(idx)
+                // `pam_tid.so` is always the final line of a devmac-generated stanza; anything after it is custom.
+                break
+            } else {
+                break
+            }
+        }
+        return hazards.allSatisfy { h in
+            managedIndices.contains(h.lineIndex) && h.modulePath.hasSuffix("/pam_reattach.so")
+        }
+    }
+
+    /// Rewrites a devmac-managed `/etc/pam.d/sudo_local` to strip unsafe/missing managed `pam_reattach.so` lines
+    /// while preserving any user lines above the devmac header (and substituting a verified root-owned copy if installed).
+    private static func remediateManagedSudoLocal(
+        priorContent: String,
+        hazardLineIndices: Set<Int>,
+        safePamReattach: String?,
+        needsPamTid: Bool
+    ) -> String {
+        let lines = priorContent.components(separatedBy: .newlines)
+        var kept: [String] = []
+        var insertedSafeReattach = false
+        for (idx, line) in lines.enumerated() {
+            if hazardLineIndices.contains(idx) {
+                if let safePath = safePamReattach, !insertedSafeReattach {
+                    kept.append("auth       optional       \(safePath)")
+                    insertedSafeReattach = true
+                }
+                continue
+            }
+            kept.append(line)
+        }
+        // Trim trailing empty lines before normalizing final newline
+        while kept.last?.isEmpty == true {
+            kept.removeLast()
+        }
+        if needsPamTid {
+            if let safePath = safePamReattach, !insertedSafeReattach,
+               !kept.contains(where: { let t = $0.trimmingCharacters(in: .whitespaces); return !t.hasPrefix("#") && t.contains("pam_reattach.so") }) {
+                kept.append("auth       optional       \(safePath)")
+            }
+            kept.append("auth       sufficient     pam_tid.so")
+        }
+        return kept.joined(separator: "\n") + "\n"
     }
 
     public static func discoverPamReattach(fs: FileSystemProviding) -> PamReattachDiscovery {
@@ -364,65 +470,48 @@ public struct TouchIDSudoRule: SettingRule {
         "sudo install -d -m 0755 -o root -g wheel /Library/PAM && sudo install -m 0444 -o root -g wheel \"\(sourcePath)\" \(safePamReattachPath)"
     }
 
-    public func audit(context: SettingContext) -> AuditReportItem {
-        let hasTmux = context.runner.which("tmux") != nil
-        if let content = try? context.fs.readString(atPath: Self.sudoLocalPath),
-           content.components(separatedBy: .newlines).contains(where: {
-               let t = $0.trimmingCharacters(in: .whitespaces)
-               return !t.hasPrefix("#") && t.contains("pam_tid.so")
-           }) {
-            // Audit every explicit absolute PAM module path referenced by sudo_local (e.g. pam_reattach.so).
-            var pamHazards: [String] = []
-            for modPath in Self.extractReferencedAbsolutePAMPaths(from: content) {
-                switch Self.inspectPAMModulePath(modPath, fs: context.fs) {
-                case .safe:
-                    break
-                case .missing:
-                    pamHazards.append("Missing PAM module '\(modPath)' (broken reference; remove line from \(Self.sudoLocalPath) or reinstall)")
-                case .unsafePermissions(_, let failing, let reason):
-                    pamHazards.append("Unsafe PAM module '\(modPath)' — '\(failing)' is \(reason); any user-space process or agent can overwrite it to escalate to root on the next sudo")
-                }
-            }
-            if !pamHazards.isEmpty {
-                return AuditReportItem(
-                    metadata: metadata,
-                    status: .warning,
-                    detail: "Touch ID is active in \(Self.sudoLocalPath), but \(pamHazards.count) referenced PAM module hazard(s) were detected.",
-                    remediation: "Remove user-writable or missing module paths from \(Self.sudoLocalPath); if using pam-reattach for tmux, install a root-owned copy at \(Self.safePamReattachPath) (`\(Self.safeInstallHint(sourcePath: "/opt/homebrew/lib/pam/pam_reattach.so"))`) and point sudo_local there.",
-                    suggestedItems: pamHazards
-                )
-            }
+    private enum SudoLocalAuditState {
+        case configured(detail: String)
+        case notApplicable(detail: String)
+        case needsFreshSetup(detail: String, remediation: String)
+        case needsManagedHazardRemediation(hazards: [PAMLineHazard], hasPamTid: Bool)
+        case customPAMHazardWarning(hazards: [PAMLineHazard], hasPamTid: Bool)
+    }
 
-            let hasReattachLine = content.components(separatedBy: .newlines).contains(where: {
+    private func inspectSudoLocal(context: SettingContext) -> SudoLocalAuditState {
+        let hasTmux = context.runner.which("tmux") != nil
+        if let content = try? context.fs.readString(atPath: Self.sudoLocalPath) {
+            let hasPamTid = content.components(separatedBy: .newlines).contains(where: {
                 let t = $0.trimmingCharacters(in: .whitespaces)
-                return !t.hasPrefix("#") && t.contains("pam_reattach.so")
+                return !t.hasPrefix("#") && t.contains("pam_tid.so")
             })
-            if hasTmux && !hasReattachLine {
-                switch Self.discoverPamReattach(fs: context.fs) {
-                case .unsafe(let path, _, _):
-                    return AuditReportItem(
-                        metadata: metadata,
-                        status: .configured,
-                        detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Note: tmux + Homebrew `pam_reattach.so` detected at \(path), which is user-owned and intentionally not auto-wired into root PAM; install a root-owned copy at \(Self.safePamReattachPath) if you want Touch ID inside tmux."
-                    )
-                case .safe(let path):
-                    return AuditReportItem(
-                        metadata: metadata,
-                        status: .configured,
-                        detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux + root-owned \(path) detected (add `auth optional \(path)` above `pam_tid.so` for Touch ID inside tmux)."
-                    )
-                case .none:
-                    return AuditReportItem(
-                        metadata: metadata,
-                        status: .configured,
-                        detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux detected — for Touch ID inside tmux, install `pam-reattach` and copy it to root-owned \(Self.safePamReattachPath)."
-                    )
+            let hazards = Self.scanAbsolutePAMHazards(in: content, fs: context.fs)
+            if !hazards.isEmpty {
+                if Self.canAutoRemediateManagedHazards(in: content, hazards: hazards) {
+                    return .needsManagedHazardRemediation(hazards: hazards, hasPamTid: hasPamTid)
                 }
+                return .customPAMHazardWarning(hazards: hazards, hasPamTid: hasPamTid)
             }
-            return AuditReportItem(metadata: metadata, status: .configured, detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local.")
+            if hasPamTid {
+                let hasReattachLine = content.components(separatedBy: .newlines).contains(where: {
+                    let t = $0.trimmingCharacters(in: .whitespaces)
+                    return !t.hasPrefix("#") && t.contains("pam_reattach.so")
+                })
+                if hasTmux && !hasReattachLine {
+                    switch Self.discoverPamReattach(fs: context.fs) {
+                    case .unsafe(let path, _, _):
+                        return .configured(detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Note: tmux + Homebrew `pam_reattach.so` detected at \(path), which is user-owned and intentionally not auto-wired into root PAM; install a root-owned copy at \(Self.safePamReattachPath) if you want Touch ID inside tmux.")
+                    case .safe(let path):
+                        return .configured(detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux + root-owned \(path) detected (add `auth optional \(path)` above `pam_tid.so` for Touch ID inside tmux).")
+                    case .none:
+                        return .configured(detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local. Tip: tmux detected — for Touch ID inside tmux, install `pam-reattach` and copy it to root-owned \(Self.safePamReattachPath).")
+                    }
+                }
+                return .configured(detail: "Touch ID for sudo is active in /etc/pam.d/sudo_local.")
+            }
         }
         guard context.fs.fileExists(atPath: Self.sudoTemplatePath) else {
-            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "/etc/pam.d/sudo_local.template not found (requires macOS Sonoma 14+).")
+            return .notApplicable(detail: "/etc/pam.d/sudo_local.template not found (requires macOS Sonoma 14+).")
         }
         let reattachDiscovery = Self.discoverPamReattach(fs: context.fs)
         let tmuxTip: String
@@ -434,31 +523,66 @@ public struct TouchIDSudoRule: SettingRule {
         case .none:
             tmuxTip = hasTmux ? " (tmux detected: install `pam-reattach` into root-owned \(Self.safePamReattachPath) for Touch ID inside tmux)" : ""
         }
-        return AuditReportItem(
-            metadata: metadata,
-            status: .needsAction,
+        return .needsFreshSetup(
             detail: "Touch ID is not yet enabled in /etc/pam.d/sudo_local.\(tmuxTip)",
             remediation: "Create /etc/pam.d/sudo_local with `auth sufficient pam_tid.so`."
         )
     }
 
-    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let auditItem = audit(context: context)
-        if auditItem.status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
+    public func audit(context: SettingContext) -> AuditReportItem {
+        switch inspectSudoLocal(context: context) {
+        case .configured(let detail):
+            return AuditReportItem(metadata: metadata, status: .configured, detail: detail)
+        case .notApplicable(let detail):
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: detail)
+        case .needsFreshSetup(let detail, let remediation):
+            return AuditReportItem(metadata: metadata, status: .needsAction, detail: detail, remediation: remediation)
+        case .needsManagedHazardRemediation(let hazards, _):
+            return AuditReportItem(
+                metadata: metadata,
+                status: .needsAction,
+                detail: "devmac-managed \(Self.sudoLocalPath) references \(hazards.count) unsafe or missing PAM module path(s) from an earlier release; re-apply to remove the vulnerable line safely.",
+                remediation: "Run `devmac apply --only \(metadata.id)` to strip unsafe user-writable `pam_reattach.so` lines while keeping Touch ID active.",
+                suggestedItems: hazards.map(\.detail)
+            )
+        case .customPAMHazardWarning(let hazards, let hasPamTid):
+            let prefix = hasPamTid ? "Touch ID is active in \(Self.sudoLocalPath)" : "Existing \(Self.sudoLocalPath)"
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "\(prefix), but \(hazards.count) referenced PAM module hazard(s) were detected in a non-devmac-managed file.",
+                remediation: "Remove user-writable or missing module paths from \(Self.sudoLocalPath); if using pam-reattach for tmux, install a root-owned copy at \(Self.safePamReattachPath) (`\(Self.safeInstallHint(sourcePath: "/opt/homebrew/lib/pam/pam_reattach.so"))`) and point sudo_local there.",
+                suggestedItems: hazards.map(\.detail)
+            )
         }
-        if auditItem.status == .warning {
+    }
+
+    public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
+        let state = inspectSudoLocal(context: context)
+        let managedRemediationHazards: [PAMLineHazard]
+        let managedNeedsPamTid: Bool
+        switch state {
+        case .configured(let detail):
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: detail)
+        case .notApplicable(let detail):
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: detail)
+        case .customPAMHazardWarning(let hazards, let hasPamTid):
+            let prefix = hasPamTid ? "Touch ID is active in \(Self.sudoLocalPath)" : "Existing \(Self.sudoLocalPath)"
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .warning,
-                detail: auditItem.detail,
-                suggestedItems: auditItem.suggestedItems
+                detail: "\(prefix), but \(hazards.count) referenced PAM module hazard(s) were detected in a non-devmac-managed file; refusing to silently overwrite custom PAM config.",
+                suggestedItems: hazards.map(\.detail)
             )
+        case .needsManagedHazardRemediation(let hazards, let hasPamTid):
+            managedRemediationHazards = hazards
+            managedNeedsPamTid = !hasPamTid
+        case .needsFreshSetup:
+            managedRemediationHazards = []
+            managedNeedsPamTid = true
         }
-        if auditItem.status == .notApplicable {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
-        }
+
         let reattachDiscovery = Self.discoverPamReattach(fs: context.fs)
         let safePamReattach: String?
         let unsafeReattachNote: String
@@ -478,6 +602,17 @@ public struct TouchIDSudoRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Skipped (--no-sudo specified).")
         }
         if dryRun {
+            if !managedRemediationHazards.isEmpty {
+                let replacementNote = safePamReattach.map { " and switch to verified root-owned \($0)" } ?? ""
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .wouldApply,
+                    detail: "Would remediate devmac-managed /etc/pam.d/sudo_local by removing \(managedRemediationHazards.count) unsafe/missing PAM module line(s)\(replacementNote).",
+                    commands: [cmd],
+                    suggestedItems: managedRemediationHazards.map(\.detail)
+                )
+            }
             let reattachNote = safePamReattach.map { " (including verified root-owned \($0) for tmux)" } ?? unsafeReattachNote
             return ActionOutcome(
                 ruleID: metadata.id,
@@ -508,26 +643,74 @@ public struct TouchIDSudoRule: SettingRule {
                 payload["backupPath"] = backupPath
                 payload["backupSHA256"] = RuleHelpers.sha256Hex(of: rawData)
             }
-            var pamLines = ["# sudo_local: managed by devmac (survives macOS updates)"]
-            if let reattachPath = safePamReattach {
-                pamLines.append("auth       optional       \(reattachPath)")
+            let finalContent: String
+            if !managedRemediationHazards.isEmpty {
+                finalContent = Self.remediateManagedSudoLocal(
+                    priorContent: priorContent,
+                    hazardLineIndices: Set(managedRemediationHazards.map(\.lineIndex)),
+                    safePamReattach: safePamReattach,
+                    needsPamTid: managedNeedsPamTid
+                )
+            } else {
+                var pamLines = [Self.managedHeader]
+                if let reattachPath = safePamReattach {
+                    pamLines.append("auth       optional       \(reattachPath)")
+                }
+                pamLines.append("auth       sufficient     pam_tid.so")
+                let pamContent = pamLines.joined(separator: "\n")
+                finalContent = existed ? (priorContent + "\n" + pamContent + "\n") : (pamContent + "\n")
             }
-            pamLines.append("auth       sufficient     pam_tid.so")
-            let pamContent = pamLines.joined(separator: "\n")
-            let finalContent = existed ? (priorContent + "\n" + pamContent + "\n") : (pamContent + "\n")
-            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sudo_local", content: finalContent, context: context)
-            defer { try? context.fs.removeItem(atPath: tempPath) }
-            let res = context.runner.runSudo("/usr/bin/install", ["-m", "0444", "-o", "root", "-g", "wheel", tempPath, Self.sudoLocalPath])
-            guard res.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+            let intendedData = Data(finalContent.utf8)
+            let intendedSHA = RuleHelpers.sha256Hex(of: intendedData)
+            payload["postApplySHA256"] = intendedSHA
+            if !managedRemediationHazards.isEmpty {
+                payload["priorHadPAMHazard"] = "true"
             }
-            payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(finalContent.utf8))
+
+            // DM-02: Persist recovery record BEFORE running `sudo install` so an interruption or checkpoint
+            // failure cannot leave /etc/pam.d/sudo_local mutated without a durable rollback record.
+            let recIdx = records.count
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .sudoLocalRestore,
                 summary: "Restore /etc/pam.d/sudo_local",
                 payload: payload
             ))
+            do {
+                try context.persistRecords(records)
+            } catch {
+                records.remove(at: recIdx)
+                throw error
+            }
+
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "sudo_local", content: finalContent, context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
+            let res = context.runner.runSudo("/usr/bin/install", ["-m", "0444", "-o", "root", "-g", "wheel", tempPath, Self.sudoLocalPath])
+            guard res.succeeded else {
+                records.remove(at: recIdx)
+                try? context.persistRecords(records)
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+            }
+            // Opus P2-3: Verify installed target bytes match intended content when readable on disk.
+            if let installedData = try? context.fs.readData(atPath: Self.sudoLocalPath),
+               RuleHelpers.sha256Hex(of: installedData) != intendedSHA {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Post-install SHA-256 verification failed on \(Self.sudoLocalPath): installed file does not match staged content."
+                )
+            }
+            if !managedRemediationHazards.isEmpty {
+                let replacementNote = safePamReattach.map { " (switched to verified root-owned \($0) for tmux)" } ?? unsafeReattachNote
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .applied,
+                    detail: "Remediated devmac-managed /etc/pam.d/sudo_local: removed \(managedRemediationHazards.count) unsafe/missing PAM module line(s) while keeping Touch ID active.\(replacementNote)",
+                    commands: [cmd]
+                )
+            }
             let tmuxNote: String
             if let reattachPath = safePamReattach {
                 tmuxNote = " (with verified root-owned \(reattachPath) for tmux)"

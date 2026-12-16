@@ -110,7 +110,12 @@ final class CLIParserTests: XCTestCase {
 
         XCTAssertTrue(ShellCompletions.generate(for: .zsh).contains("#compdef devmac"))
         XCTAssertTrue(ShellCompletions.generate(for: .bash).contains("complete -F _devmac_completions devmac"))
-        XCTAssertTrue(ShellCompletions.generate(for: .fish).contains("complete -c devmac"))
+        let fish = ShellCompletions.generate(for: .fish)
+        XCTAssertTrue(fish.contains("complete -c devmac"))
+        XCTAssertTrue(fish.contains("-l only -xa"))
+        XCTAssertTrue(fish.contains("-l skip -xa"))
+        XCTAssertTrue(fish.contains("-l shell-rc"))
+        XCTAssertTrue(fish.contains("__fish_seen_subcommand_from ack"))
     }
 
     func testV04ThreeLayerFlagsPresetsAndDecoupledExtVolume() throws {

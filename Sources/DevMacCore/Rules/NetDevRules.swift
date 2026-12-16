@@ -137,22 +137,43 @@ public struct NetSocketTuningRule: SettingRule {
             }
 
             let plistXML = try Self.plistContent(somaxconn: effectiveSomax, portrangeFirst: effectivePort)
-            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "net-sysctl", content: plistXML, context: context)
-            defer { try? context.fs.removeItem(atPath: tempPath) }
+            let intendedSHA = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
+            revertPayload["postApplySHA256"] = intendedSHA
+            revertPayload["appliedSysctl"] = "kern.ipc.somaxconn=\(effectiveSomax)\nnet.inet.ip.portrange.first=\(effectivePort)"
 
-            let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
-            guard install.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
-            }
-            revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
-            // Append revert record and checkpoint immediately after install succeeds!
+            // DM-02: Persist recovery record BEFORE running `sudo install` so an interruption cannot leave a root LaunchDaemon untracked.
+            let recIdx = records.count
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .launchDaemonRemove,
                 summary: existed ? "Restore prior \(Self.launchDaemonPath) and socket sysctls" : "Unload \(Self.launchDaemonPath) and restore socket sysctls",
                 payload: revertPayload
             ))
-            try context.persistRecords(records)
+            do {
+                try context.persistRecords(records)
+            } catch {
+                records.remove(at: recIdx)
+                throw error
+            }
+
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "net-sysctl", content: plistXML, context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
+
+            let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
+            guard install.succeeded else {
+                records.remove(at: recIdx)
+                try? context.persistRecords(records)
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
+            }
+            if let installedData = try? context.fs.readData(atPath: Self.launchDaemonPath),
+               RuleHelpers.sha256Hex(of: installedData) != intendedSHA {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Post-install SHA-256 verification failed on \(Self.launchDaemonPath): installed file does not match staged content."
+                )
+            }
 
             _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])
@@ -262,19 +283,61 @@ public struct NetSSHMuxRule: SettingRule {
         return pi == p.count
     }
 
-    /// Recursively expands `Include` directives from `~/.ssh/config` (relative to `~/.ssh/`, ignoring
-    /// devmac's own drop-in and guarding against cycles) so `IgnoreUnknown` directives in included
-    /// sub-files are respected just like top-level ones.
-    public static func collectExternalSSHConfigTexts(
+    /// Parses OpenSSH `Include` patterns from a single config line, supporting both `Include pattern...`
+    /// and `Include=pattern...` / `Include = "dir with spaces/*.conf"` quote-aware syntax.
+    private static func parseSSHIncludePatterns(fromLine trimmed: String) -> [String]? {
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("include") else { return nil }
+        let afterKeyword = trimmed.dropFirst("include".count)
+        guard let firstChar = afterKeyword.first, firstChar.isWhitespace || firstChar == "=" else {
+            return nil
+        }
+        var rest = afterKeyword.drop(while: { $0.isWhitespace })
+        if rest.first == "=" {
+            rest = rest.dropFirst().drop(while: { $0.isWhitespace })
+        }
+        var patterns: [String] = []
+        var current = ""
+        var quote: Character? = nil
+        for ch in rest {
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    patterns.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            patterns.append(current)
+        }
+        return patterns.isEmpty ? nil : patterns
+    }
+
+    /// Recursively expands `Include` directives from `~/.ssh/config` (relative to `~/.ssh/`, supporting
+    /// multi-component directory globs like `teams/*/config`, ignoring devmac's own drop-in, and guarding
+    /// against cycles) so `IgnoreUnknown` directives in included sub-files are respected just like top-level ones.
+    private static func collectExternalSSHConfigScan(
         rootConfigPath: String,
         rootConfigText: String,
         fs: FileSystemProviding
-    ) -> [String] {
+    ) -> (texts: [String], incomplete: Bool) {
         let sshDir = fs.expandTilde("~/.ssh")
         let ownDropIn = URL(fileURLWithPath: fs.expandTilde(Self.dropInRelPath)).standardizedFileURL.path
         let strippedRoot = ManagedBlock.remove(section: "ssh-mux", from: rootConfigText)
         var collected: [String] = [strippedRoot]
         var visited: Set<String> = [URL(fileURLWithPath: rootConfigPath).standardizedFileURL.path, ownDropIn]
+        var incomplete = false
+        let maxExpandedFiles = 64
 
         func expandIncludePattern(_ rawPattern: String) -> [String] {
             var pat = rawPattern
@@ -293,30 +356,81 @@ public struct NetSSHMuxRule: SettingRule {
             if !normalized.contains("*") && !normalized.contains("?") {
                 return fs.fileExists(atPath: normalized) && !fs.isDirectory(atPath: normalized) ? [normalized] : []
             }
-            let dir = URL(fileURLWithPath: normalized).deletingLastPathComponent().path
-            let filePat = URL(fileURLWithPath: normalized).lastPathComponent
-            return fs.listDirectory(atPath: dir)
-                .sorted()
-                .filter { !filePat.hasPrefix(".") ? !$0.hasPrefix(".") : true }
-                .filter { simpleGlobMatches(pattern: filePat, filename: $0) }
-                .map { "\(dir)/\($0)" }
-                .filter { !fs.isDirectory(atPath: $0) }
+            // DM-12: Expand path segments component-by-component starting from the longest static directory prefix
+            // so directory globs like `teams/*/config` resolve cleanly without walking ancestor mount/sandbox roots.
+            let segments = normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            let firstGlobIdx = segments.firstIndex(where: { $0.contains("*") || $0.contains("?") }) ?? segments.count
+            let staticPrefix = firstGlobIdx == 0 ? "/" : "/" + segments[..<firstGlobIdx].joined(separator: "/")
+            guard fs.isDirectory(atPath: staticPrefix) else { return [] }
+            var frontier: [String] = [staticPrefix]
+            for segIdx in firstGlobIdx..<segments.count {
+                let seg = segments[segIdx]
+                let isLast = (segIdx == segments.count - 1)
+                var nextFrontier: [String] = []
+                for base in frontier {
+                    if seg.contains("*") || seg.contains("?") {
+                        guard fs.isDirectory(atPath: base) else { continue }
+                        let entries = fs.listDirectory(atPath: base)
+                            .sorted()
+                            .filter { !seg.hasPrefix(".") ? !$0.hasPrefix(".") : true }
+                            .filter { simpleGlobMatches(pattern: seg, filename: $0) }
+                        for entry in entries {
+                            let candidate = base == "/" ? "/\(entry)" : "\(base)/\(entry)"
+                            if isLast {
+                                if !fs.isDirectory(atPath: candidate) {
+                                    nextFrontier.append(candidate)
+                                }
+                            } else if fs.isDirectory(atPath: candidate) {
+                                nextFrontier.append(candidate)
+                            }
+                            if nextFrontier.count >= maxExpandedFiles {
+                                incomplete = true
+                                break
+                            }
+                        }
+                    } else {
+                        let candidate = base == "/" ? "/\(seg)" : "\(base)/\(seg)"
+                        if isLast {
+                            if fs.fileExists(atPath: candidate) && !fs.isDirectory(atPath: candidate) {
+                                nextFrontier.append(candidate)
+                            }
+                        } else if fs.isDirectory(atPath: candidate) {
+                            nextFrontier.append(candidate)
+                        }
+                    }
+                    if nextFrontier.count >= maxExpandedFiles {
+                        incomplete = true
+                        break
+                    }
+                }
+                frontier = nextFrontier
+                if frontier.isEmpty { break }
+            }
+            return frontier
         }
 
         func walk(text: String, depth: Int) {
-            guard depth < 8 else { return }
+            if depth >= 8 {
+                incomplete = true
+                return
+            }
             for raw in text.components(separatedBy: .newlines) {
                 let trimmed = raw.trimmingCharacters(in: .whitespaces)
                 if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-                let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                guard tokens.count >= 2, tokens[0].lowercased() == "include" else { continue }
-                for pattern in tokens.dropFirst() {
+                guard let patterns = parseSSHIncludePatterns(fromLine: trimmed) else { continue }
+                for pattern in patterns {
                     for matchPath in expandIncludePattern(pattern) {
                         let norm = URL(fileURLWithPath: matchPath).standardizedFileURL.path
                         guard visited.insert(norm).inserted else { continue }
+                        if collected.count >= maxExpandedFiles {
+                            incomplete = true
+                            return
+                        }
                         if let subText = try? fs.readString(atPath: norm) {
                             collected.append(subText)
                             walk(text: subText, depth: depth + 1)
+                        } else {
+                            incomplete = true
                         }
                     }
                 }
@@ -324,7 +438,15 @@ public struct NetSSHMuxRule: SettingRule {
         }
 
         walk(text: strippedRoot, depth: 0)
-        return collected
+        return (collected, incomplete)
+    }
+
+    public static func collectExternalSSHConfigTexts(
+        rootConfigPath: String,
+        rootConfigText: String,
+        fs: FileSystemProviding
+    ) -> [String] {
+        collectExternalSSHConfigScan(rootConfigPath: rootConfigPath, rootConfigText: rootConfigText, fs: fs).texts
     }
 
     /// Detects an earlier user `IgnoreUnknown` directive outside the devmac block that does not allow `UseKeychain`.
@@ -353,8 +475,11 @@ public struct NetSSHMuxRule: SettingRule {
         rootConfigText: String,
         fs: FileSystemProviding
     ) -> Bool {
-        let allTexts = collectExternalSSHConfigTexts(rootConfigPath: rootConfigPath, rootConfigText: rootConfigText, fs: fs)
-        return allTexts.contains(where: { hasConflictingIgnoreUnknown(in: $0) })
+        let scan = collectExternalSSHConfigScan(rootConfigPath: rootConfigPath, rootConfigText: rootConfigText, fs: fs)
+        if scan.incomplete {
+            return true
+        }
+        return scan.texts.contains(where: { hasConflictingIgnoreUnknown(in: $0) })
     }
 
     /// Trailing `Host *` resets any preceding `Host`/`Match` scope in `~/.ssh/config` before `Include`!
@@ -385,11 +510,17 @@ public struct NetSSHMuxRule: SettingRule {
         case .ok(let pathVal, _):
             controlPathValue = pathVal
         case .tooLong(let homeBytes, let estBytes, let limit):
+            let hasExisting = context.fs.fileExists(atPath: dropIn) || ManagedBlock.contains(section: "ssh-mux", in: sshConfigContent)
+            let upgradeNote = hasExisting
+                ? " An existing devmac SSH mux config is already present and may fail with ControlPath too long — run `devmac revert` or remove \(dropIn) and the `# >>> devmac:ssh-mux >>>` block from \(sshConfig)."
+                : ""
             return AuditReportItem(
                 metadata: metadata,
                 status: .warning,
-                detail: "Home directory '\(context.fs.homeDirectory)' (\(homeBytes) bytes) makes ~/.ssh/%C expand to ~\(estBytes) bytes (including OpenSSH's 40-char %C hash + 17-char atomic suffix), exceeding macOS's \(limit)-byte Unix domain socket (`sun_path`) limit; refusing to install a broken ControlPath.",
-                remediation: "Configure a short user-private ControlPath manually in ~/.ssh/config or skip with `--skip \(metadata.id)`."
+                detail: "Home directory '\(context.fs.homeDirectory)' (\(homeBytes) bytes) makes ~/.ssh/%C expand to ~\(estBytes) bytes (including OpenSSH's 40-char %C hash + 17-char atomic suffix), exceeding macOS's \(limit)-byte Unix domain socket (`sun_path`) limit; refusing to install a broken ControlPath.\(upgradeNote)",
+                remediation: hasExisting
+                    ? "Run `devmac revert` (or remove \(dropIn) and the `devmac:ssh-mux` block in ~/.ssh/config), then configure a short user-private ControlPath manually."
+                    : "Configure a short user-private ControlPath manually in ~/.ssh/config or skip with `--skip \(metadata.id)`."
             )
         }
 
@@ -407,6 +538,9 @@ public struct NetSSHMuxRule: SettingRule {
         if let cfgPerm = context.fs.posixPermissions(atPath: sshConfig), (cfgPerm & 0o022) != 0 {
             permIssues.append("\(sshConfig) is group/world-writable (\(String(format: "%04o", cfgPerm)); OpenSSH rejects group/world-writable config — use 0600)")
         }
+        if let dropPerm = context.fs.posixPermissions(atPath: dropIn), (dropPerm & 0o022) != 0 {
+            permIssues.append("\(dropIn) is group/world-writable (\(String(format: "%04o", dropPerm)); OpenSSH rejects group/world-writable Include files — use 0600)")
+        }
 
         if hasDropIn && hasProperInclude && permIssues.isEmpty {
             let kcNote = includeKeychain ? "" : " (omitted UseKeychain to respect existing IgnoreUnknown)"
@@ -422,14 +556,15 @@ public struct NetSSHMuxRule: SettingRule {
                 metadata: metadata,
                 status: .warning,
                 detail: permIssues.joined(separator: "; "),
-                remediation: "Run `chmod 0700 ~/.ssh && chmod 0600 ~/.ssh/config`."
+                remediation: "Run `chmod 0700 ~/.ssh && chmod 0600 ~/.ssh/config \(Self.dropInRelPath)`."
             )
         }
         let posNote = (sshSection == Self.includeBlockBody && !atBottom) ? " (block not at bottom — trailing Host entries override precedence)" : ""
+        let permNote = permIssues.isEmpty ? "" : " Permission warning: \(permIssues.joined(separator: "; "))."
         return AuditReportItem(
             metadata: metadata,
             status: .needsAction,
-            detail: "SSH multiplexing drop-in not configured or out of date (drop-in=\(hasDropIn ? "ok" : "needs-update"), bottom Host * + Include=\(hasProperInclude ? "ok" : "needs-update"))\(posNote).",
+            detail: "SSH multiplexing drop-in not configured or out of date (drop-in=\(hasDropIn ? "ok" : "needs-update"), bottom Host * + Include=\(hasProperInclude ? "ok" : "needs-update"))\(posNote).\(permNote)",
             remediation: "Run `devmac apply --net-dev`."
         )
     }

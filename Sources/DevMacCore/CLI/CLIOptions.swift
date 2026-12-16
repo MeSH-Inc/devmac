@@ -290,7 +290,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.5.0"
+    public static let versionString = "0.6.0"
 
     private static let valueAcceptingLongFlags: Set<String> = [
         "--profile", "--role", "--preset", "--config", "--only", "--skip",
@@ -592,6 +592,39 @@ public enum CLIParser {
             throw CLIParseError.unknownRuleID(flag: "--skip", id: bad.unknown, suggestion: bad.suggestion)
         }
 
+        // DM-10: Reject ambiguous or silently-ignored argument combinations on `devmac revert` so a user
+        // attempting a narrow rollback never inadvertently reverts unrelated settings.
+        if inv.subcommand == .revert {
+            if inv.revertAll && inv.receiptPath != nil {
+                throw CLIParseError.invalidValue(
+                    flag: "--all",
+                    value: "--receipt \(inv.receiptPath!)",
+                    allowed: "either `--all` or `--receipt <path>`, not both"
+                )
+            }
+            if !inv.onlyIDs.isEmpty {
+                throw CLIParseError.invalidValue(
+                    flag: "--only",
+                    value: inv.onlyIDs.sorted().joined(separator: ","),
+                    allowed: "not supported on `devmac revert` (reverts an entire receipt; use `--receipt <path>` to target a specific run)"
+                )
+            }
+            if !inv.skipIDs.isEmpty {
+                throw CLIParseError.invalidValue(
+                    flag: "--skip",
+                    value: inv.skipIDs.sorted().joined(separator: ","),
+                    allowed: "not supported on `devmac revert` (reverts an entire receipt; use `--receipt <path>` to target a specific run)"
+                )
+            }
+            if let extraPos = inv.positionalArgs.first {
+                throw CLIParseError.invalidValue(
+                    flag: "revert",
+                    value: extraPos,
+                    allowed: "no positional arguments (use `--receipt \(extraPos)` to target a specific receipt)"
+                )
+            }
+        }
+
         return inv
     }
 
@@ -618,7 +651,7 @@ public enum CLIParser {
           gc [--dry-run|--apply]   Disposable cache pruning (defaults to --dry-run)
           ack [<rule-id>|--clear]  Acknowledge completed manual GUI checks so audit stays quiet
           open-panes [pane]        Open System Settings panes (spotlight|devtools|local-network|fda|all)
-          unquarantine <path>...   Strip com.apple.quarantine recursively from trusted path(s)
+          unquarantine <path>...   Strip com.apple.quarantine from trusted path(s) (checks signatures)
           awake -- <cmd>           Run a command under `caffeinate -dims` without changing pmset
           completions <zsh|bash|fish>
                                    Print shell completion script
@@ -629,7 +662,7 @@ public enum CLIParser {
                                                   Composable preset (expands cleanly into role + modules)
               --config <path>                     Load host manifest JSON (`--no-manifest` ignores profile.json)
           -n, --dry-run                           Preview exact actions without modifying the system
-          -y, --yes                               Skip confirmation prompt on apply (required for non-TTY)
+          -y, --yes                               Skip confirmation prompt on apply / unquarantine (required for non-TTY)
           -v, --verbose                           For `audit`: show passing `[OK]` and `[N/A]` rules too
               --no-sudo                           Skip rules requiring sudo (apply user-level tweaks only)
               --no-shell-rc                       Write ~/.config/devmac/env.* without editing shell rc files
@@ -851,10 +884,13 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l no-sudo")
             lines.append("complete -c devmac -l allow-root")
             lines.append("complete -c devmac -l no-shell-rc")
+            lines.append("complete -c devmac -l shell-rc")
             lines.append("complete -c devmac -l open-panes")
             lines.append("complete -c devmac -l copy")
             lines.append("complete -c devmac -l reveal")
             lines.append("complete -c devmac -l clear")
+            lines.append("complete -c devmac -l only -xa '\(ruleIDs)'")
+            lines.append("complete -c devmac -l skip -xa '\(ruleIDs)'")
             lines.append("complete -c devmac -l strict")
             lines.append("complete -c devmac -l all")
             lines.append("complete -c devmac -l receipt -r")
@@ -883,6 +919,7 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l json")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from ext' -xa 'status pause resume'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from rust' -xa 'status'")
+            lines.append("complete -c devmac -n '__fish_seen_subcommand_from ack' -xa '\(ruleIDs)'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from open-panes' -xa 'spotlight devtools local-network fda accessibility automation all'")
             lines.append("complete -c devmac -n '__fish_seen_subcommand_from completions' -xa 'zsh bash fish'")
             return lines.joined(separator: "\n")

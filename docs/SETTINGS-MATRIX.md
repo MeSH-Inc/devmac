@@ -25,7 +25,7 @@
 | `spotlight.privacy-guide` | Exclude existing dev & cache dirs from Spotlight Privacy | System Settings deep-link + detected path checklist | Guided GUI | `standard` |
 | `security.dev-tools` | Enable Developer Tools (`Privacy_DevTools`) | `sudo spctl developer-mode enable-terminal` + deep-link | Guided GUI | `standard` |
 | `security.devtools-security` | Enable `DevToolsSecurity` & `_developer` group | `sudo DevToolsSecurity -enable` + `dseditgroup` | Auto (sudo) | `standard` |
-| `security.touchid-sudo` | Update-safe Touch ID for `sudo` (+ `pam_reattach.so`) | `/etc/pam.d/sudo_local` | Auto (sudo) | `standard` |
+| `security.touchid-sudo` | Update-safe Touch ID for `sudo` (+ root-owned `/Library/PAM/pam_reattach.so` if installed) | `/etc/pam.d/sudo_local` | Auto (sudo) | `standard` |
 | `security.local-network` | Pre-flight Local Network privacy (macOS 15/26) | `dns-sd` trigger + System Settings deep-link | Guided GUI | `agentic` |
 | `security.tcc-preflight` | Optional scoped TCC review (FDA, Accessibility, Automation) | Deep-links only (never mutates `TCC.db`) | Guided GUI | `agentic` |
 | `security.firewall-audit` | Audit macOS Application Firewall posture | `socketfilterfw --getglobalstate` | Audit | `standard` |
@@ -86,7 +86,7 @@
 | `agent.worktrees-root` | Create Spotlight/TM-excluded `Worktrees.noindex` (or `<ext>/devmac-worktrees.noindex`) + `DEVMAC_WORKTREES_DIR` | `mkdir`, `tmutil`, mount-aware shell env | Auto (User) | `--agent-budget` |
 | `agent.process-audit` | Audit `kern.maxprocperuid` headroom & orphaned headless browser workers | `sysctl`, `ps` | Audit | `--agent-budget` |
 | `net.socket-tuning` | Raise localhost `kern.ipc.somaxconn=4096` & `net.inet.ip.portrange.first=32768` | `/Library/LaunchDaemons/dev.devmac.sysctl.net.plist` + `sysctl` | Auto (sudo) | `--net-dev` |
-| `net.ssh-mux` | `~/.config/devmac/ssh_mux.conf` (`ControlMaster auto`, `ControlPath ~/.ssh/cm-%C`, `ControlPersist 10m`, `IgnoreUnknown UseKeychain`, `UseKeychain yes`, `0600`) after trailing `Host *` boundary in `~/.ssh/config` | Managed SSH drop-in + bottom `Host *` + `Include` | Auto (User) | `--net-dev` |
+| `net.ssh-mux` | `~/.config/devmac/ssh_mux.conf` (`ControlMaster auto`, `sun_path`-safe `ControlPath ~/.ssh/cm-%C` / `~/.ssh/%C`, `ControlPersist 10m`, `IgnoreUnknown UseKeychain`, `UseKeychain yes`, `0600`) after trailing `Host *` boundary in `~/.ssh/config` | Managed SSH drop-in + bottom `Host *` + `Include` | Auto (User) | `--net-dev` |
 | `net.mdns-audit` | Audit `/etc/hosts` for `.local` mDNS 5-second stall traps & IPv4/IPv6 `localhost` | Read `/etc/hosts` | Audit | `--net-dev` |
 | `git.workflow-pro` | `diff.algorithm=histogram`, `merge.conflictStyle=zdiff3`, `rerere`, `fetch.prune`, `branch.sort=-committerdate` | `git config --global` | Auto (User) | `--git-pro` |
 | `git.maintenance` | Audit background `git maintenance` registration on workspace repos (opt in selectively; prefetch fetches remotes hourly) | Read-only audit (`maintenance.repo` & launchd plists) | Audit | `--git-pro` |
@@ -97,7 +97,7 @@
 | `desktop.save-local` | Save to disk (not iCloud), expanded Save/Print sheets, Finder current-folder search/folders-first/status bar, `~/Screenshots` | `defaults write` + `mkdir` | Auto (User) | `--desktop-qol` |
 | `desktop.snappy-ui` | Dock `autohide-delay=0` / `0.15`, `expose-animation-duration=0.1`, `Ctrl+Cmd+Drag` windows | `defaults write` | Auto (User) | `--desktop-qol` |
 | `dev.quiet-cli-env` | Cross-ecosystem CLI telemetry & update-banner suppression (`DO_NOT_TRACK=1`, Next/Turbo/Expo/dotnet/pip/npm) | Managed shell env | Auto (User) | `--quiet-cli` |
-| `storage.gc-agent` | Weekly Sunday 03:30 strictly disposable cache-only pruning LaunchAgent (`uv`, `pnpm store`) | `~/Library/LaunchAgents/dev.devmac.storage-gc.plist` | Auto (User) | `--storage-gc` |
+| `storage.gc-agent` | Weekly Sunday 03:30 strictly disposable cache-only pruning LaunchAgent (`uv`, `pnpm store`; mount-aware env, active-process skip, 1 MiB log rotation) | `~/Library/LaunchAgents/dev.devmac.storage-gc.plist` | Auto (User) | `--storage-gc` |
 
 ---
 

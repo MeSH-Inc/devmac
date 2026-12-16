@@ -76,7 +76,7 @@ public struct MaxFilesLimitRule: SettingRule {
         return Int(raw)
     }
 
-    private func currentLaunchdLimits(runner: CommandRunner) -> (soft: String, hard: String, softInt: Int?, hardInt: Int?)? {
+    public static func currentLimits(runner: CommandRunner) -> (soft: String, hard: String, softInt: Int?, hardInt: Int?)? {
         let res = runner.run("/bin/launchctl", ["limit", "maxfiles"])
         guard res.succeeded else { return nil }
         let tokens = res.stdout.split(whereSeparator: { $0.isWhitespace })
@@ -84,7 +84,11 @@ public struct MaxFilesLimitRule: SettingRule {
         guard tokens.count >= 3 else { return nil }
         let soft = String(tokens[1])
         let hard = String(tokens[2])
-        return (soft, hard, Self.parseLimitNumeric(soft), Self.parseLimitNumeric(hard))
+        return (soft, hard, parseLimitNumeric(soft), parseLimitNumeric(hard))
+    }
+
+    private func currentLaunchdLimits(runner: CommandRunner) -> (soft: String, hard: String, softInt: Int?, hardInt: Int?)? {
+        Self.currentLimits(runner: runner)
     }
 
     /// Renders a soft-only shell `ulimit -Sn` guard that raises the open-file soft limit ONLY when below
@@ -346,10 +350,12 @@ public struct MaxFilesLimitRule: SettingRule {
                 "fileChanged": needsDaemonWrite ? "true" : "false",
                 "bootstrapPerformed": needsDaemonBootstrap ? "true" : "false",
             ]
-            // Record prior soft/hard limits whenever RunAtLoad bootstrap OR direct live raise can alter limits!
+            // Record prior & applied soft/hard limits whenever RunAtLoad bootstrap OR direct live raise can alter limits!
             if needsDaemonBootstrap || needsLiveRaise {
                 payload["restoreMaxfiles"] = "\(priorLimits.soft) \(priorLimits.hard)"
+                payload["appliedMaxfiles"] = "\(effectiveSoft) \(effectiveHard)"
             }
+            let intendedSHA = RuleHelpers.sha256Hex(of: Data(finalPlist.utf8))
             if needsDaemonWrite {
                 if existed {
                     try RuleHelpers.ensureBackupDirectory(context: context)
@@ -359,22 +365,43 @@ public struct MaxFilesLimitRule: SettingRule {
                     payload["backupPath"] = backupPath
                     payload["backupSHA256"] = RuleHelpers.sha256Hex(of: data)
                 }
-                let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "maxfiles", content: finalPlist, context: context)
-                defer { try? context.fs.removeItem(atPath: tempPath) }
-                let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
-                guard install.succeeded else {
-                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
-                }
-                payload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(finalPlist.utf8))
+                payload["postApplySHA256"] = intendedSHA
             }
 
+            // DM-02: Persist recovery record BEFORE running `sudo install` / `launchctl` so interruptions never orphan mutations.
+            let recIdx = records.count
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .launchDaemonRemove,
                 summary: "Restore or remove \(Self.launchDaemonPath)",
                 payload: payload
             ))
-            try context.persistRecords(records)
+            do {
+                try context.persistRecords(records)
+            } catch {
+                records.remove(at: recIdx)
+                throw error
+            }
+
+            if needsDaemonWrite {
+                let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "maxfiles", content: finalPlist, context: context)
+                defer { try? context.fs.removeItem(atPath: tempPath) }
+                let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
+                guard install.succeeded else {
+                    records.remove(at: recIdx)
+                    try? context.persistRecords(records)
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
+                }
+                if let installedData = try? context.fs.readData(atPath: Self.launchDaemonPath),
+                   RuleHelpers.sha256Hex(of: installedData) != intendedSHA {
+                    return ActionOutcome(
+                        ruleID: metadata.id,
+                        title: metadata.title,
+                        status: .failed,
+                        detail: "Post-install SHA-256 verification failed on \(Self.launchDaemonPath): installed file does not match staged content."
+                    )
+                }
+            }
 
             if needsDaemonBootstrap {
                 _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])

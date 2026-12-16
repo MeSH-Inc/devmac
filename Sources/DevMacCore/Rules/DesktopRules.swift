@@ -61,7 +61,11 @@ public struct DesktopFinderRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         var cmds: [String] = []
-        for s in specs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+        for s in specs {
+            let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
+            let expected = s.value ? ["1", "true"] : ["0", "false"]
+            if let cur, expected.contains(cur.lowercased()) { continue }
+            if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) { continue }
             cmds.append("defaults write \(s.domain) \(s.key) -bool \(s.value)")
             let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded {
@@ -223,12 +227,19 @@ public struct DesktopTypingRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         var cmds: [String] = []
-        for s in intSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+        for s in intSpecs {
+            let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
+            if cur == "\(s.value)" { continue }
+            if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) { continue }
             cmds.append("defaults write \(s.domain) \(s.key) -int \(s.value)")
             let res = RuleHelpers.writeDefaultInt(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
         }
-        for s in boolSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+        for s in boolSpecs {
+            let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
+            let expected = s.value ? ["1", "true"] : ["0", "false"]
+            if let cur, expected.contains(cur.lowercased()) { continue }
+            if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) { continue }
             cmds.append("defaults write \(s.domain) \(s.key) -bool \(s.value)")
             let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
@@ -325,8 +336,9 @@ public struct DesktopSaveLocalRule: SettingRule {
         }
         let screenshotsDir = context.fs.expandTilde("~/Screenshots")
         var cmds: [String] = []
-        let shotMDM = RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.screencapture", key: "location", runner: context.runner)
-        if !dryRun && !shotMDM && !context.fs.isDirectory(atPath: screenshotsDir) {
+        let curShot = RuleHelpers.readDefault(domain: "com.apple.screencapture", key: "location", runner: context.runner)
+        let shotNeedsWrite = curShot != screenshotsDir && !RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.screencapture", key: "location", runner: context.runner)
+        if !dryRun && shotNeedsWrite && !context.fs.isDirectory(atPath: screenshotsDir) {
             do {
                 try context.fs.createDirectory(atPath: screenshotsDir)
                 records.append(RevertRecord(
@@ -339,17 +351,22 @@ public struct DesktopSaveLocalRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: error.localizedDescription)
             }
         }
-        for s in boolSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+        for s in boolSpecs {
+            let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner)
+            let expected = s.value ? ["1", "true"] : ["0", "false"]
+            if let cur, expected.contains(cur.lowercased()) { continue }
+            if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) { continue }
             cmds.append("defaults write \(s.domain) \(s.key) -bool \(s.value)")
             let res = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
         }
-        if !RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.finder", key: "FXDefaultSearchScope", runner: context.runner) {
+        let curScope = RuleHelpers.readDefault(domain: "com.apple.finder", key: "FXDefaultSearchScope", runner: context.runner)
+        if curScope != "SCcf" && !RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.finder", key: "FXDefaultSearchScope", runner: context.runner) {
             cmds.append("defaults write com.apple.finder FXDefaultSearchScope -string SCcf")
             let rScope = RuleHelpers.writeDefaultString(ruleID: metadata.id, domain: "com.apple.finder", key: "FXDefaultSearchScope", value: "SCcf", context: context, dryRun: dryRun, records: &records)
             if !rScope.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rScope.stderr) }
         }
-        if !shotMDM {
+        if shotNeedsWrite {
             cmds.append("defaults write com.apple.screencapture location -string \"\(screenshotsDir)\"")
             let rShot = RuleHelpers.writeDefaultString(ruleID: metadata.id, domain: "com.apple.screencapture", key: "location", value: screenshotsDir, context: context, dryRun: dryRun, records: &records)
             if !rShot.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rShot.stderr) }
@@ -434,12 +451,17 @@ public struct DesktopSnappyUIRule: SettingRule {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
         }
         var cmds: [String] = []
-        for s in floatSpecs where !RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) {
+        for s in floatSpecs {
+            let cur = RuleHelpers.readDefault(domain: s.domain, key: s.key, runner: context.runner).flatMap(Double.init)
+            if let cur, abs(cur - s.value) <= 0.01 { continue }
+            if RuleHelpers.isPreferenceManagedByMDM(domain: s.domain, key: s.key, runner: context.runner) { continue }
             cmds.append("defaults write \(s.domain) \(s.key) -float \(String(format: "%g", s.value))")
             let res = RuleHelpers.writeDefaultFloat(ruleID: metadata.id, domain: s.domain, key: s.key, value: s.value, context: context, dryRun: dryRun, records: &records)
             if !res.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr) }
         }
-        if !RuleHelpers.isPreferenceManagedByMDM(domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", runner: context.runner) {
+        let curDrag = RuleHelpers.readDefault(domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", runner: context.runner)
+        let dragAlreadyOn = curDrag == "1" || curDrag?.lowercased() == "true"
+        if !dragAlreadyOn && !RuleHelpers.isPreferenceManagedByMDM(domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", runner: context.runner) {
             cmds.append("defaults write NSGlobalDomain NSWindowShouldDragOnGesture -bool true")
             let rDrag = RuleHelpers.writeDefaultBool(ruleID: metadata.id, domain: "NSGlobalDomain", key: "NSWindowShouldDragOnGesture", value: true, context: context, dryRun: dryRun, records: &records)
             if !rDrag.succeeded { return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: rDrag.stderr) }

@@ -1057,6 +1057,9 @@ public enum ExternalOffloadManager {
         if let v = activeSccache, let vol = volumeRoot(from: v) {
             plannedState.sccacheDir = v
             plannedState.sccacheDirFallback = sccacheFallback
+            // DM-06: Mark sccache reload pending BEFORE mutating the plist so an interruption between
+            // plist write and launchctl bootstrap is always detected and retried on the next pause!
+            plannedState.sccacheNeedsReload = true
             if let err = recordVolumeUUID(vol, into: &plannedState, manifest: manifest, runner: runner, fs: fs) { uuidErrors.append(err) }
         }
         if let v = activeGoCache, let vol = volumeRoot(from: v) {
@@ -1186,7 +1189,9 @@ public enum ExternalOffloadManager {
 
         // 2. Xcode DerivedData
         if let active = activeXcode {
-            if dryRun {
+            if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
+                failures.append("Xcode DerivedData (IDECustomDerivedDataLocation) is enforced by an MDM profile and cannot be paused locally.")
+            } else if dryRun {
                 changes.append("Xcode DerivedData: \(active) -> \(xcodeFallback)")
             } else {
                 do {
@@ -1537,9 +1542,15 @@ public enum ExternalOffloadManager {
                     if let expected = state.xcodeDerivedDataFallback {
                         failures.append("Xcode DerivedData was deleted or reverted while paused (expected paused fallback '\(expected)'); refusing to overwrite.")
                     } else if dryRun {
-                        changes.append("Xcode DerivedData -> \(savedXcode)")
-                        remaining.xcodeDerivedData = nil
-                        remaining.xcodeDerivedDataFallback = nil
+                        if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
+                            failures.append("Xcode DerivedData (IDECustomDerivedDataLocation) is enforced by an MDM profile and cannot be resumed locally.")
+                        } else {
+                            changes.append("Xcode DerivedData -> \(savedXcode)")
+                            remaining.xcodeDerivedData = nil
+                            remaining.xcodeDerivedDataFallback = nil
+                        }
+                    } else if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
+                        failures.append("Xcode DerivedData (IDECustomDerivedDataLocation) is enforced by an MDM profile and cannot be resumed locally.")
                     } else {
                         do {
                             try fs.createDirectory(atPath: savedXcode)
@@ -1565,9 +1576,15 @@ public enum ExternalOffloadManager {
                     } else if let expected = state.xcodeDerivedDataFallback, current != expected {
                         failures.append("Xcode DerivedData was modified while paused (found '\(current)', expected '\(expected)'); refusing to overwrite manual edit.")
                     } else if dryRun {
-                        changes.append("Xcode DerivedData -> \(savedXcode)")
-                        remaining.xcodeDerivedData = nil
-                        remaining.xcodeDerivedDataFallback = nil
+                        if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
+                            failures.append("Xcode DerivedData (IDECustomDerivedDataLocation) is enforced by an MDM profile and cannot be resumed locally.")
+                        } else {
+                            changes.append("Xcode DerivedData -> \(savedXcode)")
+                            remaining.xcodeDerivedData = nil
+                            remaining.xcodeDerivedDataFallback = nil
+                        }
+                    } else if RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: runner) {
+                        failures.append("Xcode DerivedData (IDECustomDerivedDataLocation) is enforced by an MDM profile and cannot be resumed locally.")
                     } else {
                         do {
                             try fs.createDirectory(atPath: savedXcode)

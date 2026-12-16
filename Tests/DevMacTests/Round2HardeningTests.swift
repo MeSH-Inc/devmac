@@ -316,6 +316,7 @@ final class Round2HardeningTests: XCTestCase {
 
         var inDevGroup = false
         var dtsEnabled = false
+        var liveMaxfiles = "256            unlimited"
         var restoredLimits: [String] = []
         var restoredGroup = false
 
@@ -327,7 +328,7 @@ final class Round2HardeningTests: XCTestCase {
                 return CommandResult(exitCode: inDevGroup ? 0 : 67, stdout: inDevGroup ? "yes \(fs.currentUser) is a member of _developer\n" : "no \(fs.currentUser) is NOT a member of _developer\n", stderr: "")
             }
             if exe == "/bin/launchctl", args == ["limit", "maxfiles"] {
-                return CommandResult(exitCode: 0, stdout: "\tmaxfiles    256            unlimited\n", stderr: "")
+                return CommandResult(exitCode: 0, stdout: "\tmaxfiles    \(liveMaxfiles)\n", stderr: "")
             }
             if exe == "/usr/bin/sudo" {
                 if args.contains("/usr/bin/install"), args.count >= 10 {
@@ -342,7 +343,9 @@ final class Round2HardeningTests: XCTestCase {
                     restoredGroup = true
                 }
                 if args.contains("/bin/launchctl") && args.contains("limit") && args.contains("maxfiles") {
-                    restoredLimits.append(args.suffix(2).joined(separator: " "))
+                    let pair = args.suffix(2).joined(separator: " ")
+                    liveMaxfiles = pair
+                    restoredLimits.append(pair)
                 }
             }
             return CommandResult(exitCode: 0, stdout: "", stderr: "")

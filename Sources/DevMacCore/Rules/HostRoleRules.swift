@@ -95,19 +95,30 @@ public struct WorkstationPowerRule: SettingRule {
               let priorDisplay = ac["displaysleep"] else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Could not read current AC Power sleep/displaysleep values from `pmset -g custom`; refusing to mutate without exact rollback values.")
         }
-        var args = ["-c", "sleep", "0", "displaysleep", "30"]
-        var restorePayload: [String: String] = [
-            "scope": "-c",
-            "sleep": priorSleep,
-            "displaysleep": priorDisplay,
-        ]
-        if let priorTTY = ac["ttyskeepawake"] {
+        var args = ["-c"]
+        var restorePayload: [String: String] = ["scope": "-c"]
+        if priorSleep != "0" {
+            args.append(contentsOf: ["sleep", "0"])
+            restorePayload["sleep"] = priorSleep
+            restorePayload["applied_sleep"] = "0"
+        }
+        if priorDisplay != "30" {
+            args.append(contentsOf: ["displaysleep", "30"])
+            restorePayload["displaysleep"] = priorDisplay
+            restorePayload["applied_displaysleep"] = "30"
+        }
+        if let priorTTY = ac["ttyskeepawake"], priorTTY != "1" {
             args.append(contentsOf: ["ttyskeepawake", "1"])
             restorePayload["ttyskeepawake"] = priorTTY
+            restorePayload["applied_ttyskeepawake"] = "1"
         }
-        if let priorNap = ac["powernap"] {
+        if let priorNap = ac["powernap"], priorNap != "0" {
             args.append(contentsOf: ["powernap", "0"])
             restorePayload["powernap"] = priorNap
+            restorePayload["applied_powernap"] = "0"
+        }
+        guard args.count > 1 else {
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "AC Power workstation policy already configured.")
         }
         let cmd = "sudo pmset " + args.joined(separator: " ")
         guard context.allowSudo else {
@@ -122,16 +133,25 @@ public struct WorkstationPowerRule: SettingRule {
                 commands: [cmd]
             )
         }
-        let res = context.runner.runSudo("/usr/bin/pmset", args)
-        guard res.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
-        }
+        let recIdx = records.count
         records.append(RevertRecord(
             ruleID: metadata.id,
             kind: .pmsetRestore,
             summary: "Restore AC Power pmset workstation settings",
             payload: restorePayload
         ))
+        do {
+            try context.persistRecords(records)
+        } catch {
+            records.remove(at: recIdx)
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Failed persisting receipt checkpoint before pmset: \(error.localizedDescription)")
+        }
+        let res = context.runner.runSudo("/usr/bin/pmset", args)
+        guard res.succeeded else {
+            records.remove(at: recIdx)
+            try? context.persistRecords(records)
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
@@ -208,16 +228,25 @@ public struct HighPowerModeRule: SettingRule {
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable High Power Mode on AC power (battery untouched).", commands: [cmd])
         }
-        let res = context.runner.runSudo("/usr/bin/pmset", ["-c", "powermode", "2"])
-        guard res.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
-        }
+        let recIdx = records.count
         records.append(RevertRecord(
             ruleID: metadata.id,
             kind: .pmsetRestore,
             summary: "Restore AC pmset powermode",
-            payload: ["scope": "-c", "powermode": prior]
+            payload: ["scope": "-c", "powermode": prior, "applied_powermode": "2"]
         ))
+        do {
+            try context.persistRecords(records)
+        } catch {
+            records.remove(at: recIdx)
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Failed persisting receipt checkpoint before pmset: \(error.localizedDescription)")
+        }
+        let res = context.runner.runSudo("/usr/bin/pmset", ["-c", "powermode", "2"])
+        guard res.succeeded else {
+            records.remove(at: recIdx)
+            try? context.persistRecords(records)
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
         if let postAC = PMSetParser.parseCustomAC(runner: context.runner),
            let postMode = postAC["powermode"],
            postMode != "2" {
@@ -289,10 +318,12 @@ public struct HeadlessPowerResilienceRule: SettingRule {
         if let priorAuto = ac["autorestart"], priorAuto != "1" {
             args.append(contentsOf: ["autorestart", "1"])
             restorePayload["autorestart"] = priorAuto
+            restorePayload["applied_autorestart"] = "1"
         }
         if let priorWomp = ac["womp"], priorWomp != "1" {
             args.append(contentsOf: ["womp", "1"])
             restorePayload["womp"] = priorWomp
+            restorePayload["applied_womp"] = "1"
         }
         guard args.count > 1 else {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Already configured.")
@@ -304,16 +335,25 @@ public struct HeadlessPowerResilienceRule: SettingRule {
         if dryRun {
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .wouldApply, detail: "Would enable AC autorestart after power failure and Wake-on-LAN.", commands: [cmd])
         }
-        let res = context.runner.runSudo("/usr/bin/pmset", args)
-        guard res.succeeded else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
-        }
+        let recIdx = records.count
         records.append(RevertRecord(
             ruleID: metadata.id,
             kind: .pmsetRestore,
             summary: "Restore AC pmset headless resilience settings",
             payload: restorePayload
         ))
+        do {
+            try context.persistRecords(records)
+        } catch {
+            records.remove(at: recIdx)
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Failed persisting receipt checkpoint before pmset: \(error.localizedDescription)")
+        }
+        let res = context.runner.runSudo("/usr/bin/pmset", args)
+        guard res.succeeded else {
+            records.remove(at: recIdx)
+            try? context.persistRecords(records)
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: res.stderr.isEmpty ? res.stdout : res.stderr)
+        }
         return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .applied, detail: "Enabled AC auto-restart on power loss and Wake-on-LAN.", commands: [cmd])
     }
 }

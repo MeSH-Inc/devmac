@@ -102,50 +102,93 @@ public struct XcodeDerivedDataRule: SettingRule {
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let auditItem = audit(context: context)
-        if auditItem.status == .configured {
+        let target = Self.targetDerivedDataPath(context: context)
+        let curLoc = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner)
+        let curDur = RuleHelpers.readDefault(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner)
+        let durOn = curDur == "1" || curDur?.lowercased() == "true"
+        let locMDM = curLoc != target && RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner)
+        let durMDM = !durOn && RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner)
+        let locNeedsWrite = curLoc != target && !locMDM
+        let durNeedsWrite = !durOn && !durMDM
+        let (tmMissing, tmUnknown) = probeXcodeTMCaches(context: context)
+
+        if !locNeedsWrite && !durNeedsWrite && tmMissing.isEmpty {
+            if !tmUnknown.isEmpty {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Could not verify prior Time Machine status for \(tmUnknown.count) Xcode cache dir(s) (\(tmUnknown.prefix(2).map { "\($0.path): \($0.reason)" }.joined(separator: "; "))); refusing to mutate without exact rollback state.",
+                    suggestedItems: tmUnknown.map(\.path)
+                )
+            }
+            var mdmForced: [String] = []
+            if locMDM { mdmForced.append("com.apple.dt.Xcode.IDECustomDerivedDataLocation") }
+            if durMDM { mdmForced.append("com.apple.dt.Xcode.ShowBuildOperationDuration") }
+            if !mdmForced.isEmpty {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .warning,
+                    detail: "Xcode defaults are enforced by an MDM profile (\(mdmForced.joined(separator: ", "))) and cannot be overridden locally."
+                )
+            }
             return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: "Xcode DerivedData & build duration already configured.")
         }
-        if auditItem.status == .warning && auditItem.detail.contains("MDM profile") {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
+
+        // DM-19: Fail consistently in both dry-run and live mode if any Xcode cache directory has unknown Time Machine state,
+        // so dry-run never promises a clean apply that live execution would fail after mutating preferences.
+        if !tmUnknown.isEmpty {
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .failed,
+                detail: "Could not verify prior Time Machine status for \(tmUnknown.count) Xcode cache dir(s) (\(tmUnknown.prefix(2).map { "\($0.path): \($0.reason)" }.joined(separator: "; "))); refusing to mutate without exact rollback state.",
+                suggestedItems: tmUnknown.map(\.path)
+            )
         }
+
         if let ext = context.externalVolumePath {
             if case .rejected(let reason, _) = VolumeInspector.validateForRustBuilds(atPath: ext, runner: context.runner, fs: context.fs) {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: reason)
             }
         }
 
-        let target = Self.targetDerivedDataPath(context: context)
-        let (tmMissing, tmUnknown) = probeXcodeTMCaches(context: context)
-        let locMDM = RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "IDECustomDerivedDataLocation", runner: context.runner)
-        let durMDM = RuleHelpers.isPreferenceManagedByMDM(domain: "com.apple.dt.Xcode", key: "ShowBuildOperationDuration", runner: context.runner)
         let xcodeRunning = !RuleHelpers.runningProcesses(matchingNames: ["Xcode"], runner: context.runner).isEmpty
         let xcodeRunningNote = xcodeRunning
             ? " Warning: Xcode is currently running — quit and reopen Xcode so DerivedData changes take effect and are not overwritten by Xcode on exit."
             : ""
         var cmds: [String] = []
-        if !locMDM {
+        if locNeedsWrite {
             cmds.append("mkdir -p \"\(target)\"")
             cmds.append("defaults write com.apple.dt.Xcode IDECustomDerivedDataLocation -string \"\(target)\"")
         }
-        if !durMDM {
+        if durNeedsWrite {
             cmds.append("defaults write com.apple.dt.Xcode ShowBuildOperationDuration -bool true")
         }
         for p in tmMissing {
             cmds.append("tmutil addexclusion \"\(p)\"")
         }
+        var mdmSkipped: [String] = []
+        if locMDM { mdmSkipped.append("IDECustomDerivedDataLocation") }
+        if durMDM { mdmSkipped.append("ShowBuildOperationDuration") }
+        let mdmNote = mdmSkipped.isEmpty ? "" : " (skipped MDM-managed: \(mdmSkipped.joined(separator: ", ")))"
 
         if dryRun {
+            var dryParts: [String] = []
+            if locNeedsWrite { dryParts.append("route Xcode DerivedData to \(target)") }
+            if durNeedsWrite { dryParts.append("enable build duration display") }
+            if !tmMissing.isEmpty { dryParts.append("exclude \(tmMissing.count) cache dir(s) from Time Machine") }
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .wouldApply,
-                detail: "Would route Xcode DerivedData to \(target), enable build duration display, and exclude \(tmMissing.count) cache dir(s) from Time Machine.\(xcodeRunningNote)",
+                detail: "Would \(dryParts.joined(separator: ", "))\(mdmNote).\(xcodeRunningNote)",
                 commands: cmds
             )
         }
 
-        if !locMDM {
+        if locNeedsWrite {
             do {
                 if !context.fs.isDirectory(atPath: target) {
                     try context.fs.createDirectory(atPath: target)
@@ -174,7 +217,7 @@ public struct XcodeDerivedDataRule: SettingRule {
                 return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: r1.stderr.isEmpty ? r1.stdout : r1.stderr)
             }
         }
-        if !durMDM {
+        if durNeedsWrite {
             let r2 = RuleHelpers.writeDefaultBool(
                 ruleID: metadata.id,
                 domain: "com.apple.dt.Xcode",
@@ -190,38 +233,53 @@ public struct XcodeDerivedDataRule: SettingRule {
         }
 
         var excluded: [String] = []
-        var tmErrors: [String] = tmUnknown.map { "\($0.path): prior TM state unknown (\($0.reason))" }
+        var tmErrors: [String] = []
+        var tmRecIdx: Int? = nil
         for path in tmMissing {
             let res = context.runner.run("/usr/bin/tmutil", ["addexclusion", path])
             if res.succeeded {
                 excluded.append(path)
+                if let idx = tmRecIdx {
+                    records[idx].payload["paths"] = excluded.joined(separator: "\n")
+                } else {
+                    tmRecIdx = records.count
+                    records.append(RevertRecord(
+                        ruleID: metadata.id,
+                        kind: .tmutilRemoveExclusions,
+                        summary: "Remove Time Machine exclusions from Xcode/SwiftPM caches",
+                        payload: ["paths": excluded.joined(separator: "\n")]
+                    ))
+                }
+                do {
+                    try context.persistRecords(records)
+                } catch {
+                    return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: "Excluded \(path) from Time Machine but failed persisting receipt checkpoint: \(error.localizedDescription)", commands: cmds)
+                }
             } else {
                 tmErrors.append("\(path): \(res.stderr.isEmpty ? res.stdout : res.stderr)")
             }
-        }
-        if !excluded.isEmpty {
-            records.append(RevertRecord(
-                ruleID: metadata.id,
-                kind: .tmutilRemoveExclusions,
-                summary: "Remove Time Machine exclusions from Xcode/SwiftPM caches",
-                payload: ["paths": excluded.joined(separator: "\n")]
-            ))
         }
         if !tmErrors.isEmpty {
             return ActionOutcome(
                 ruleID: metadata.id,
                 title: metadata.title,
                 status: .failed,
-                detail: "Configured DerivedData, but failed excluding \(tmErrors.count) Xcode cache dir(s) from Time Machine: \(tmErrors.joined(separator: "; "))",
+                detail: "Applied Xcode preference update(s), but failed excluding \(tmErrors.count) Xcode cache dir(s) from Time Machine: \(tmErrors.joined(separator: "; "))",
                 commands: cmds
             )
         }
 
+        var appliedParts: [String] = []
+        if locNeedsWrite { appliedParts.append("configured Xcode DerivedData at \(target)") }
+        if durNeedsWrite { appliedParts.append("enabled build duration display") }
+        if !excluded.isEmpty { appliedParts.append("excluded \(excluded.count) Xcode cache dir(s) from Time Machine") }
+        let summaryText = appliedParts.isEmpty ? "Updated Xcode settings" : appliedParts.joined(separator: ", ")
+        let capitalizedSummary = summaryText.prefix(1).uppercased() + summaryText.dropFirst()
         return ActionOutcome(
             ruleID: metadata.id,
             title: metadata.title,
             status: .applied,
-            detail: "Configured Xcode DerivedData at \(target) with build duration enabled.\(xcodeRunningNote)",
+            detail: "\(capitalizedSummary)\(mdmNote).\(xcodeRunningNote)",
             commands: cmds
         )
     }

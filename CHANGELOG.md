@@ -2,6 +2,38 @@
 
 All notable changes to `devmac` are documented here.
 
+## [0.6.0] - 2026-12-15
+
+### Security
+- **`security.touchid-sudo` root-ownership hardening & auto-remediation:** `devmac` no longer auto-wires user-owned Homebrew PAM binaries (`/opt/homebrew/lib/pam/pam_reattach.so`) into root `/etc/pam.d/sudo_local` (which would allow any user-space process to escalate to root on the next `sudo`). Only verified root-owned, non-group/world-writable paths (e.g., `/Library/PAM/pam_reattach.so`) are wired. Existing `/etc/pam.d/sudo_local` files are scanned for missing or user-writable absolute PAM paths on `audit`; vulnerable `pam_reattach.so` lines inside devmac's own `<= v0.5.0` contiguous managed stanza are automatically remediated on `devmac apply --only security.touchid-sudo`, and `devmac revert` refuses to re-install a backup that would re-introduce unsafe PAM lines.
+- **`devmac unquarantine` broad-path, symlink, archive & Apple trust guards:** Refuses recursive quarantine stripping on broad system, user, and volume roots (case-insensitively on macOS APFS and across `/System/Volumes/Data` firmlinks), refuses accidental `sudo devmac unquarantine`, acts on symlinks without dereferencing outside targets (`xattr -d -r -s`), inspects Apple/Developer-ID trust chains (`codesign --verify --deep --strict -R=...`, `pkgutil --check-signature` for `.pkg`, archive/disk-image containers, and bounded recursive directory scans), distinguishes `xattr` probe errors from absent attributes, and requires explicit confirmation or `--yes` for unsigned, ad-hoc, self-signed/untrusted, invalid, archive/disk-image, or unverified-directory targets.
+- **Post-install SHA-256 verification & private staging:** Root-destined temp files use explicit `0600` mode inside `0700` `~/.config/devmac/tmp/`, and `sudo install` targets are read back and SHA-256 verified against staged content.
+
+### Added
+- **Advisory process locking (`~/.config/devmac/.devmac.lock`):** Live mutating commands (`apply`, `revert`, `wizard`, `ext pause/resume`, `gc --apply`, `ack`) acquire an atomic kernel `flock(2)` lock (`O_EXLOCK | O_NONBLOCK`) and weekly `devmac-gc.sh` serializes against the same lock via `/usr/bin/lockf` so concurrent coding agents or scheduled GC jobs cannot race on receipts, manifests, or logs.
+- **Cross-module host memory budget analyzer (`HostMemoryBudget`):** Sums static/non-pageable reservations across Apple Silicon `iogpu.wired_limit_mb`, Docker Desktop / Colima / Podman VM RAM, and Gradle `-Xmx` (respecting final `--only`/`--skip` rule selection), exposed in `devmac status` (`--json` adds `memoryBudget`), `containers.runtime-audit`, and `local-ai.gpu-wired-limit`.
+- **MDM / Managed Preferences detection (`CFPreferencesAppValueIsForced`):** `defaults`-mutating rules, `devmac ext pause/resume`, and `devmac revert` detect MDM-enforced preferences instead of silently recording ineffective overrides.
+- **Running-app & active-build warnings:** `xcode.derived-data`, `desktop.finder`, `desktop.snappy-ui`, `limits.app-nap-off`, `local-ai.ollama-tuning`, and `devmac ext pause` warn when target apps or active build processes (`cargo`, `rustc`, `swiftc`, `xcodebuild`, `go`, `sccache`) are running.
+- **`ZDOTDIR` support & non-interactive zsh `.zshenv` inspection:** Resolves `ZDOTDIR` from the environment or `~/.zshenv`, detects interactive-only early returns in `.zshrc` preceding the devmac hook, and accurately verifies actual `source`/`.` hooks in `~/.zshenv`.
+
+### Changed
+- **`local-ai.gpu-wired-limit` RAM overcommit guard:** Holds automatic `iogpu.wired_limit_mb` raises with a warning when combined GPU + container VM + Gradle allocations exceed safe host headroom (pass `--gpu-wired-gb <N>` explicitly to override).
+- **`devmac unquarantine` exit behavior:** Non-TTY invocations on unsigned, ad-hoc, untrusted, archive/disk-image, or unverified-directory targets now exit `2` unless `--yes` is passed; unreadable `xattr` probes exit `1`.
+- **Strict `devmac revert` argument validation:** Rejects ambiguous combinations (`--all` with `--receipt`, `--only`/`--skip`, or stray positional arguments) with exit `2`.
+- **`devmac gc` / `storage.gc-agent`:** Honors offloaded `UV_CACHE_DIR` / `HOMEBREW_CACHE` from devmac's managed shell env, refreshes active-process checks immediately before each tool (including Ruby-hosted `brew.rb` and Node-hosted `pnpm.cjs`/`pnpm.mjs`), rotates `gc.log` at 1 MiB using raw-byte appends, and relaxes `nounset` around env sourcing under macOS Bash 3.2.
+- **`net.ssh-mux`:** Guards against macOS's 104-byte `sun_path` socket limit (`~/.ssh/cm-%C` -> `~/.ssh/%C` -> warning), expands multi-component `Include` directory globs (and `Include=` / quoted spaces) when checking `IgnoreUnknown`, and audits group/world-writable modes on `~/.ssh`, `~/.ssh/config`, and `~/.config/devmac/ssh_mux.conf`.
+- **Fish completions:** Added `--only`, `--skip`, `--shell-rc`, and `ack` rule-ID completions for parity with zsh and bash.
+
+### Fixed
+- **Rollback & transactional integrity:** Coalesced file writes reject intervening external edits instead of discarding them on revert; privileged PAM/LaunchDaemon/`pmset` and `defaults` mutations persist recovery checkpoints before mutating; `devmac revert` detects manual post-apply changes on `pmset`, live `sysctl`, and `maxfiles` before overwriting; stacked dry-run rollback tracks `/etc/pam.d/sudo_local`.
+- **Interactive `apply` & external-volume safety:** Interactive `apply` verifies `profile.json` did not drift while waiting at the confirmation prompt; live `apply` blocks rules overlapping active `devmac ext pause` bindings and re-verifies external volume UUID immediately before mutating dependent rules; `ext pause` marks `sccacheNeedsReload=true` before modifying the plist.
+- **Multi-key `defaults` & `XcodeDerivedDataRule`:** Skips already-configured keys (avoiding bogus `prior == appliedValue` revert records) and reports unknown Time Machine probes consistently across dry-run and live execution.
+- **Release & test harness hardening:** Sandboxed `CLIIntegrationTests` with `CFFIXED_USER_HOME` and `DEVMAC_REQUIRE_CLI_BINARY=1`; hardened `scripts/release.sh` with strict git state checks, atomic staging, notarization JSON `Accepted` verification, `COPYFILE_DISABLE=1` AppleDouble check, and `depends_on macos: :sonoma`.
+
+### Upgrade Notes (from `<= v0.5.0`)
+- Run `devmac apply --only security.touchid-sudo` if you previously enabled Touch ID sudo with Homebrew `pam-reattach` so any user-owned `/opt/homebrew/lib/pam/pam_reattach.so` line is cleanly stripped from `/etc/pam.d/sudo_local`.
+- If you enabled `--storage-gc` or `--net-dev`, run `devmac apply --only storage.gc-agent,net.ssh-mux` to pick up `lockf` GC serialization, mount-aware cache env loading, and `sun_path`-safe SSH multiplexing.
+
 ## [0.5.0] - 2026-12-14
 
 ### Changed

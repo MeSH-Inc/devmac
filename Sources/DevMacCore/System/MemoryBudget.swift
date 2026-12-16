@@ -101,9 +101,14 @@ public enum HostMemoryBudget {
         if isOvercommitted {
             let parts = consumers.map { "\($0.label) \($0.formattedGiB)" }.joined(separator: " + ")
             let totalGiBStr = formatMiBAsGiB(totalMiB)
-            let remGiBStr = formatMiBAsGiB(remainingMiB)
             let minGiBStr = formatMiBAsGiB(minHeadroomMiB)
-            warning = "Combined memory budget (\(parts) = \(totalGiBStr)) leaves only \(remGiBStr) of \(hardware.memoryGiB) GiB RAM for macOS/WindowServer (recommended floor >= \(minGiBStr))."
+            let headroomPhrase: String
+            if remainingMiB < 0 {
+                headroomPhrase = "exceeds \(hardware.memoryGiB) GiB RAM by \(formatMiBAsGiB(-remainingMiB))"
+            } else {
+                headroomPhrase = "leaves only \(formatMiBAsGiB(remainingMiB)) of \(hardware.memoryGiB) GiB RAM for macOS/WindowServer"
+            }
+            warning = "Combined memory budget (\(parts) = \(totalGiBStr)) \(headroomPhrase) (recommended floor >= \(minGiBStr))."
         } else {
             warning = nil
         }

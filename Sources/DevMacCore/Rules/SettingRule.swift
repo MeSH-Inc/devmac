@@ -68,6 +68,7 @@ public struct SettingContext: Sendable {
     public let allowSudo: Bool
     public let noShellRC: Bool
     public let enabledModules: Set<OptInModule>
+    public let selectedRuleIDs: Set<String>?
     public let backupDirectory: String
     public let checkpointRecords: (@Sendable ([RevertRecord]) throws -> Void)?
 
@@ -86,6 +87,7 @@ public struct SettingContext: Sendable {
         allowSudo: Bool = true,
         noShellRC: Bool = false,
         enabledModules: Set<OptInModule> = [],
+        selectedRuleIDs: Set<String>? = nil,
         backupDirectory: String = "",
         checkpointRecords: (@Sendable ([RevertRecord]) throws -> Void)? = nil
     ) {
@@ -128,6 +130,7 @@ public struct SettingContext: Sendable {
             modules.insert(.rust)
         }
         self.enabledModules = modules
+        self.selectedRuleIDs = selectedRuleIDs
         self.backupDirectory = backupDirectory
         self.checkpointRecords = checkpointRecords
     }
@@ -160,7 +163,7 @@ public struct SettingContext: Sendable {
     public var shellRCFile: String? {
         switch detectedShell {
         case .zsh:
-            return fs.expandTilde("~/.zshrc")
+            return "\(RuleHelpers.resolveZshConfigDirectory(fs: fs))/.zshrc"
         case .bash:
             // Respect Bash login-shell precedence so creating ~/.bash_profile never shadows an existing ~/.bash_login or ~/.profile!
             for candidate in ["~/.bash_profile", "~/.bash_login", "~/.profile"] {
@@ -176,7 +179,7 @@ public struct SettingContext: Sendable {
     }
 
     public var zshrcFile: String {
-        fs.expandTilde("~/.zshrc")
+        "\(RuleHelpers.resolveZshConfigDirectory(fs: fs))/.zshrc"
     }
 
     public var cargoConfigFile: String {
@@ -339,7 +342,7 @@ public enum RuleHelpers {
         let tmpDir = fs.expandTilde("~/.config/devmac/tmp")
         try fs.createDirectory(atPath: tmpDir, posixPermissions: 0o700)
         let path = "\(tmpDir)/\(prefix)-\(UUID().uuidString)"
-        try fs.writeData(data, toPath: path)
+        try fs.writeData(data, toPath: path, posixPermissions: 0o600)
         return path
     }
 
@@ -407,67 +410,6 @@ public enum RuleHelpers {
         map.keys.sorted().map { "\($0)=\(map[$0]!)" }.joined(separator: "\n")
     }
 
-    public static func snapshotFileForRevert(
-        ruleID: String,
-        path: String,
-        context: SettingContext,
-        records: inout [RevertRecord],
-        summary: String,
-        managedSection: String? = nil
-    ) throws {
-        if let existingIdx = records.firstIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path }) {
-            if let managedSection {
-                var sections = (records[existingIdx].payload["managedSection"] ?? "")
-                    .split(separator: ",")
-                    .map(String.init)
-                if !sections.contains(managedSection) {
-                    sections.append(managedSection)
-                    records[existingIdx].payload["managedSection"] = sections.joined(separator: ",")
-                }
-            }
-            return
-        }
-        let existed = context.fs.fileExists(atPath: path)
-        var payload: [String: String] = [
-            "path": path,
-            "existed": existed ? "true" : "false",
-        ]
-        if let managedSection {
-            payload["managedSection"] = managedSection
-        }
-        if existed {
-            try ensureBackupDirectory(context: context)
-            let safeName = path
-                .replacingOccurrences(of: "/", with: "__")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-            let backupPath = "\(context.backupDirectory)/\(safeName).bak"
-            let data = try context.fs.readData(atPath: path)
-            try context.fs.writeData(data, toPath: backupPath)
-            payload["backupPath"] = backupPath
-            payload["backupSHA256"] = sha256Hex(of: data)
-        }
-        records.append(RevertRecord(
-            ruleID: ruleID,
-            kind: .restoreFile,
-            summary: summary,
-            payload: payload
-        ))
-    }
-
-    /// Records the post-apply SHA-256 digest of a file into its `.restoreFile` receipt record so revert
-    /// never silently destroys edits made by the user after apply.
-    public static func finalizeFileSnapshot(
-        path: String,
-        context: SettingContext,
-        records: inout [RevertRecord]
-    ) {
-        guard let idx = records.lastIndex(where: { $0.kind == .restoreFile && $0.payload["path"] == path }),
-              let data = try? context.fs.readData(atPath: path) else {
-            return
-        }
-        records[idx].payload["postApplySHA256"] = sha256Hex(of: data)
-    }
-
     /// Resolves symlinks along existing parent directories AND the leaf itself (R7-01),
     /// so files created inside symlinked directories (e.g. `~/.cargo -> /Volumes/SSD/cargo`)
     /// accurately reveal their backing `/Volumes/<Name>` mount root!
@@ -520,6 +462,30 @@ public enum RuleHelpers {
             stagedBackupPath = backupPath
             stagedBackupSHA = sha256Hex(of: priorData)
             priorText = String(data: priorData, encoding: .utf8)
+        } else if let idx = existingRecordIdx {
+            // DM-01: Verify the file on disk still matches the previous coalesced write's fingerprint!
+            // If an external editor or dotfile syncer modified the file between two rules in the same
+            // apply run, abort instead of silently adopting the user's edit into an `existed=false` or stale-backup receipt.
+            if let expectedPrevSHA = records[idx].payload["postApplySHA256"] {
+                guard let currentData = try? context.fs.readData(atPath: path) else {
+                    throw NSError(
+                        domain: "DevMacCore",
+                        code: 41,
+                        userInfo: [NSLocalizedDescriptionKey: "Concurrent removal or unreadable state detected on \(path) between rules in this apply run; aborting write to protect state."]
+                    )
+                }
+                let currentSHA = sha256Hex(of: currentData)
+                if currentSHA != expectedPrevSHA {
+                    throw NSError(
+                        domain: "DevMacCore",
+                        code: 42,
+                        userInfo: [NSLocalizedDescriptionKey: "Concurrent modification detected on \(path) between rules in this apply run; aborting write so intervening user edits are preserved."]
+                    )
+                }
+                priorText = String(data: currentData, encoding: .utf8)
+            } else if existedBefore {
+                priorText = try? context.fs.readString(atPath: path)
+            }
         } else if existedBefore {
             priorText = try? context.fs.readString(atPath: path)
         }
@@ -644,11 +610,17 @@ public enum RuleHelpers {
             throw error
         }
 
-        let postData = (try? context.fs.readData(atPath: path)) ?? intendedData
-        let postSHA = sha256Hex(of: postData)
-        if postSHA != intendedPostSHA {
-            records[targetIdx].payload["postApplySHA256"] = postSHA
-            try context.persistRecords(records)
+        // DM-01: Never silently adopt unexpected post-write readback bytes as the expected post-apply fingerprint.
+        // Keeping `intendedPostSHA` in the receipt ensures `devmac revert` flags a conflict rather than discarding concurrent edits.
+        if let postData = try? context.fs.readData(atPath: path) {
+            let postSHA = sha256Hex(of: postData)
+            if postSHA != intendedPostSHA {
+                throw NSError(
+                    domain: "DevMacCore",
+                    code: 43,
+                    userInfo: [NSLocalizedDescriptionKey: "Post-write verification failed on \(path): on-disk content changed concurrently right after write; preserving intended receipt fingerprint so revert will not clobber external edits."]
+                )
+            }
         }
     }
 
@@ -1139,31 +1111,39 @@ public enum RuleHelpers {
             priorString = "__ABSENT__"
         }
 
+        var payload: [String: String] = [
+            "domain": domain,
+            "key": key,
+            "type": type,
+            "prior": priorString,
+            "appliedValue": serializedValue,
+        ]
+        if let priorType { payload["priorType"] = priorType }
+        if useSudo { payload["sudo"] = "true" }
+
+        // DM-02: Persist the recovery record BEFORE mutating defaults so an interruption or checkpoint
+        // failure can never leave a changed preference without a durable rollback record.
+        let recIdx = records.count
+        records.append(RevertRecord(
+            ruleID: ruleID,
+            kind: .defaultsRestore,
+            summary: "Restore defaults \(domain) \(key)",
+            payload: payload
+        ))
+        do {
+            try context.persistRecords(records)
+        } catch {
+            records.remove(at: recIdx)
+            return CommandResult(exitCode: 1, stdout: "", stderr: "Failed persisting receipt checkpoint before writing default \(domain) \(key): \(error.localizedDescription)")
+        }
+
         let args = ["write", domain, key, "-\(type)", serializedValue]
         let res = useSudo
             ? context.runner.runSudo("/usr/bin/defaults", args)
             : context.runner.run("/usr/bin/defaults", args)
-        if res.succeeded {
-            var payload: [String: String] = [
-                "domain": domain,
-                "key": key,
-                "type": type,
-                "prior": priorString,
-                "appliedValue": serializedValue,
-            ]
-            if let priorType { payload["priorType"] = priorType }
-            if useSudo { payload["sudo"] = "true" }
-            records.append(RevertRecord(
-                ruleID: ruleID,
-                kind: .defaultsRestore,
-                summary: "Restore defaults \(domain) \(key)",
-                payload: payload
-            ))
-            do {
-                try context.persistRecords(records)
-            } catch {
-                return CommandResult(exitCode: 1, stdout: "", stderr: "Wrote default \(domain) \(key) but failed persisting receipt checkpoint: \(error.localizedDescription)")
-            }
+        if !res.succeeded {
+            records.remove(at: recIdx)
+            try? context.persistRecords(records)
         }
         return res
     }
@@ -1299,21 +1279,182 @@ public enum RuleHelpers {
         return matched
     }
 
+    /// Detects active CLI tools across both direct binaries (`ps -axo comm=`) and interpreter-hosted
+    /// invocations (`ps -axo args=`, e.g. Homebrew's `brew.rb` under Ruby/Bash and Node-hosted `pnpm`).
+    /// Safe with mock runners returning empty stdout.
+    public static func activeCLITools(matching tools: [String], runner: CommandRunner) -> Set<String> {
+        var found = Set(runningProcesses(matchingNames: tools, runner: runner))
+        let argsRes = runner.run("/bin/ps", ["-axo", "args="])
+        guard argsRes.succeeded, !argsRes.stdout.isEmpty else { return found }
+        let wanted = Set(tools)
+        for raw in argsRes.stdout.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            // Ignore devmac itself and grep/pgrep probes.
+            if line.contains("devmac-gc") || line.hasPrefix("grep ") || line.hasPrefix("pgrep ") {
+                continue
+            }
+            let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard !tokens.isEmpty else { continue }
+            let cmdBase = URL(fileURLWithPath: tokens[0]).lastPathComponent
+            if ["grep", "egrep", "fgrep", "rg", "pgrep", "devmac"].contains(cmdBase) {
+                continue
+            }
+            if wanted.contains(cmdBase) {
+                found.insert(cmdBase)
+            }
+            if wanted.contains("brew") {
+                if line.contains("Library/Homebrew/brew.rb")
+                    || tokens.contains(where: { $0 == "brew" || $0.hasSuffix("/brew") }) {
+                    found.insert("brew")
+                }
+            }
+            if wanted.contains("pnpm") {
+                let hasPnpmToken = tokens.contains { tok in
+                    let base = URL(fileURLWithPath: tok).lastPathComponent
+                    return base == "pnpm" || base == "pnpm.cjs" || base == "pnpm.mjs"
+                }
+                if hasPnpmToken {
+                    found.insert("pnpm")
+                }
+            }
+            if wanted.contains("uv") {
+                if cmdBase == "uv" {
+                    found.insert("uv")
+                }
+            }
+        }
+        return found
+    }
+
+    /// Strips an unquoted `# ...` shell comment suffix from a single shell line.
+    private static func stripShellInlineComment(_ line: String) -> String {
+        var out = ""
+        var quote: Character? = nil
+        var escaped = false
+        for ch in line {
+            if escaped {
+                out.append(ch)
+                escaped = false
+                continue
+            }
+            if quote == nil && ch == "\\" {
+                escaped = true
+                out.append(ch)
+                continue
+            }
+            if let q = quote {
+                if ch == q { quote = nil }
+                out.append(ch)
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+                out.append(ch)
+            } else if ch == "#" {
+                break
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// Resolves the active zsh config directory (`ZDOTDIR` from environment or simple assignment in `~/.zshenv`),
+    /// falling back to `fs.homeDirectory`.
+    public static func resolveZshConfigDirectory(fs: FileSystemProviding) -> String {
+        func expandZdotdirValue(_ raw: String) -> String? {
+            var val = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")), val.count >= 2 {
+                val = String(val.dropFirst().dropLast())
+            }
+            guard !val.isEmpty else { return nil }
+            let home = normalizeMountPath(fs.homeDirectory)
+            if val == "~" {
+                val = home
+            } else if val.hasPrefix("~/") {
+                val = home + String(val.dropFirst())
+            } else if val.hasPrefix("$HOME/") || val == "$HOME" {
+                val = home + String(val.dropFirst("$HOME".count))
+            } else if val.hasPrefix("${HOME}/") || val == "${HOME}" {
+                val = home + String(val.dropFirst("${HOME}".count))
+            } else if val.contains("$") || val.contains("`") {
+                return nil
+            }
+            return normalizeMountPath(val)
+        }
+
+        if let envZdot = fs.environmentVariable("ZDOTDIR"), let resolved = expandZdotdirValue(envZdot) {
+            return resolved
+        }
+        let zshenvPath = fs.expandTilde("~/.zshenv")
+        if let zshenv = try? fs.readString(atPath: zshenvPath) {
+            var lastAssigned: String? = nil
+            for raw in zshenv.components(separatedBy: .newlines) {
+                let code = stripShellInlineComment(raw).trimmingCharacters(in: .whitespaces)
+                guard !code.isEmpty else { continue }
+                let rhs: String?
+                if code.hasPrefix("export ZDOTDIR=") {
+                    rhs = String(code.dropFirst("export ZDOTDIR=".count))
+                } else if code.hasPrefix("ZDOTDIR=") {
+                    rhs = String(code.dropFirst("ZDOTDIR=".count))
+                } else {
+                    rhs = nil
+                }
+                if let rhs, let resolved = expandZdotdirValue(rhs) {
+                    lastAssigned = resolved
+                }
+            }
+            if let lastAssigned { return lastAssigned }
+        }
+        return normalizeMountPath(fs.homeDirectory)
+    }
+
+    /// True only when a shell line actually executes `source` or `.` targeting `devmac/env.zsh`
+    /// (ignoring comments and passive checks like `test -f "$HOME/.config/devmac/env.zsh"`).
+    private static func lineSourcesDevmacEnvZsh(_ rawLine: String) -> Bool {
+        let code = stripShellInlineComment(rawLine).trimmingCharacters(in: .whitespaces)
+        guard !code.isEmpty, code.contains("devmac/env.zsh") else { return false }
+        // Split chained commands on `;`, `&&`, `||` so `[ -f ".../env.zsh" ] && . ".../env.zsh"` evaluates the `.` clause.
+        let clauses = code
+            .replacingOccurrences(of: "&&", with: ";")
+            .replacingOccurrences(of: "||", with: ";")
+            .components(separatedBy: ";")
+        for clause in clauses {
+            let tokens = clause.trimmingCharacters(in: .whitespaces)
+                .split(whereSeparator: { $0.isWhitespace })
+                .map(String.init)
+            guard tokens.count >= 2 else { continue }
+            var idx = 0
+            if tokens[idx] == "builtin" && tokens.count >= 3 {
+                idx = 1
+            }
+            let cmd = tokens[idx]
+            if (cmd == "." || cmd == "source") && tokens[(idx + 1)...].contains(where: { $0.contains("devmac/env.zsh") }) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Inspects whether `zsh` non-interactive subshells (e.g. `zsh -c ...` spawned by coding agents)
-    /// will inherit `~/.config/devmac/env.zsh`, and detects early interactive-only return guards in `~/.zshrc`
+    /// will inherit `~/.config/devmac/env.zsh`, and detects early interactive-only return guards in `.zshrc`
     /// that precede the `# >>> devmac:shell >>>` hook block.
     public static func inspectZshNonInteractiveEnv(context: SettingContext) -> ZshNonInteractiveStatus {
         guard context.detectedShell == .zsh,
               context.fs.fileExists(atPath: context.shellEnvFile) else {
             return .notApplicable
         }
-        let zshenvPath = context.fs.expandTilde("~/.zshenv")
-        if let zshenv = try? context.fs.readString(atPath: zshenvPath) {
-            for raw in zshenv.components(separatedBy: .newlines) {
-                let t = raw.trimmingCharacters(in: .whitespaces)
-                if t.isEmpty || t.hasPrefix("#") { continue }
-                if t.contains("devmac/env.zsh") {
-                    return .coveredByZshenv
+        let zdotdir = resolveZshConfigDirectory(fs: context.fs)
+        var zshenvCandidates = [context.fs.expandTilde("~/.zshenv")]
+        let zdotEnv = "\(zdotdir)/.zshenv"
+        if !zshenvCandidates.contains(zdotEnv) {
+            zshenvCandidates.append(zdotEnv)
+        }
+        for zshenvPath in zshenvCandidates {
+            if let zshenv = try? context.fs.readString(atPath: zshenvPath) {
+                for raw in zshenv.components(separatedBy: .newlines) {
+                    if lineSourcesDevmacEnvZsh(raw) {
+                        return .coveredByZshenv
+                    }
                 }
             }
         }
@@ -1330,13 +1471,14 @@ public enum RuleHelpers {
                 break
             }
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            let compact = trimmed.replacingOccurrences(of: " ", with: "")
-            let isInteractiveGuard = (compact.contains("$-!=*i*") && trimmed.contains("return"))
-                || (trimmed.contains("! -o interactive") && trimmed.contains("return"))
+            let compact = String(trimmed.filter { !$0.isWhitespace })
+            let isInteractiveGuard = (compact.contains("$-!=*i*") && compact.contains("return"))
+                || (compact.contains("!-ointeractive") && compact.contains("return"))
+                || (compact.contains("-ointeractive]||return") || compact.contains("-ointeractive]]||return"))
                 || (compact.contains("$-==*i*") && compact.contains("||return"))
-                || (trimmed.contains("case $-") && trimmed.contains("return"))
-                || (compact.contains("-z\"$PS1\"") && trimmed.contains("return"))
-                || (compact.contains("-z\"${PS1") && trimmed.contains("return"))
+                || (trimmed.contains("case $-") && compact.contains("return"))
+                || (compact.contains("-z\"$PS1\"") && compact.contains("return"))
+                || (compact.contains("-z\"${PS1") && compact.contains("return"))
             if isInteractiveGuard {
                 return .earlyReturnInZshrc(lineNumber: idx + 1)
             }

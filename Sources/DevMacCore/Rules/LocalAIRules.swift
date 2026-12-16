@@ -25,23 +25,38 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
         ])
     }
 
-    public func audit(context: SettingContext) -> AuditReportItem {
+    private static func daemonPlistMatches(atPath path: String, expectedMiB: Int, fs: FileSystemProviding) -> Bool {
+        guard let data = try? fs.readData(atPath: path),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let args = dict["ProgramArguments"] as? [String] else {
+            return false
+        }
+        return args.contains("iogpu.wired_limit_mb=\(expectedMiB)")
+    }
+
+    private enum Inspection {
+        case notApplicable(String)
+        case unsafeLiveLimit(curMiB: Int, maxSafeMiB: Int, targetMiB: Int, memBudget: HostMemoryBudgetReport)
+        case configured(curMiB: Int)
+        case configuredWithBudgetWarning(curMiB: Int, memBudget: HostMemoryBudgetReport)
+        case blockedByMemoryBudget(curMiB: Int?, daemonMatches: Bool, targetMiB: Int, memBudget: HostMemoryBudgetReport)
+        case needsAction(curMiB: Int?, daemonMatches: Bool, targetMiB: Int, memBudget: HostMemoryBudgetReport)
+    }
+
+    private func inspect(context: SettingContext) -> Inspection {
         guard context.hardware.isAppleSilicon else {
-            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: "iogpu.wired_limit_mb applies only to Apple Silicon unified memory.")
+            return .notApplicable("iogpu.wired_limit_mb applies only to Apple Silicon unified memory.")
         }
         guard let targetMiB = context.hardware.recommendedGPUWiredLimitMiB(overrideGiB: context.gpuWiredLimitGiB) else {
-            return AuditReportItem(
-                metadata: metadata,
-                status: .notApplicable,
-                detail: "Host has \(context.hardware.memoryGiB) GiB RAM — skipping default GPU wired-limit bump so macOS WindowServer retains safe headroom (pass `--gpu-wired-gb` explicitly on >=16 GiB hosts if needed)."
-            )
+            return .notApplicable("Host has \(context.hardware.memoryGiB) GiB RAM — skipping default GPU wired-limit bump so macOS WindowServer retains safe headroom (pass `--gpu-wired-gb` explicitly on >=16 GiB hosts if needed).")
         }
         let maxSafeMiB = context.hardware.maxSafeGPUWiredLimitGiB * 1024
         let cur = RuleHelpers.readSysctl("iogpu.wired_limit_mb", runner: context.runner).flatMap(Int.init)
-        let plistText = try? context.fs.readString(atPath: Self.launchDaemonPath)
-        let daemonMatches = plistText?.contains("iogpu.wired_limit_mb=\(targetMiB)") == true
+        let daemonMatches = Self.daemonPlistMatches(atPath: Self.launchDaemonPath, expectedMiB: targetMiB, fs: context.fs)
 
-        let plannedGradleMiB = context.enabledModules.contains(.jvmMobile)
+        let gradleSelected = context.selectedRuleIDs?.contains("jvm.gradle-tuning")
+            ?? context.enabledModules.contains(.jvmMobile)
+        let plannedGradleMiB = gradleSelected
             ? context.hardware.gradleHeapMiB(agentic: context.profile.includes(.agentic))
             : nil
         let memBudget = HostMemoryBudget.inspect(
@@ -53,62 +68,102 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
         )
 
         if let cur, cur > maxSafeMiB, maxSafeMiB > 0 {
+            return .unsafeLiveLimit(curMiB: cur, maxSafeMiB: maxSafeMiB, targetMiB: targetMiB, memBudget: memBudget)
+        }
+        if let cur, cur == targetMiB, daemonMatches {
+            if memBudget.isOvercommitted {
+                return .configuredWithBudgetWarning(curMiB: cur, memBudget: memBudget)
+            }
+            return .configured(curMiB: cur)
+        }
+        // Refuse automatic raise when combined GPU + container VM + Gradle RAM would overcommit the host;
+        // still allow explicit `--gpu-wired-gb` overrides (with warning) or lowering an already-higher live cap.
+        let isRaising = cur == nil || cur == 0 || cur! < targetMiB
+        if memBudget.isOvercommitted && context.gpuWiredLimitGiB == nil && isRaising {
+            return .blockedByMemoryBudget(curMiB: cur, daemonMatches: daemonMatches, targetMiB: targetMiB, memBudget: memBudget)
+        }
+        return .needsAction(curMiB: cur, daemonMatches: daemonMatches, targetMiB: targetMiB, memBudget: memBudget)
+    }
+
+    public func audit(context: SettingContext) -> AuditReportItem {
+        switch inspect(context: context) {
+        case .notApplicable(let detail):
+            return AuditReportItem(metadata: metadata, status: .notApplicable, detail: detail)
+        case .unsafeLiveLimit(let cur, let maxSafeMiB, let targetMiB, _):
             return AuditReportItem(
                 metadata: metadata,
                 status: .warning,
                 detail: "Live iogpu.wired_limit_mb (\(cur) MiB) exceeds safe ceiling (\(maxSafeMiB) MiB for \(context.hardware.memoryGiB) GiB RAM).",
                 remediation: "Run `devmac apply --local-ai` to reset to \(targetMiB) MiB."
             )
-        }
-        if let cur, cur == targetMiB, daemonMatches {
-            if let budgetWarn = memBudget.warningSummary {
-                return AuditReportItem(
-                    metadata: metadata,
-                    status: .warning,
-                    detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB), but cross-module RAM budget is tight: \(budgetWarn)",
-                    remediation: "Lower `--gpu-wired-gb` or reduce container VM RAM / Gradle `-Xmx` so macOS WindowServer keeps >= \(memBudget.recommendedMinHeadroomMiB / 1024) GiB headroom."
-                )
-            }
+        case .configured(let cur):
             return AuditReportItem(
                 metadata: metadata,
                 status: .configured,
                 detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB) with matching boot-persistent LaunchDaemon."
             )
+        case .configuredWithBudgetWarning(let cur, let memBudget):
+            let budgetWarn = memBudget.warningSummary ?? "host memory reservations are overcommitted."
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB), but cross-module RAM budget is tight: \(budgetWarn)",
+                remediation: "Lower `--gpu-wired-gb` or reduce container VM RAM / Gradle `-Xmx` so macOS WindowServer keeps >= \(memBudget.recommendedMinHeadroomMiB / 1024) GiB headroom."
+            )
+        case .blockedByMemoryBudget(_, _, let targetMiB, let memBudget):
+            let budgetWarn = memBudget.warningSummary ?? "host memory reservations are overcommitted."
+            return AuditReportItem(
+                metadata: metadata,
+                status: .warning,
+                detail: "Holding automatic iogpu.wired_limit_mb raise to \(targetMiB) MiB (\(targetMiB / 1024) GiB) due to cross-module RAM budget: \(budgetWarn)",
+                remediation: "Reduce container VM RAM / Gradle `-Xmx`, or pass `--gpu-wired-gb <N>` explicitly to override."
+            )
+        case .needsAction(let cur, let daemonMatches, let targetMiB, let memBudget):
+            let curDesc = cur.map { $0 == 0 ? "0 (macOS default ~66%)" : "\($0) MiB" } ?? "unknown"
+            let budgetNote = memBudget.warningSummary.map { " Warning: \($0)" } ?? ""
+            return AuditReportItem(
+                metadata: metadata,
+                status: .needsAction,
+                detail: "iogpu.wired_limit_mb is \(curDesc) (daemon matches: \(daemonMatches ? "yes" : "no")); target is \(targetMiB) MiB (\(targetMiB / 1024) GiB of \(context.hardware.memoryGiB) GiB RAM, keeping \(context.hardware.memoryGiB - targetMiB / 1024) GiB OS headroom).\(budgetNote)",
+                remediation: "Install \(Self.launchDaemonPath) and run `sudo sysctl -w iogpu.wired_limit_mb=\(targetMiB)`."
+            )
         }
-        let curDesc = cur.map { $0 == 0 ? "0 (macOS default ~66%)" : "\($0) MiB" } ?? "unknown"
-        let budgetNote = memBudget.warningSummary.map { " Warning: \($0)" } ?? ""
-        return AuditReportItem(
-            metadata: metadata,
-            status: .needsAction,
-            detail: "iogpu.wired_limit_mb is \(curDesc) (daemon matches: \(daemonMatches ? "yes" : "no")); target is \(targetMiB) MiB (\(targetMiB / 1024) GiB of \(context.hardware.memoryGiB) GiB RAM, keeping \(context.hardware.memoryGiB - targetMiB / 1024) GiB OS headroom).\(budgetNote)",
-            remediation: "Install \(Self.launchDaemonPath) and run `sudo sysctl -w iogpu.wired_limit_mb=\(targetMiB)`."
-        )
     }
 
     public func apply(context: SettingContext, dryRun: Bool, records: inout [RevertRecord]) -> ActionOutcome {
-        let auditItem = audit(context: context)
-        if auditItem.status == .notApplicable {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: auditItem.detail)
+        let targetMiB: Int
+        let memBudget: HostMemoryBudgetReport
+        switch inspect(context: context) {
+        case .notApplicable(let detail):
+            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: detail)
+        case .configured(let cur):
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .alreadyConfigured,
+                detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB) with matching boot-persistent LaunchDaemon."
+            )
+        case .configuredWithBudgetWarning(let cur, let budget):
+            let warn = budget.warningSummary ?? "host memory reservations are overcommitted."
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .warning,
+                detail: "iogpu.wired_limit_mb is \(cur) MiB (\(cur / 1024) GiB), but cross-module RAM budget is tight: \(warn)"
+            )
+        case .blockedByMemoryBudget(_, _, let plannedTarget, let budget):
+            let warn = budget.warningSummary ?? "host memory reservations are overcommitted."
+            return ActionOutcome(
+                ruleID: metadata.id,
+                title: metadata.title,
+                status: .warning,
+                detail: "Refusing to automatically raise iogpu.wired_limit_mb to \(plannedTarget) MiB (\(plannedTarget / 1024) GiB) because the cross-module RAM budget is overcommitted: \(warn) Reduce container VM RAM / Gradle `-Xmx`, or pass `--gpu-wired-gb <N>` explicitly to override."
+            )
+        case .unsafeLiveLimit(_, _, let plannedTarget, let budget),
+             .needsAction(_, _, let plannedTarget, let budget):
+            targetMiB = plannedTarget
+            memBudget = budget
         }
-        if auditItem.status == .configured {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .alreadyConfigured, detail: auditItem.detail)
-        }
-        if auditItem.status == .warning && auditItem.detail.contains("cross-module RAM budget") {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .warning, detail: auditItem.detail)
-        }
-        guard let targetMiB = context.hardware.recommendedGPUWiredLimitMiB(overrideGiB: context.gpuWiredLimitGiB) else {
-            return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .skipped, detail: "Unsafe or unsupported RAM tier for GPU wired limit.")
-        }
-        let plannedGradleMiB = context.enabledModules.contains(.jvmMobile)
-            ? context.hardware.gradleHeapMiB(agentic: context.profile.includes(.agentic))
-            : nil
-        let memBudget = HostMemoryBudget.inspect(
-            hardware: context.hardware,
-            fs: context.fs,
-            runner: context.runner,
-            plannedGPUWiredLimitMiB: targetMiB,
-            plannedGradleHeapMiB: plannedGradleMiB
-        )
         let budgetWarnSuffix = memBudget.warningSummary.map { " Cross-module RAM warning: \($0)" } ?? ""
 
         guard context.allowSudo else {
@@ -158,22 +213,43 @@ public struct LocalAIGPUWiredLimitRule: SettingRule {
             }
 
             let plistXML = try Self.plistContent(limitMiB: targetMiB)
-            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "iogpu-sysctl", content: plistXML, context: context)
-            defer { try? context.fs.removeItem(atPath: tempPath) }
+            let intendedSHA = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
+            revertPayload["postApplySHA256"] = intendedSHA
+            revertPayload["appliedSysctl"] = "iogpu.wired_limit_mb=\(targetMiB)"
 
-            let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
-            guard install.succeeded else {
-                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
-            }
-            revertPayload["postApplySHA256"] = RuleHelpers.sha256Hex(of: Data(plistXML.utf8))
-            // Record revert immediately after install succeeds so any subsequent bootstrap/sysctl failure still has a valid receipt!
+            // DM-02: Persist recovery record BEFORE running `sudo install` so an interruption cannot leave a root LaunchDaemon untracked.
+            let recIdx = records.count
             records.append(RevertRecord(
                 ruleID: metadata.id,
                 kind: .launchDaemonRemove,
                 summary: existed ? "Restore prior \(Self.launchDaemonPath) and iogpu.wired_limit_mb=\(prior)" : "Unload \(Self.launchDaemonPath) and restore iogpu.wired_limit_mb=\(prior)",
                 payload: revertPayload
             ))
-            try context.persistRecords(records)
+            do {
+                try context.persistRecords(records)
+            } catch {
+                records.remove(at: recIdx)
+                throw error
+            }
+
+            let tempPath = try RuleHelpers.writePrivateTempFile(prefix: "iogpu-sysctl", content: plistXML, context: context)
+            defer { try? context.fs.removeItem(atPath: tempPath) }
+
+            let install = context.runner.runSudo("/usr/bin/install", ["-m", "0644", "-o", "root", "-g", "wheel", tempPath, Self.launchDaemonPath])
+            guard install.succeeded else {
+                records.remove(at: recIdx)
+                try? context.persistRecords(records)
+                return ActionOutcome(ruleID: metadata.id, title: metadata.title, status: .failed, detail: install.stderr.isEmpty ? install.stdout : install.stderr)
+            }
+            if let installedData = try? context.fs.readData(atPath: Self.launchDaemonPath),
+               RuleHelpers.sha256Hex(of: installedData) != intendedSHA {
+                return ActionOutcome(
+                    ruleID: metadata.id,
+                    title: metadata.title,
+                    status: .failed,
+                    detail: "Post-install SHA-256 verification failed on \(Self.launchDaemonPath): installed file does not match staged content."
+                )
+            }
 
             _ = context.runner.runSudo("/bin/launchctl", ["bootout", "system/\(Self.launchDaemonLabel)"])
             let boot = context.runner.runSudo("/bin/launchctl", ["bootstrap", "system", Self.launchDaemonPath])

@@ -40,8 +40,9 @@ func runMain() -> Int32 {
         break
     }
 
-    // Refuse accidental `sudo devmac` so user dotfiles/preferences aren't written as root.
-    let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .ext, .gc, .ack]
+    // Refuse accidental `sudo devmac` so user dotfiles/preferences aren't written as root
+    // and broad-path home checks (`unquarantine`) never resolve against `/var/root`.
+    let mutatingSubcommands: Set<CLISubcommand> = [.wizard, .apply, .revert, .ext, .gc, .ack, .unquarantine]
     if geteuid() == 0 && ProcessInfo.processInfo.environment["SUDO_USER"] != nil && !parsedInvocation.allowRoot && mutatingSubcommands.contains(parsedInvocation.subcommand) {
         fputs("Error: Do not run `devmac` with `sudo` — running as root writes root-owned files into your home directory and targets /var/root defaults.\n", stderr)
         fputs("Run `devmac` as your normal user; it will prompt for `sudo` automatically when needed (or pass `--allow-root` in headless root CI).\n", stderr)
@@ -254,7 +255,14 @@ func runMain() -> Int32 {
             lock = acquired
         }
         defer { lock?.release() }
-        let summary = StorageGCManager.run(fs: fs, runner: runner, dryRun: isDryRun, includeExtended: parsedInvocation.gcIncludeExtended)
+        let gcShell = DetectedShell.from(loginShellPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        let summary = StorageGCManager.run(
+            fs: fs,
+            runner: runner,
+            dryRun: isDryRun,
+            includeExtended: parsedInvocation.gcIncludeExtended,
+            preferredShell: gcShell
+        )
         if parsedInvocation.jsonOutput {
             TerminalUI.printJSON(summary)
         } else {
@@ -395,43 +403,59 @@ func runMain() -> Int32 {
         return 0
 
     case .apply:
-        let resolved: (invocation: CLIInvocation, manifestSource: String?)
-        do {
-            resolved = try CLIResolver.resolveEffectiveInvocation(parsedInvocation, fs: fs)
-        } catch {
-            fputs("Error: \(error.localizedDescription)\n", stderr)
-            return 1
-        }
-        let inv = resolved.invocation
-        let context = SettingContext(
-            fs: fs,
-            runner: runner,
-            hardware: hardware,
-            profile: inv.profile,
-            role: inv.role,
-            preset: inv.preset,
-            externalVolumePath: inv.externalVolumePath,
-            expectedExternalVolumeUUID: inv.expectedExternalVolumeUUID,
-            gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
-            rustOptions: inv.rustOptions,
-            openGuidedPanes: inv.openPanes,
-            allowSudo: inv.allowSudo,
-            noShellRC: inv.noShellRC,
-            enabledModules: inv.enabledModules
-        )
-
         // Authorization is independent of output format: `--json` NEVER bypasses confirmation!
-        if !inv.dryRun && !inv.assumeYes {
-            if inv.jsonOutput || isatty(STDIN_FILENO) == 0 {
+        if !parsedInvocation.dryRun && !parsedInvocation.assumeYes {
+            if parsedInvocation.jsonOutput || isatty(STDIN_FILENO) == 0 {
                 fputs("Error: `devmac apply` requires confirmation on an interactive terminal. Pass `--yes` to apply non-interactively or with `--json`, or pass `--dry-run` to preview.\n", stderr)
                 return 2
             }
+        }
+
+        var lock: DevMacProcessLock? = nil
+        // Acquire the process lock BEFORE reading profile.json on non-interactive live applies so
+        // concurrent `apply --yes` invocations cannot race on profile merge/persistence.
+        if !parsedInvocation.dryRun && parsedInvocation.assumeYes {
+            guard let acquired = acquireMutationLock(command: "apply", fs: fs) else { return 1 }
+            lock = acquired
+        }
+        defer { lock?.release() }
+
+        func buildApplyState() -> (invocation: CLIInvocation, context: SettingContext)? {
+            do {
+                let resolved = try CLIResolver.resolveEffectiveInvocation(parsedInvocation, fs: fs)
+                let inv = resolved.invocation
+                let ctx = SettingContext(
+                    fs: fs,
+                    runner: runner,
+                    hardware: hardware,
+                    profile: inv.profile,
+                    role: inv.role,
+                    preset: inv.preset,
+                    externalVolumePath: inv.externalVolumePath,
+                    expectedExternalVolumeUUID: inv.expectedExternalVolumeUUID,
+                    gpuWiredLimitGiB: inv.gpuWiredLimitGiB,
+                    rustOptions: inv.rustOptions,
+                    openGuidedPanes: inv.openPanes,
+                    allowSudo: inv.allowSudo,
+                    noShellRC: inv.noShellRC,
+                    enabledModules: inv.enabledModules
+                )
+                return (inv, ctx)
+            } catch {
+                fputs("Error: \(error.localizedDescription)\n", stderr)
+                return nil
+            }
+        }
+
+        guard var applyState = buildApplyState() else { return 1 }
+
+        if !applyState.invocation.dryRun && !applyState.invocation.assumeYes {
             do {
                 let preview = try DevMacEngine.apply(
-                    context: context,
+                    context: applyState.context,
                     dryRun: true,
-                    onlyIDs: inv.onlyIDs,
-                    skipIDs: inv.skipIDs
+                    onlyIDs: applyState.invocation.onlyIDs,
+                    skipIDs: applyState.invocation.skipIDs
                 )
                 TerminalUI.printApply(preview, hardware: hardware)
                 print("")
@@ -446,14 +470,36 @@ func runMain() -> Int32 {
                 fputs("Error generating dry-run preview: \(error.localizedDescription)\n", stderr)
                 return 1
             }
-        }
 
-        var lock: DevMacProcessLock? = nil
-        if !inv.dryRun {
+            // Acquire lock after interactive confirmation and re-resolve profile.json under the lock.
+            // Opus P2-4 / Astra DM-03: Abort if the effective apply plan drifted while waiting at the prompt
+            // so the user never unknowingly authorizes modules, roles, or external targets they did not preview!
             guard let acquired = acquireMutationLock(command: "apply", fs: fs) else { return 1 }
             lock = acquired
+            guard let refreshed = buildApplyState() else { return 1 }
+            let previewInv = applyState.invocation
+            let lockedInv = refreshed.invocation
+            let planChanged = previewInv.profile != lockedInv.profile
+                || previewInv.role != lockedInv.role
+                || previewInv.preset != lockedInv.preset
+                || previewInv.enabledModules != lockedInv.enabledModules
+                || previewInv.externalVolumePath != lockedInv.externalVolumePath
+                || previewInv.expectedExternalVolumeUUID != lockedInv.expectedExternalVolumeUUID
+                || previewInv.gpuWiredLimitGiB != lockedInv.gpuWiredLimitGiB
+                || previewInv.rustOptions != lockedInv.rustOptions
+                || previewInv.allowSudo != lockedInv.allowSudo
+                || previewInv.noShellRC != lockedInv.noShellRC
+                || previewInv.onlyIDs != lockedInv.onlyIDs
+                || previewInv.skipIDs != lockedInv.skipIDs
+            if planChanged {
+                fputs("Error: Host posture (`profile.json`) changed while awaiting confirmation; aborting so unreviewed changes are not applied. Re-run `devmac apply` to preview the updated plan.\n", stderr)
+                return 1
+            }
+            applyState = refreshed
         }
-        defer { lock?.release() }
+
+        let inv = applyState.invocation
+        let context = applyState.context
 
         do {
             let summary = try DevMacEngine.apply(
@@ -609,11 +655,21 @@ func runMain() -> Int32 {
                                 pb.executableURL = URL(fileURLWithPath: "/usr/bin/pbcopy")
                                 let pipe = Pipe()
                                 pb.standardInput = pipe
-                                try? pb.run()
-                                pipe.fileHandleForWriting.write((dirs.joined(separator: "\n") + "\n").data(using: .utf8) ?? Data())
-                                try? pipe.fileHandleForWriting.close()
-                                pb.waitUntilExit()
-                                print("  Copied \(dirs.count) detected dev/cache path(s) to clipboard via pbcopy.")
+                                do {
+                                    try pb.run()
+                                    let payload = (dirs.joined(separator: "\n") + "\n").data(using: .utf8) ?? Data()
+                                    try pipe.fileHandleForWriting.write(contentsOf: payload)
+                                    try pipe.fileHandleForWriting.close()
+                                    pb.waitUntilExit()
+                                    if pb.terminationStatus == 0 {
+                                        print("  Copied \(dirs.count) detected dev/cache path(s) to clipboard via pbcopy.")
+                                    } else {
+                                        fputs("  Warning: pbcopy exited with status \(pb.terminationStatus).\n", stderr)
+                                    }
+                                } catch {
+                                    try? pipe.fileHandleForWriting.close()
+                                    fputs("  Warning: failed to copy paths to clipboard via pbcopy: \(error.localizedDescription)\n", stderr)
+                                }
                             }
                         }
                         if parsedInvocation.revealInFinder {
@@ -659,6 +715,12 @@ func runMain() -> Int32 {
             let inspection = UnquarantineGuard.inspect(inputPath: rawPath, canonicalPath: canonical, fs: fs, runner: runner)
             let sigNote = "[\(inspection.signature.summary)]"
 
+            if case .unknown(let err) = inspection.quarantineStatus {
+                fputs("Error: Could not inspect com.apple.quarantine on \(canonical): \(err)\n", stderr)
+                if exitCode == 0 { exitCode = 1 }
+                continue
+            }
+
             if parsedInvocation.dryRun {
                 if !inspection.hasQuarantineAttribute {
                     print("Dry-run: no com.apple.quarantine attribute found on \(canonical) \(sigNote)")
@@ -692,7 +754,9 @@ func runMain() -> Int32 {
                 }
             }
 
-            let res = runner.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", canonical])
+            // Opus P2-1: Pass `-s` so `xattr -d -r -s` acts on symlinks themselves rather than stripping quarantine
+            // from targets outside the inspected directory tree!
+            let res = runner.run("/usr/bin/xattr", arguments: ["-d", "-r", "-s", "com.apple.quarantine", canonical], environment: nil, timeoutSeconds: nil)
             if res.succeeded {
                 print("Removed com.apple.quarantine from \(canonical) \(sigNote)")
             } else {

@@ -477,7 +477,12 @@ enum TerminalUI {
                 print(green("State receipt saved: ") + receiptPath)
                 print(dim("To undo all changes recorded in this run: `devmac revert`"))
             } else {
-                print(dim("No system mutations were needed; no new revert receipt created."))
+                let hadNonReversibleAction = summary.outcomes.contains { $0.status == .applied || $0.status == .guided }
+                if hadNonReversibleAction {
+                    print(dim("No reversible changes were recorded; no new revert receipt created."))
+                } else {
+                    print(dim("No system mutations were needed; no new revert receipt created."))
+                }
             }
             if let manifestPath = summary.manifestPath {
                 print(green("Host manifest saved: ") + manifestPath)
