@@ -111,6 +111,21 @@ final class CLIIntegrationTests: XCTestCase {
         XCTAssertEqual(receipts.exitCode, 0)
         let decodedReceipts = try JSONSerialization.jsonObject(with: Data(receipts.stdout.utf8)) as? [[String: Any]]
         XCTAssertEqual(decodedReceipts?.count, 0, "Sandboxed CLI must read from CFFIXED_USER_HOME, not host's real home")
+
+        // v0.6.1: `devmac guide`, `devmac help --agent`, and `devmac discover --json`
+        let guide = try runCLI(["guide"])
+        XCTAssertEqual(guide.exitCode, 0)
+        XCTAssertTrue(guide.stdout.contains("devmac discover --json"))
+        let helpAgent = try runCLI(["help", "--agent"])
+        XCTAssertEqual(helpAgent.exitCode, 0)
+        XCTAssertEqual(guide.stdout, helpAgent.stdout)
+
+        let discover = try runCLI(["discover", "--json"])
+        XCTAssertEqual(discover.exitCode, 0)
+        let decodedDiscover = try JSONDecoder().decode(HostDiscoveryReport.self, from: Data(discover.stdout.utf8))
+        XCTAssertEqual(decodedDiscover.version, CLIParser.versionString)
+        XCTAssertGreaterThan(decodedDiscover.hardware.totalCores, 0)
+        XCTAssertGreaterThan(decodedDiscover.bootVolumeTotalGiB, 0)
     }
 
     func testInvalidArgsAndNonTTYGuardsExitWithCode2() throws {

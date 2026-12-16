@@ -1181,4 +1181,112 @@ final class Bucket1SafeguardsTests: XCTestCase {
         XCTAssertEqual(AgentConcurrencyEnvRule().apply(context: zdotCtx, dryRun: false, records: &zRecs).status, .applied)
         XCTAssertEqual(RuleHelpers.inspectZshNonInteractiveEnv(context: zdotCtx), .earlyReturnInZshrc(lineNumber: 1))
     }
+
+    // MARK: - 10. v0.6.1 Agent Ergonomics (guide, discover, follow-up handoffs & doc parity)
+
+    func testHostDiscoveryAndNoSudoFollowUpCommands() throws {
+        let fs = try SandboxFileSystem()
+        defer { fs.cleanup() }
+
+        // Seed declarative dotfiles hint (chezmoi), Cargo config, and mounted external APFS volume
+        try fs.createDirectory(atPath: fs.expandTilde("~/.local/share/chezmoi"))
+        try fs.writeString("[build]\njobs = 4\n", toPath: fs.expandTilde("~/.cargo/config.toml"))
+        try fs.createDirectory(atPath: "/Volumes/DevSSD")
+        try fs.createDirectory(atPath: "/Applications/Xcode.app")
+        try fs.writeString("# template\n", toPath: TouchIDSudoRule.sudoTemplatePath)
+
+        let apfsPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>VolumeName</key><string>DevSSD</string>
+          <key>MountPoint</key><string>/Volumes/DevSSD</string>
+          <key>FilesystemName</key><string>APFS</string>
+          <key>WritableVolume</key><true/>
+          <key>VolumeUUID</key><string>11111111-2222-3333-4444-555555555555</string>
+          <key>TotalSize</key><integer>1073741824000</integer>
+          <key>APFSContainerFree</key><integer>536870912000</integer>
+        </dict></plist>
+        """
+        let runner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/which", args == ["cargo"] {
+                return CommandResult(exitCode: 0, stdout: "/Users/dev/.cargo/bin/cargo\n", stderr: "")
+            }
+            if exe == "/usr/bin/which" {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "")
+            }
+            if exe == "/usr/bin/sudo", args == ["-n", "true"] {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "sudo: a password is required")
+            }
+            if exe == "/usr/sbin/diskutil", args.last == "/Volumes/DevSSD" {
+                return CommandResult(exitCode: 0, stdout: apfsPlist, stderr: "")
+            }
+            if exe == "/usr/sbin/DevToolsSecurity", args == ["-status"] {
+                return CommandResult(exitCode: 0, stdout: "Developer mode is currently disabled.\n", stderr: "")
+            }
+            if exe == "/usr/bin/defaults", args.first == "read" {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "does not exist")
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let report = HostDiscoveryEngine.run(fs: fs, runner: runner, hardware: studio32Hardware)
+        XCTAssertEqual(report.version, CLIParser.versionString)
+        XCTAssertFalse(report.sudoCached)
+        XCTAssertTrue(report.shell.declarativeDotfileHints.contains("chezmoi"))
+        XCTAssertTrue(report.detectedToolchains.contains(where: { $0.module == .rust }))
+        XCTAssertTrue(report.detectedToolchains.contains(where: { $0.module == .xcode }))
+        XCTAssertEqual(report.qualifiedExternalVolumes.map(\.mountPoint), ["/Volumes/DevSSD"])
+        XCTAssertTrue(report.existingConfigs.hasCargoConfig)
+        XCTAssertFalse(report.actionableAuditItems.isEmpty)
+
+        // Apply with `--no-sudo` must stamp `automation` on outcomes AND emit ready-to-paste `followUpSudoCommand` & `followUpPanesCommand`!
+        let ctx = SettingContext(fs: fs, runner: runner, hardware: studio32Hardware, profile: .standard, allowSudo: false)
+        let summary = try DevMacEngine.apply(
+            context: ctx,
+            dryRun: false,
+            onlyIDs: ["security.devtools-security", "security.touchid-sudo", "security.dev-tools", "spotlight.privacy-guide"]
+        )
+        let dtsOutcome = try XCTUnwrap(summary.outcomes.first(where: { $0.ruleID == "security.devtools-security" }))
+        XCTAssertEqual(dtsOutcome.automation, .autoSudo)
+        XCTAssertEqual(dtsOutcome.status, .skipped)
+        XCTAssertEqual(summary.pendingSudoRuleIDs, ["security.devtools-security", "security.touchid-sudo"])
+        let sudoCmd = try XCTUnwrap(summary.followUpSudoCommand)
+        XCTAssertTrue(sudoCmd.contains("--yes --only security.devtools-security,security.touchid-sudo"))
+        let panesCmd = try XCTUnwrap(summary.followUpPanesCommand)
+        XCTAssertTrue(panesCmd.contains("devmac open-panes"))
+        XCTAssertTrue(panesCmd.contains("devtools"))
+        XCTAssertTrue(panesCmd.contains("spotlight"))
+        XCTAssertTrue(panesCmd.contains("--copy"))
+    }
+
+    func testAgentGuideSkillAndSettingsMatrixStayInSyncWithCode() throws {
+        // Resolve repository root relative to this test file (`Tests/DevMacTests/Bucket1SafeguardsTests.swift`).
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        // 1. `skills/devmac/SKILL.md` body (after YAML frontmatter) must match `AgentGuide.markdown` verbatim!
+        let skillPath = repoRoot.appendingPathComponent("skills/devmac/SKILL.md").path
+        let skillText = try String(contentsOfFile: skillPath, encoding: .utf8)
+        let parts = skillText.components(separatedBy: "\n---\n")
+        XCTAssertGreaterThanOrEqual(parts.count, 2, "skills/devmac/SKILL.md must begin with YAML frontmatter")
+        let skillBody = parts.dropFirst().joined(separator: "\n---\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(
+            skillBody,
+            AgentGuide.markdown.trimmingCharacters(in: .whitespacesAndNewlines),
+            "skills/devmac/SKILL.md and AgentGuide.markdown must stay identical"
+        )
+
+        // 2. Every rule ID in `RuleRegistry.allRules()` must appear in `docs/SETTINGS-MATRIX.md`!
+        let matrixPath = repoRoot.appendingPathComponent("docs/SETTINGS-MATRIX.md").path
+        let matrixText = try String(contentsOfFile: matrixPath, encoding: .utf8)
+        for rule in RuleRegistry.allRules() {
+            XCTAssertTrue(
+                matrixText.contains("`\(rule.metadata.id)`"),
+                "docs/SETTINGS-MATRIX.md is missing rule ID '\(rule.metadata.id)'"
+            )
+        }
+    }
 }

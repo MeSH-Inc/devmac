@@ -488,6 +488,16 @@ enum TerminalUI {
                 print(green("Host manifest saved: ") + manifestPath)
                 print(dim("Bare `devmac status` and `devmac audit` will now track this Mac's declared posture."))
             }
+            if let sudoCmd = summary.followUpSudoCommand {
+                print("")
+                print(yellow("Remaining sudo rules (\(summary.pendingSudoRuleIDs.count)) — run in an interactive terminal:"))
+                print("  \(bold(sudoCmd))")
+            }
+            if let panesCmd = summary.followUpPanesCommand {
+                print("")
+                print(cyan("Manual System Settings panes — open with:"))
+                print("  \(bold(panesCmd))")
+            }
         }
     }
 
@@ -605,6 +615,41 @@ enum TerminalUI {
                 print("            \(red("Rejected for APFS offload: less than 10 GiB free (\(vol.freeGiB) GiB available)."))")
             }
         }
+    }
+
+    static func printDiscovery(_ report: HostDiscoveryReport) {
+        printBanner(hardware: report.hardware)
+        print(bold("Host Discovery (read-only):"))
+        let formFactor = report.hardware.hasBattery ? "Laptop (battery)" : "Desktop (AC-only)"
+        print("  Form factor:    \(formFactor)\(report.hardware.supportsHighPowerMode ? " · High Power Mode supported" : "")")
+        print("  Boot APFS:      \(report.bootVolumeFreeGiB) GiB free / \(report.bootVolumeTotalGiB) GiB total")
+        print("  Shell:          \(report.shell.detectedShell) (env: \(report.shell.shellEnvFile)\(report.shell.zdotdir.map { ", ZDOTDIR=\($0)" } ?? ""))")
+        if !report.shell.declarativeDotfileHints.isEmpty {
+            print("  Dotfiles:       \(yellow(report.shell.declarativeDotfileHints.joined(separator: ", "))) \(dim("(recommend --no-shell-rc)"))")
+        }
+        print("  sudo cached:    \(report.sudoCached ? green("yes") : yellow("no (use --no-sudo split in non-TTY shells)"))")
+        if !report.detectedToolchains.isEmpty {
+            let stackList = report.detectedToolchains.map { "\($0.cliFlag) (\($0.evidence))" }.joined(separator: ", ")
+            print("  Toolchains:     \(green(stackList))")
+        } else {
+            print("  Toolchains:     \(dim("none auto-detected"))")
+        }
+        if !report.qualifiedExternalVolumes.isEmpty {
+            let vols = report.qualifiedExternalVolumes.map { "\($0.mountPoint) (\($0.freeGiB) GiB free)" }.joined(separator: ", ")
+            print("  External APFS:  \(green(vols))")
+        } else {
+            print("  External APFS:  \(dim("none mounted"))")
+        }
+        if !report.otherExternalVolumes.isEmpty {
+            let bad = report.otherExternalVolumes.map { "\($0.mountPoint) (\($0.fileSystemPersonality), \($0.freeGiB) GiB free)" }.joined(separator: ", ")
+            print("  Unsuitable vol: \(yellow(bad))")
+        }
+        if let warn = report.memoryBudget.warningSummary {
+            print("  Memory budget:  \(yellow(warn))")
+        }
+        print("  Actionable:     \(report.actionableAuditItems.count) item(s) against \(report.savedManifest != nil ? "saved profile.json" : "standard baseline")")
+        print("")
+        print(dim("Tip: pass `--json` for structured agent output, or run `devmac guide` for the agent interview playbook."))
     }
 
     static func printJSON<T: Encodable>(_ value: T) {

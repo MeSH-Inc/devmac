@@ -23,7 +23,14 @@ func runMain() -> Int32 {
 
     switch parsedInvocation.subcommand {
     case .help:
-        print(CLIParser.usageText(advanced: parsedInvocation.showAdvancedHelp || parsedInvocation.listAll))
+        if parsedInvocation.showAgentGuide {
+            print(AgentGuide.markdown)
+        } else {
+            print(CLIParser.usageText(advanced: parsedInvocation.showAdvancedHelp || parsedInvocation.listAll))
+        }
+        return 0
+    case .guide:
+        print(AgentGuide.markdown)
         return 0
     case .version:
         print("devmac \(CLIParser.versionString)")
@@ -236,6 +243,15 @@ func runMain() -> Int32 {
             fputs("Unknown ext action '\(action)'. Usage: `devmac ext <status|pause|resume>`\n", stderr)
             return 2
         }
+
+    case .discover:
+        let report = HostDiscoveryEngine.run(fs: fs, runner: runner, hardware: hardware)
+        if parsedInvocation.jsonOutput {
+            TerminalUI.printJSON(report)
+        } else {
+            TerminalUI.printDiscovery(report)
+        }
+        return 0
 
     case .diskAudit:
         let report = DiskAuditEngine.run(fs: fs, runner: runner)
@@ -773,7 +789,7 @@ func runMain() -> Int32 {
         }
         return LiveCommandRunner.runForeground("/usr/bin/caffeinate", arguments: ["-dims", "--"] + parsedInvocation.positionalArgs)
 
-    case .help, .version, .completions:
+    case .help, .guide, .version, .completions:
         return 0
     }
 }

@@ -66,6 +66,7 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
     public let suggestedItems: [String]
     public let revertDisposition: RevertDisposition?
     public let recordIndex: Int?
+    public let automation: AutomationMode?
 
     public init(
         ruleID: String,
@@ -76,7 +77,8 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         guidedURLs: [String] = [],
         suggestedItems: [String] = [],
         revertDisposition: RevertDisposition? = nil,
-        recordIndex: Int? = nil
+        recordIndex: Int? = nil,
+        automation: AutomationMode? = nil
     ) {
         self.ruleID = ruleID
         self.title = title
@@ -87,5 +89,21 @@ public struct ActionOutcome: Codable, Sendable, Equatable {
         self.suggestedItems = suggestedItems
         self.revertDisposition = revertDisposition
         self.recordIndex = recordIndex
+        self.automation = automation
+    }
+
+    public func withAutomation(_ mode: AutomationMode) -> ActionOutcome {
+        ActionOutcome(
+            ruleID: ruleID,
+            title: title,
+            status: status,
+            detail: detail,
+            commands: commands,
+            guidedURLs: guidedURLs,
+            suggestedItems: suggestedItems,
+            revertDisposition: revertDisposition,
+            recordIndex: recordIndex,
+            automation: mode
+        )
     }
 }

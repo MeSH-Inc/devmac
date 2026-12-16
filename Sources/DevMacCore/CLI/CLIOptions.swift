@@ -2,6 +2,8 @@ import Foundation
 
 public enum CLISubcommand: String, CaseIterable, Sendable, Equatable {
     case wizard
+    case guide
+    case discover
     case status
     case audit
     case apply
@@ -56,6 +58,7 @@ public struct CLIInvocation: Sendable, Equatable {
     public var openPanes: Bool
     public var verbose: Bool
     public var showAdvancedHelp: Bool
+    public var showAgentGuide: Bool
     public var jsonOutput: Bool
     public var onlyIDs: Set<String>
     public var skipIDs: Set<String>
@@ -123,6 +126,7 @@ public struct CLIInvocation: Sendable, Equatable {
         openPanes: Bool = false,
         verbose: Bool = false,
         showAdvancedHelp: Bool = false,
+        showAgentGuide: Bool = false,
         jsonOutput: Bool = false,
         onlyIDs: Set<String> = [],
         skipIDs: Set<String> = [],
@@ -164,6 +168,7 @@ public struct CLIInvocation: Sendable, Equatable {
         self.openPanes = openPanes
         self.verbose = verbose
         self.showAdvancedHelp = showAdvancedHelp
+        self.showAgentGuide = showAgentGuide
         self.jsonOutput = jsonOutput
         self.onlyIDs = onlyIDs
         self.skipIDs = skipIDs
@@ -290,7 +295,7 @@ public enum CLIParseError: Error, LocalizedError, Equatable {
 }
 
 public enum CLIParser {
-    public static let versionString = "0.6.0"
+    public static let versionString = "0.6.1"
 
     private static let valueAcceptingLongFlags: Set<String> = [
         "--profile", "--role", "--preset", "--config", "--only", "--skip",
@@ -464,6 +469,8 @@ public enum CLIParser {
                 inv.verbose = true
             case "--advanced":
                 inv.showAdvancedHelp = true
+            case "--agent":
+                inv.showAgentGuide = true
             case "--json":
                 inv.jsonOutput = true
             case "--only":
@@ -637,6 +644,8 @@ public enum CLIParser {
 
         SUBCOMMANDS:
           wizard                   Auto-detect-first 4-step interactive setup wizard (default on TTY)
+          guide                    Print the concise AI-agent operator playbook (also `help --agent`)
+          discover                 Fast (<1s) read-only host/toolchain/volume/dotfile probe (`--json`)
           status                   One-screen dashboard: saved posture, drift, ext-volume health & headroom
           audit                    Read-only drift & health check (actionable-only; pass -v/--verbose for all)
           apply                    Preview & apply profile + optional layers (saves receipt & profile.json)
@@ -677,6 +686,7 @@ public enum CLIParser {
                                   --quiet-cli, --storage-gc
 
         Run `devmac help --advanced` for Rust fine-tuning, manifest overrides, and GC/pane flags.
+        Run `devmac guide` for the concise AI coding-agent setup & interview protocol.
         """
         guard advanced else { return core }
         return core + """
@@ -770,6 +780,7 @@ public enum ShellCompletions {
                     '(-y --yes)'{-y,--yes}'[Skip confirmation prompt]' \\
                     '(-v --verbose)'{-v,--verbose}'[Show passing rules in audit]' \\
                     '--advanced[Show advanced help options]' \\
+                    '--agent[Print the AI coding-agent operator guide]' \\
                     '--no-sudo[Skip sudo rules]' \\
                     '--allow-root[Override guard against running as root]' \\
                     '--no-shell-rc[Do not touch ~/.zshrc or ~/.bash_profile]' \\
@@ -856,7 +867,7 @@ public enum ShellCompletions {
                   COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
                   ;;
                 *)
-                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --verbose --advanced --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --json" -- "$cur") )
+                  COMPREPLY=( $(compgen -W "--profile --role --preset --config --no-manifest --save-manifest --no-save-manifest --dry-run --apply --include-extended --yes --verbose --advanced --agent --no-sudo --allow-root --no-shell-rc --shell-rc --open-panes --copy --reveal --clear --only --skip --strict --all --receipt --always-on --high-power --ext-volume --rust --xcode --caches --containers --local-ai --gpu-wired-gb --jvm-mobile --agent-budget --net-dev --git-pro --desktop-qol --quiet-cli --storage-gc --rust-routing --rust-cache --rust-cache-gb --no-rust-ssd-profile --rust-no-incremental --single-dev --json" -- "$cur") )
                   ;;
               esac
             }
@@ -881,6 +892,7 @@ public enum ShellCompletions {
             lines.append("complete -c devmac -l yes -s y")
             lines.append("complete -c devmac -l verbose -s v")
             lines.append("complete -c devmac -l advanced")
+            lines.append("complete -c devmac -l agent")
             lines.append("complete -c devmac -l no-sudo")
             lines.append("complete -c devmac -l allow-root")
             lines.append("complete -c devmac -l no-shell-rc")

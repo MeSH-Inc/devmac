@@ -27,6 +27,37 @@ public struct ApplySummary: Codable, Sendable {
     public let receiptPath: String?
     public let manifestPath: String?
     public let outcomes: [ActionOutcome]
+    public let pendingSudoRuleIDs: [String]
+    public let followUpSudoCommand: String?
+    public let followUpPanesCommand: String?
+
+    public init(
+        dryRun: Bool,
+        profile: Profile,
+        role: HostRole,
+        preset: Preset?,
+        enabledModules: [OptInModule],
+        externalVolumePath: String?,
+        receiptPath: String?,
+        manifestPath: String?,
+        outcomes: [ActionOutcome],
+        pendingSudoRuleIDs: [String] = [],
+        followUpSudoCommand: String? = nil,
+        followUpPanesCommand: String? = nil
+    ) {
+        self.dryRun = dryRun
+        self.profile = profile
+        self.role = role
+        self.preset = preset
+        self.enabledModules = enabledModules
+        self.externalVolumePath = externalVolumePath
+        self.receiptPath = receiptPath
+        self.manifestPath = manifestPath
+        self.outcomes = outcomes
+        self.pendingSudoRuleIDs = pendingSudoRuleIDs
+        self.followUpSudoCommand = followUpSudoCommand
+        self.followUpPanesCommand = followUpPanesCommand
+    }
 }
 
 public struct RevertSummary: Codable, Sendable {
@@ -424,7 +455,8 @@ public enum DevMacEngine {
                     ruleID: rule.metadata.id,
                     title: rule.metadata.title,
                     status: .warning,
-                    detail: pauseReason
+                    detail: pauseReason,
+                    automation: rule.metadata.automation
                 ))
                 continue
             }
@@ -448,12 +480,13 @@ public enum DevMacEngine {
                     ruleID: rule.metadata.id,
                     title: rule.metadata.title,
                     status: .failed,
-                    detail: "Blocked by external APFS volume validation: \(rejection)"
+                    detail: "Blocked by external APFS volume validation: \(rejection)",
+                    automation: rule.metadata.automation
                 ))
                 continue
             }
             let prevRecords = records
-            let outcome = rule.apply(context: context, dryRun: dryRun, records: &records)
+            let outcome = rule.apply(context: context, dryRun: dryRun, records: &records).withAutomation(rule.metadata.automation)
             outcomes.append(outcome)
 
             // If ANY mid-rule durable checkpoint failed, immediately halt apply before touching any further rules!
@@ -498,6 +531,61 @@ public enum DevMacEngine {
             manifestPath = try HostManifestStore(fs: context.fs).save(manifest)
         }
 
+        let pendingSudoRuleIDs = outcomes.compactMap { outcome -> String? in
+            guard !context.allowSudo,
+                  outcome.status == .skipped,
+                  outcome.automation == .autoSudo else {
+                return nil
+            }
+            return outcome.ruleID
+        }
+        let followUpSudoCommand: String?
+        if !pendingSudoRuleIDs.isEmpty {
+            let idsArg = pendingSudoRuleIDs.joined(separator: ",")
+            if manifestPath != nil {
+                followUpSudoCommand = "devmac apply --yes --only \(idsArg)"
+            } else {
+                var parts = ["devmac", "apply", "--profile", context.profile.rawValue]
+                if context.role != .laptop {
+                    parts.append(contentsOf: ["--role", context.role.rawValue])
+                }
+                if let ext = context.externalVolumePath {
+                    parts.append(contentsOf: ["--ext-volume", RuleHelpers.shellSingleQuoted(ext)])
+                }
+                if let gpu = context.gpuWiredLimitGiB {
+                    parts.append(contentsOf: ["--gpu-wired-gb", "\(gpu)"])
+                }
+                for mod in context.enabledModules.sorted() where !HostRole.allRoleModules.contains(mod) && mod != .extVolume {
+                    parts.append(mod.cliFlag)
+                }
+                parts.append(contentsOf: ["--yes", "--only", idsArg])
+                followUpSudoCommand = parts.joined(separator: " ")
+            }
+        } else {
+            followUpSudoCommand = nil
+        }
+
+        var paneKeys: [String] = []
+        let paneMapByRule: [String: String] = [
+            "security.dev-tools": "devtools",
+            "spotlight.privacy-guide": "spotlight",
+            "security.local-network": "local-network",
+        ]
+        for outcome in outcomes {
+            let isActionableGuided = outcome.status == .guided
+                || (dryRun && outcome.automation == .guidedGUI && outcome.status == .wouldApply)
+            if isActionableGuided, let pane = paneMapByRule[outcome.ruleID], !paneKeys.contains(pane) {
+                paneKeys.append(pane)
+            }
+        }
+        let followUpPanesCommand: String?
+        if !paneKeys.isEmpty {
+            let copyFlag = paneKeys.contains("spotlight") ? " --copy" : ""
+            followUpPanesCommand = "devmac open-panes \(paneKeys.joined(separator: " "))\(copyFlag)"
+        } else {
+            followUpPanesCommand = nil
+        }
+
         return ApplySummary(
             dryRun: dryRun,
             profile: context.profile,
@@ -507,7 +595,10 @@ public enum DevMacEngine {
             externalVolumePath: context.externalVolumePath,
             receiptPath: receiptPath,
             manifestPath: manifestPath,
-            outcomes: outcomes
+            outcomes: outcomes,
+            pendingSudoRuleIDs: pendingSudoRuleIDs,
+            followUpSudoCommand: followUpSudoCommand,
+            followUpPanesCommand: followUpPanesCommand
         )
     }
 

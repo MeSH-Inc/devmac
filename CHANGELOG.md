@@ -2,6 +2,17 @@
 
 All notable changes to `devmac` are documented here.
 
+## [0.6.1] - 2026-12-15
+
+### Added
+- **`devmac guide` (also `devmac help --agent`) & portable [skills/devmac/SKILL.md](skills/devmac/SKILL.md):** Ships a concise, zero-network 5-phase AI-agent interview & execution playbook directly inside the Homebrew binary so any fresh coding agent can guide a Mac developer through `devmac` cleanly.
+- **`devmac discover [--json]`:** Fast (`<1s`), read-only single-shot discovery report exposing hardware, boot APFS headroom, cross-module `memoryBudget`, detected toolchains (`AppDetector.detectToolchainModules`), qualified vs unsuitable external volumes, shell/`ZDOTDIR`/declarative-dotfile hints (Nix, Chezmoi, Stow, `conf.d`), `sudoCached`, existing config flags, saved manifest, and actionable audit items without running slow recursive `disk-audit` scans.
+- **Zero-friction `sudo` & System Settings handoff on `devmac apply`:** `ActionOutcome` now includes `automation` (`auto-user`/`auto-sudo`/`guided-gui`/`audit-only`), and `ApplySummary` emits `pendingSudoRuleIDs`, a ready-to-paste `followUpSudoCommand` whenever `--no-sudo` skips privileged rules, and `followUpPanesCommand` for remaining manual System Settings panes (both in `--json` and terminal output).
+
+### Changed
+- Streamlined [README.md](README.md) (~85 lines) with a one-line copy-paste AI-agent quickstart alongside `devmac wizard`, and split [AGENTS.md](AGENTS.md) cleanly into a pointer to `devmac guide` / `skills/devmac/SKILL.md` plus contributor maintenance rules.
+- Added automated doc-parity tests enforcing byte-for-byte sync between `AgentGuide.markdown` and `skills/devmac/SKILL.md` and verifying every rule in `RuleRegistry.allRules()` appears in `docs/SETTINGS-MATRIX.md`.
+
 ## [0.6.0] - 2026-12-15
 
 ### Security
