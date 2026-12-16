@@ -159,6 +159,7 @@ public enum UnquarantineGuard {
         "developer id application:",
         "apple mac os application signing",
         "software signing",
+        "macos software signing",
         "apple distribution:",
         "3rd party mac developer application:",
     ]

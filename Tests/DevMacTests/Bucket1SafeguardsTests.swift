@@ -938,6 +938,17 @@ final class Bucket1SafeguardsTests: XCTestCase {
         XCTAssertEqual(selfInsp.signature, .untrustedSigned(authority: "Self-Signed Local Cert"))
         XCTAssertTrue(selfInsp.signature.requiresExplicitConfirmation)
 
+        // Apple system binary leaf authority (`macOS Software Signing`) passes as .validSigned
+        let macOSSignedRunner = MockCommandRunner { exe, args in
+            if exe == "/usr/bin/xattr", args.first == "-p" { return CommandResult(exitCode: 0, stdout: "0081;\n", stderr: "") }
+            if exe == "/usr/bin/codesign", args.first == "-dv" { return CommandResult(exitCode: 0, stdout: "", stderr: "Authority=macOS Software Signing\nAuthority=Apple Root CA\n") }
+            if exe == "/usr/bin/codesign", args.first == "--verify" { return CommandResult(exitCode: 0, stdout: "", stderr: "") }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let macOSInsp = UnquarantineGuard.inspect(inputPath: toolPath, canonicalPath: toolPath, fs: fs, runner: macOSSignedRunner)
+        XCTAssertEqual(macOSInsp.signature, .validSigned(authority: "macOS Software Signing"))
+        XCTAssertFalse(macOSInsp.signature.requiresExplicitConfirmation)
+
         // Opus P1-2: Archives (.zip) and unsigned disk images (.dmg) require explicit confirmation
         let zipPath = fs.expandTilde("~/Downloads/release.zip")
         try fs.writeString("PK\u{03}\u{04}", toPath: zipPath, posixPermissions: 0o644)
